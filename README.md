@@ -4,6 +4,80 @@ EstateIQ is a responsive real-estate CRM and analytics dashboard. The project no
 
 > **Demo and model notice:** all seeded leads, contacts, activities and payments are fictional. `example.com` email addresses and synthetic phone numbers are test data. The API scores leads with the bundled evaluated **Logistic Regression** model (`ml-ensemble-v1.0`, trained on synthetic data) loaded from `ml/artifacts/`, and serves held-out metrics from `ml/artifacts/model_metrics.json`. Set `ESTATEIQ_USE_BASELINE=1` (or remove the artifacts) to fall back to the transparent `baseline-rules-v1` rule scorer, which reports no evaluated metrics.
 
+## Features & screenshots
+
+The screenshots below were captured from the running application using only its **synthetic demo data**. Full-page captures are in [`docs/screenshots/`](docs/screenshots/).
+
+### Sign in
+![EstateIQ sign-in page with admin and sales-agent demo access](docs/screenshots/login.jpg)
+
+- Role-based admin and agent workspaces.
+- Remember-me session handling.
+- Public registration for sales agents in live API mode; published demo credentials are for local synthetic data only.
+
+### Dashboard
+![EstateIQ admin dashboard with KPIs, today's follow-ups, pipeline insights, team performance, and recent activity](docs/screenshots/dashboard.jpg)
+
+- KPIs for total leads, active opportunities, closed won, pipeline value, conversion, and average AI score.
+- Priority leads, today's and overdue reminders, pipeline stage progress, source breakdown, and recent activity.
+- Admin team performance and agent-specific dashboards.
+- Context-aware next actions and quick navigation.
+
+### Lead management
+![EstateIQ lead pipeline with search, filters, AI score, stage, temperature, ownership, budget, and pagination](docs/screenshots/leads.jpg)
+
+- Search and filter leads by temperature, stage, source, property type, purpose, and owner.
+- Sort by newest, highest/lowest AI score, or budget.
+- AI conversion score and Hot/Warm/Cold temperature.
+- Inline stage updates, ownership visibility, budget, property interest, and added date.
+- Server-side pagination, lead profiles, CSV export, and role/ownership isolation.
+- Leads with installment or payment history are protected from accidental deletion.
+
+### Add / edit a lead
+![EstateIQ lead form with contact, property, budget, timeline, stage, notes, live AI score preview, and reminders](docs/screenshots/lead-form.jpg)
+
+- Capture contact details, acquisition source, property requirements, budget, purpose, timeline, stage, assignment, and notes.
+- Contact requirement, required-field checks, and budget validation.
+- Live **AI score preview** with score, temperature, and influencing factors.
+- Edit existing leads and schedule a first reminder when creating a lead.
+
+### Lead profile
+![EstateIQ lead profile with contact details, AI scoring factors, activity timeline, follow-ups, notes, and installment plans](docs/screenshots/lead-detail.jpg)
+
+- Full contact and property summary.
+- AI probability, score, temperature, model version, and positive/negative scoring factors.
+- Activity history, follow-ups, notes, ownership, and linked installment plans.
+- Edit, reschedule, complete, schedule, and inspect follow-ups where permitted.
+- Create an installment plan for eligible stages.
+
+### Follow-ups
+![EstateIQ follow-ups page with upcoming, overdue, completed, scheduling, rescheduling, completion, filters, and search](docs/screenshots/follow-ups.jpg)
+
+- Schedule calls, WhatsApp, email, meetings, and site visits.
+- **Today, Overdue, Upcoming, Completed**, and **All** views.
+- Search, reschedule, add notes, record outcomes, complete, and review history.
+- Admin team scope and per-agent filtering; agents see their own records.
+- Follow-up counts and automatic lead scoring refresh after completion.
+
+### Payments & installments
+![EstateIQ payments page with collection totals, installment plans, payment receipts, schedules, partial payments, and exports](docs/screenshots/payments.jpg)
+
+- Create monthly or quarterly installment plans.
+- Contract value, down payment, installment count, first due date, down-payment schedule, and final-rounding adjustment.
+- Eligible-stage checks and one-plan-per-lead protection.
+- Partial and full payments, balance validation, payment methods, references, receipts, and overdue tracking.
+- **Plans** and **Payments** views, upcoming collections, schedule details, receipt copying, CSV export, and role-scoped records.
+- Idempotent payment retries, transactional balances, unique receipts, and financial-history preservation.
+
+### Analytics & reports
+![EstateIQ analytics with conversion KPIs, trends, temperature, sources, funnel, model performance, feature importance, and exports](docs/screenshots/analytics.jpg)
+
+- Date ranges: last 30 days, 90 days, 6 months, 12 months, or all time.
+- Lead volume, conversion rate, pipeline value, hot-lead tracking, monthly trends, source conversion, temperature distribution, and pipeline funnel.
+- AI model algorithm/version, evaluated held-out metrics when available, sample-only mock data, feature importance, and honest baseline fallback.
+- Agent-scoped reports for agents and full-team reports for admins.
+- CSV reports with spreadsheet-formula protection and a 5,000-row cap.
+
 ## Run the full app locally
 
 Requirements: Node.js 18+ and Python 3.10+.

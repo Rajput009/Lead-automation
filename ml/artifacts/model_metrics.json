@@ -1,0 +1,110 @@
+{
+  "algorithm": "Logistic Regression (L2)",
+  "version": "ml-ensemble-v1.0",
+  "evaluated": true,
+  "trainingRows": 4000,
+  "testRows": 1000,
+  "accuracy": 0.961,
+  "precision": 0.9704,
+  "recall": 0.9657,
+  "f1": 0.9681,
+  "rocAuc": 0.9851,
+  "brierScore": 0.0402,
+  "confusionMatrix": [
+    [
+      370,
+      18
+    ],
+    [
+      21,
+      591
+    ]
+  ],
+  "trainedAt": "2026-12-06T09:09:02Z",
+  "featureImportance": [
+    {
+      "feature": "timeline",
+      "importance": 0.5086
+    },
+    {
+      "feature": "source",
+      "importance": 0.1872
+    },
+    {
+      "feature": "budget_pkr",
+      "importance": 0.1063
+    },
+    {
+      "feature": "days_since_last_contact",
+      "importance": 0.0718
+    },
+    {
+      "feature": "followups_done",
+      "importance": 0.0668
+    },
+    {
+      "feature": "purpose",
+      "importance": 0.0227
+    },
+    {
+      "feature": "property_type",
+      "importance": 0.0193
+    },
+    {
+      "feature": "has_phone",
+      "importance": 0.0097
+    },
+    {
+      "feature": "has_email",
+      "importance": 0.0076
+    }
+  ],
+  "cvComparison": {
+    "logistic_regression": {
+      "label": "Logistic Regression (L2)",
+      "cv_roc_auc": 0.9801,
+      "cv_accuracy": 0.9597,
+      "cv_f1": 0.9674
+    },
+    "random_forest": {
+      "label": "Random Forest Classifier",
+      "cv_roc_auc": 0.9592,
+      "cv_accuracy": 0.8977,
+      "cv_f1": 0.9185
+    },
+    "gradient_boosting": {
+      "label": "Gradient Boosting Classifier",
+      "cv_roc_auc": 0.9706,
+      "cv_accuracy": 0.925,
+      "cv_f1": 0.9398
+    }
+  },
+  "edgeCaseChecks": [
+    {
+      "case": "empty_payload",
+      "probability": 0.0,
+      "score": 0
+    },
+    {
+      "case": "unknown_categories",
+      "probability": 0.0014,
+      "score": 0
+    },
+    {
+      "case": "missing_contact_and_zero_budget",
+      "probability": 0.0,
+      "score": 0
+    },
+    {
+      "case": "negative_and_invalid_values",
+      "probability": 0.0,
+      "score": 0
+    },
+    {
+      "case": "extreme_high_value_hot_lead",
+      "probability": 1.0,
+      "score": 100
+    }
+  ],
+  "note": "Trained and evaluated on held-out test split (1000 rows) from leads_synthetic.csv using 5-fold StratifiedKFold CV model selection."
+}

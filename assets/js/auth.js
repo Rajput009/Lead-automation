@@ -1,0 +1,99 @@
+/* ==========================================================================
+   EstateIQ session / authentication helpers
+   ========================================================================== */
+(function () {
+  'use strict';
+  var EQ = (window.EQ = window.EQ || {});
+  var KEY = EQ.CONFIG.storageKeys.session;
+  var MAX_REMEMBERED_MS = 7 * 24 * 60 * 60 * 1000;
+  var MAX_TAB_SESSION_MS = 12 * 60 * 60 * 1000;
+
+  function safeUser(user) {
+    if (!user) return null;
+    return { id: user.id, name: user.name, email: user.email, role: user.role, phone: user.phone || '', title: user.title || '', token: user.token || null };
+  }
+
+  function sessionExpiry(result, remember) {
+    var maxDuration = remember ? MAX_REMEMBERED_MS : MAX_TAB_SESSION_MS;
+    var cap = Date.now() + maxDuration;
+    var serverExpiry = result && Date.parse(result.expiresAt);
+    return new Date(Number.isFinite(serverExpiry) ? Math.min(serverExpiry, cap) : cap).toISOString();
+  }
+
+  function isExpired(session) {
+    var expires = session && Date.parse(session.expiresAt);
+    if (!Number.isFinite(expires)) {
+      // Sessions from older app builds have signedInAt but no explicit expiry.
+      var signedInAt = session && Date.parse(session.signedInAt);
+      if (!Number.isFinite(signedInAt)) return true;
+      expires = signedInAt + MAX_REMEMBERED_MS;
+    }
+    return Date.now() >= expires;
+  }
+
+  EQ.auth = {
+    current: function () {
+      var value = EQ.storage.getSession(KEY, null);
+      if (!value || !value.user) return null;
+      if (isExpired(value)) {
+        EQ.storage.removeSession(KEY);
+        return null;
+      }
+      // Discard mock-mode sessions that predate the API token. This lets an
+      // existing browser profile reach sign-in after switching to Flask mode.
+      if (EQ.api.mode() === 'api' && !value.token) {
+        EQ.storage.removeSession(KEY);
+        return null;
+      }
+      return value.user;
+    },
+
+    login: function (email, password, rememberMe) {
+      var remember = rememberMe !== false;
+      return EQ.api.login({ email: String(email || '').trim(), password: String(password || ''), rememberMe: remember }).then(function (result) {
+        var user = safeUser(result.user || result);
+        if (!user || !user.id) throw new Error('The server returned an invalid user session.');
+        EQ.storage.setSession(KEY, {
+          user: user,
+          token: result.token || null,
+          signedInAt: new Date().toISOString(),
+          expiresAt: sessionExpiry(result, remember)
+        }, remember);
+        return user;
+      });
+    },
+
+    register: function (details) {
+      return EQ.api.register(details).then(function (result) {
+        var user = safeUser(result.user || result);
+        if (!user || !user.id) throw new Error('The server returned an invalid user session.');
+        EQ.storage.setSession(KEY, {
+          user: user,
+          token: result.token || null,
+          signedInAt: new Date().toISOString(),
+          expiresAt: sessionExpiry(result, true)
+        }, true);
+        return user;
+      });
+    },
+
+    logout: function () {
+      if (EQ.api.mode() === 'api' && EQ.storage.getSession(KEY, null)) EQ.api.logout().catch(function () {});
+      EQ.storage.removeSession(KEY);
+      window.location.href = '../login.html';
+    },
+
+    requireAuth: function () {
+      var user = this.current();
+      if (!user) {
+        window.location.replace('../login.html');
+        return null;
+      }
+      return user;
+    },
+
+    isAdmin: function () { var u = this.current(); return !!u && u.role === 'admin'; },
+
+    canManageTeam: function () { return this.isAdmin(); }
+  };
+})();

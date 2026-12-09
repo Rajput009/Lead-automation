@@ -1,0 +1,19 @@
+{
+  "name": "estateiq-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EstateIQ real-estate CRM frontend and Flask/SQLite API prototype.",
+  "type": "module",
+  "scripts": {
+    "dev": "node tools/dev-server.mjs",
+    "start": "node tools/dev-server.mjs",
+    "backend": "python3 -m backend.app",
+    "test": "node --test tests/*.test.cjs",
+    "test:backend": "python3 -m unittest backend.test_backend",
+    "test:all": "npm test && npm run test:backend",
+    "data:synthetic": "python3 ml/generate_synthetic.py"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

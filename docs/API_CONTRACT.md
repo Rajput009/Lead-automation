@@ -1,0 +1,185 @@
+# EstateIQ API contract and backend
+
+The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and the transparent non-ML scoring fallback are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
+
+## Request and response conventions
+
+- Requests use JSON and `Accept: application/json`; the browser includes credentials and sends `Authorization: Bearer <token>` when the login response supplies a token.
+- For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
+- Successful endpoints may return the object/array directly or wrap it as `{ "data": <payload> }`.
+- Errors should return a non-2xx status and `{ "message": "Human-readable explanation" }` (or `{ "error": "..." }`).
+- Timestamps should be ISO 8601. Date-only fields use `YYYY-MM-DD`.
+- Currency values are integer Pakistani rupees (PKR); scores are integers from 0–100.
+- Enforce authentication, ownership, role permissions, input validation and safe payment handling on the server. Frontend role checks are for UX only.
+
+## Pagination
+
+The collection endpoints `/users`, `/leads`, `/followups`, `/activities`, `/installments/plans`, `/installments`, and `/payments` accept optional 1-based `page` and `pageSize` query parameters. `pageSize` is limited to 1–5,000. If either pagination parameter is present, the response uses this shape:
+
+```json
+{
+  "items": [{ "id": "..." }],
+  "pagination": {
+    "page": 1,
+    "pageSize": 25,
+    "totalItems": 60,
+    "totalPages": 3,
+    "hasNext": true,
+    "hasPrevious": false
+  }
+}
+```
+
+`GET /leads` additionally returns `temperatureCounts` for the user's visible lead scope. If both pagination parameters are omitted, current clients retain the legacy array response. `GET /activities` also retains its legacy `limit` query (1–1,000) for non-paginated requests.
+
+## Authentication and users
+
+### `POST /auth/login`
+
+Request (`rememberMe` is optional and defaults to `true`):
+
+```json
+{ "email": "admin@estateiq.com", "password": "Admin@123", "rememberMe": false }
+```
+
+Response:
+
+```json
+{
+  "user": {
+    "id": "u_admin",
+    "name": "Bilal Ahmed",
+    "email": "admin@estateiq.com",
+    "role": "admin",
+    "phone": "+92 300 1112233",
+    "title": "Managing Director"
+  },
+  "token": "opaque-session-token",
+  "expiresAt": "2026-12-03T08:30:00.000Z"
+}
+```
+
+A remembered session is capped at seven days. With `rememberMe: false`, the token is capped at 12 hours; the frontend stores that session in tab-scoped storage and also enforces the expiry. `POST /auth/register` creates a remembered session.
+
+Login and registration use configurable per-client fixed-window limits. Defaults are five attempts per 15 minutes for each route; a blocked request returns `429` and `Retry-After`. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` to adjust them. The limiter uses `request.remote_addr`; configure trusted proxy handling before deploying behind a reverse proxy.
+
+### `POST /auth/register`
+
+Request: `{ "name": "Ayesha Khan", "email": "ayesha@example.com", "phone": "+92 300 0000000", "password": "..." }`.
+
+Public registration should create a restricted `agent` account only. Admin creation/role assignment must be a separate protected operation if needed.
+
+### `GET /users`
+
+Returns active users as an array or paginated envelope, with at least `id`, `name`, `email`, `role`, `title`, and `active`.
+
+## Leads and ML predictions
+
+### `GET /leads`
+
+Returns lead records as an array or paginated envelope. Optional filters: `q`, `temperature`, `status`, `source`, `propertyType`, `agentId`, and `purpose`; optional `sort`: `newest`, `score`, `score-asc`, or `budget`. The paginated response includes `temperatureCounts` for the user's full visible scope. The lead pipeline UI requests server-filtered pages and exports up to 5,000 matching rows.
+
+### `POST /leads`, `GET /leads/{id}`, `PATCH /leads/{id}`, `DELETE /leads/{id}`
+
+The lead shape used by the UI:
+
+```json
+{
+  "id": "lead_1001",
+  "name": "Ahmed Raza",
+  "email": "ahmed@example.com",
+  "phone": "+92 300 0000000",
+  "source": "Referral",
+  "propertyType": "House",
+  "propertyTitle": "10 Marla House – Chakwal City",
+  "location": "Chakwal City",
+  "budgetMin": 18000000,
+  "budgetMax": 25000000,
+  "purpose": "Buy",
+  "timeline": "1-3 Months",
+  "status": "Qualified",
+  "temperature": "Warm",
+  "score": 56,
+  "probability": 0.56,
+  "factors": [{ "label": "Timeline", "value": "1-3 Months", "impact": 0.75 }],
+  "modelVersion": "rf-v1.0",
+  "agentId": "u_ayesha",
+  "notes": "Client prefers a corner plot.",
+  "createdAt": "2026-12-02T08:30:00.000Z",
+  "updatedAt": "2026-12-02T08:30:00.000Z",
+  "lastContactAt": null,
+  "followupsDone": 0
+}
+```
+
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` saves the lead, calls the current deterministic baseline scorer, and returns the persisted lead with its prediction. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. The current backend scorer is a temporary, explainable rules baseline; replace it with the trained model before making ML-performance claims.
+
+### `POST /ml/predict`
+
+Used by the live form preview when `apiBaseUrl` is set. The current frontend sends camelCase feature keys:
+
+```json
+{
+  "source": "Referral",
+  "propertyType": "House",
+  "budget": 25000000,
+  "purpose": "Buy",
+  "timeline": "1-3 Months",
+  "hasEmail": 1,
+  "hasPhone": 1,
+  "followupsDone": 0,
+  "daysSinceLastContact": null
+}
+```
+
+Expected response:
+
+```json
+{
+  "probability": 0.56,
+  "score": 56,
+  "temperature": "Warm",
+  "factors": [{ "label": "Timeline", "value": "1-3 Months", "impact": 0.75 }],
+  "modelVersion": "rf-v1.0"
+}
+```
+
+Temperature thresholds in the current UI are Hot ≥ 70, Warm ≥ 40, otherwise Cold. Keep them configurable and aligned with the agreed model/business rules.
+
+## Follow-ups and activities
+
+- `GET /followups` — list reminders; optional filters: `status`, `leadId`, `agentId`, `bucket` (`overdue`, `today`, `upcoming`, `completed`); supports pagination.
+- `POST /followups` — `{ "leadId": "...", "agentId": "...", "type": "Call", "dueAt": "2026-12-03T05:00:00.000Z", "notes": "Confirm site visit" }`. The assigned agent must be the lead's current owner; a transfer updates linked follow-up ownership.
+- `PATCH /followups/{id}` — update `type`, `dueAt`, and/or `notes` for an open reminder.
+- `PATCH /followups/{id}/complete` — `{ "outcome": "Site visit confirmed", "notes": "Bring floor plan" }`; mark completed and update the lead's last-contact/follow-up features.
+- `GET /activities` — recent CRM events; optional `leadId`, `agentId`, and `limit` query parameters; supports pagination.
+
+A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`Pending` or `Completed`), `completedAt`, `outcome`, `notes`, and `createdAt`.
+
+## Installments and payments
+
+- `GET /installments/plans` — list plans with `id`, `leadId`, `agentId`, `propertyTitle`, `totalAmount`, `downPayment`, `installmentsCount`, `frequency`, `startDate`, and `status`; supports pagination.
+- `POST /installments/plans` — `{ "leadId": "...", "totalAmount": 25000000, "downPayment": 6000000, "installmentsCount": 12, "frequency": "Monthly", "startDate": "2027-01-15" }`. Create the plan and its pending installment schedule in one transaction; allow only leads in `Qualified`, `Site Visit`, `Negotiation`, or `Closed Won`; reject a duplicate plan for the same lead.
+- `GET /installments?planId={id}` — list installment rows with `id`, `planId`, `number` (0 = down payment), `dueDate`, `amount`, `paidAmount`, `status`, and `paidDate`; supports pagination.
+- `GET /payments` — list transaction rows with `id`, `installmentId`, `planId`, `leadId`, `amount`, `date`, `method`, `reference`, and `receiptNo`; supports pagination.
+- `POST /payments` — `{ "installmentId": "...", "amount": 250000, "method": "Bank Transfer", "reference": "TXN-123456" }`. Require an `Idempotency-Key` header (1–128 letters, numbers, dots, underscores, colons, or hyphens). Validate the outstanding balance and record a unique receipt number server-side; partial payments are supported. A new request returns `201`; a retry with the same key and equivalent payload returns the original response with `200` and `Idempotent-Replay: true`. Reusing a key with different payment details returns `409`.
+
+## Analytics and demo utilities
+
+- `GET /ml/metrics` — returns model algorithm/version, training/test row counts, `accuracy`, `precision`, `recall`, `f1`, `rocAuc`, `trainedAt`, `evaluated`, and optional `featureImportance` array. Metric values are fractions from 0 to 1. The current rule baseline responds with `evaluated: false`, zero row counts, null metrics and no feature-importance ranking; it does **not** claim to be a trained model.
+- `POST /demo/reset` — local development only. It requires an authenticated admin and is disabled unless `ESTATEIQ_DEMO_RESET=1` is set. Never enable this in a deployed service.
+- `GET /health` is available at `/api/health` and reports service/database status; it does not require authentication.
+
+The dashboard and analytics pages currently aggregate lead data in the browser. A future version can replace those calculations with dedicated summary endpoints without changing the visible page contract.
+
+## Implemented backend security and storage notes
+
+- SQLite persists locally at `backend/instance/estateiq.sqlite3` by default; set `ESTATEIQ_DATABASE` to override the path. The Node dev server serves only the allowlisted root pages plus `assets/` and `pages/`; backend source, databases, hidden files, and repository files return `404`.
+- Payment retry keys and their original response are persisted transactionally per authenticated user in `payment_idempotency`; do not remove that store independently of payment records.
+- Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes. Login returns a random bearer token; only its SHA-256 hash is stored in the `sessions` table. Remembered sessions are capped at seven days; tab-only sessions are capped at 12 hours.
+- Agent requests are scoped to the signed-in agent's records at the API layer. Admin-only assignment and role changes are enforced server-side; public registration always creates an agent.
+- Login/registration throttling is SQLite-backed and configurable with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS`. Set `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` to an installation-specific value for client-address pseudonymization. Reverse-proxy deployments need trusted proxy configuration.
+- Plan generation and payment recording use SQLite foreign keys and unique receipt numbers. Partial payments are accepted only up to the remaining installment balance.
+- Frontend CSV generation is capped at 5,000 data rows per download and tells the user when the result is truncated. Large data workflows should use paginated API calls.
+- `backend/requirements.txt` includes `tzdata` for Windows installations where `zoneinfo` cannot find the operating-system timezone database.
+- The default development credentials are intentionally seeded for the FYP demo. Change/remove them and use a production WSGI server, HTTPS, secure browser session handling, backups, monitoring, and deployment-specific security controls before public deployment.

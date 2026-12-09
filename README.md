@@ -1,0 +1,127 @@
+# EstateIQ — real-estate CRM prototype
+
+EstateIQ is a responsive real-estate CRM and analytics dashboard. The project now includes both the **browser frontend** and a working **Flask + SQLite API**. The browser UI sends same-origin `/api/*` requests to Flask through the Node development server's server-side proxy.
+
+> **Demo and model notice:** all seeded leads, contacts, activities and payments are fictional. `example.com` email addresses and synthetic phone numbers are test data. The API scores leads with the bundled evaluated **Logistic Regression** model (`ml-ensemble-v1.0`, trained on synthetic data) loaded from `ml/artifacts/`, and serves held-out metrics from `ml/artifacts/model_metrics.json`. Set `ESTATEIQ_USE_BASELINE=1` (or remove the artifacts) to fall back to the transparent `baseline-rules-v1` rule scorer, which reports no evaluated metrics.
+
+## Run the full app locally
+
+Requirements: Node.js 18+ and Python 3.10+.
+
+### 1. Install the backend dependency
+
+From the repository root:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate       # Windows: .venv\\Scripts\\activate
+pip install -r backend/requirements.txt
+```
+
+### 2. Start Flask in terminal one
+
+```bash
+source .venv/bin/activate
+python3 -m backend.app
+```
+
+The API listens on `http://127.0.0.1:5000` by default. The first start creates `backend/instance/estateiq.sqlite3` and seeds five demo accounts, 60 synthetic leads, and related sample CRM records. The SQLite database persists between restarts. Set `ESTATEIQ_DATABASE=/absolute/path/to/estateiq.sqlite3` to use a different file.
+
+Check it with:
+
+```bash
+curl http://127.0.0.1:5000/api/health
+```
+
+### 3. Start the frontend and same-origin API proxy in terminal two
+
+```bash
+ESTATEIQ_API_TARGET=http://127.0.0.1:5000 npm run dev
+```
+
+Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`.
+
+To run only the frontend in mock mode, set `apiBaseUrl: null` in `assets/js/config.js` and run `npm run dev` without `ESTATEIQ_API_TARGET`.
+
+### Demo accounts
+
+| Role | Email | Password |
+|---|---|---|
+| Admin | `admin@estateiq.com` | `Admin@123` |
+| Sales agent | `ayesha@estateiq.com` | `Agent@123` |
+| Sales agent | `hamza@estateiq.com` | `Agent@123` |
+| Sales agent | `sara@estateiq.com` | `Agent@123` |
+| Sales agent | `usman@estateiq.com` | `Agent@123` |
+
+The backend stores password hashes (PBKDF2-HMAC-SHA256), not the original passwords, and returns opaque bearer tokens whose hashes are stored in SQLite. Remembered sessions last at most seven days; unchecked “Keep me signed in” sessions are tab-scoped and last at most 12 hours. Public registration creates an `agent` only; it cannot grant admin access.
+
+## Backend features
+
+- SQLite schema with foreign keys, idempotent payment retries, and transactional installment/payment records.
+- Bearer-token login, agent registration, active-user listing and role/ownership checks.
+- Lead list/search/filter, detail, create, edit and delete; the lead pipeline uses server-side pagination and leads with financial plans cannot be deleted.
+- Paginated collection APIs with backward-compatible array responses; CSV downloads are capped at 5,000 data rows and warn when truncated.
+- Configurable login/registration rate limits with `429`/`Retry-After` responses.
+- Explainable `/ml/predict` scoring (trained `ml-ensemble-v1.0` when `ml/artifacts/` is present, deterministic `baseline-rules-v1` fallback otherwise) and `/ml/metrics` returning held-out evaluation metrics when an evaluated model is bundled.
+- Follow-up create, reschedule and completion with activity history and ownership transfer.
+- Eligible-stage installment plan generation (monthly or quarterly), schedules, partial payments, balance validation and unique receipt numbers.
+- Payment recording requires an `Idempotency-Key` header; identical retries return the original payment instead of inserting a duplicate.
+- Agent-scoped access to leads, follow-ups, plans, installments, payments and activity; admins can see the team.
+- Synthetic seed data from `ml/data/leads_synthetic.csv`; no real customer contact data is used.
+
+See [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) for request/response shapes and [`docs/BACKEND_REFERENCE.md`](docs/BACKEND_REFERENCE.md) for database tables, relationships, constraints, functions, and API handler responsibilities. All API paths are under `/api`.
+
+### Reset the synthetic demo database
+
+The reset endpoint is disabled by default. For a local demo only, restart Flask with:
+
+```bash
+ESTATEIQ_DEMO_RESET=1 python3 -m backend.app
+```
+
+Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enable this switch in a deployed environment. To reset manually, stop Flask and remove `backend/instance/estateiq.sqlite3` (and its `-wal`/`-shm` files, if present); the next startup will recreate it.
+
+## Tests
+
+```bash
+npm test                         # existing frontend/mock API + static proxy tests
+.venv/bin/python -m unittest backend.test_backend
+npm run test:all                 # runs both suites (activate the venv first)
+```
+
+The backend test suite uses temporary SQLite databases and covers auth/session expiry, rate limiting, pagination, ownership isolation and transfer, validation, scoring, follow-up lifecycle, installment schedules, payment idempotency, financial-history deletion protection, and protected demo reset.
+
+## Project layout
+
+```text
+assets/css/ and assets/js/       Responsive frontend and browser API adapter
+assets/js/config.js              API base URL (/api by default) and CRM options
+assets/js/api.js                 Shared mock/live API adapter
+backend/app.py                   Flask API routes, auth, validation and SQLite schema
+backend/seed.py                  Reproducible synthetic CRM seed data
+backend/scoring.py               Transparent non-ML scoring fallback
+backend/requirements.txt         Flask and timezone-data dependencies
+backend/test_backend.py          Backend API and authorization tests
+backend/instance/                Local SQLite file created on first backend start
+ml/data/leads_synthetic.csv      5,000 synthetic, non-PII example rows
+ml/generate_synthetic.py         Reproducible CSV generator
+pages/                           Authenticated CRM screens
+tools/dev-server.mjs             Static server and optional same-origin /api proxy
+tests/                            Frontend mock API and dev-server tests
+docs/API_CONTRACT.md             API contract and integration notes
+docs/BACKEND_REFERENCE.md        Database schema, relationships, functions and handlers
+docs/CODE_REVIEW.md              Code-review findings and remediations
+docs/QA_STATUS.md                Current browser and test verification
+```
+
+Regenerate the synthetic ML exercise data with:
+
+```bash
+npm run data:synthetic
+```
+
+The CSV is generated from a synthetic rule-based process and is suitable only for development/testing. It is not representative of a real property market and must not be used for business decisions or predictive-performance claims.
+
+## Deployment caveat
+
+This is an FYP prototype. Flask's built-in server and the included Node static/proxy server are for local development, not public production deployment. Production needs a supported WSGI server, HTTPS, secrets/session controls, backups, rate limiting and a deployment review. Replace `backend/scoring.py` with the approved trained model and verified held-out metrics before presenting production AI claims.

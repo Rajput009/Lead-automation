@@ -37,6 +37,11 @@
       '<div class="col-md-6"><label class="form-label" for="budgetMin">Budget from</label><div class="input-group"><span class="input-group-text">PKR</span><input class="form-control" id="budgetMin" name="budgetMin" type="number" min="0" step="100000" placeholder="10,000,000" value="' + inputValue(l.budgetMin) + '"></div></div>' +
       '<div class="col-md-6"><label class="form-label" for="budgetMax">Budget up to <span class="required-star">*</span></label><div class="input-group"><span class="input-group-text">PKR</span><input class="form-control" id="budgetMax" name="budgetMax" type="number" min="1" step="100000" placeholder="25,000,000" value="' + inputValue(l.budgetMax) + '" required></div></div>' +
       '<div class="col-md-6"><label class="form-label" for="timeline">Buying timeline <span class="required-star">*</span></label><select class="form-select" id="timeline" name="timeline" required>' + options(EQ.CONFIG.options.timelines, l.timeline, 'Select a timeline') + '</select></div>' +
+      '<div class="col-md-6"><label class="form-label" for="requiredSize">Required size</label><input class="form-control" id="requiredSize" name="requiredSize" type="number" min="0" step="any" value="' + inputValue(l.requiredSize) + '"></div>' +
+      '<div class="col-md-6"><label class="form-label" for="requiredBedrooms">Required bedrooms</label><input class="form-control" id="requiredBedrooms" name="requiredBedrooms" type="number" min="0" step="1" value="' + inputValue(l.requiredBedrooms) + '"></div>' +
+      '<div class="col-md-6"><label class="form-label" for="financingReadiness">Financing readiness</label><select class="form-select" id="financingReadiness" name="financingReadiness">' + options(EQ.CONFIG.options.financingReadiness, l.financingReadiness || 'Unknown') + '</select></div>' +
+      '<div class="col-md-6"><label class="form-label" for="preferredContactTime">Preferred contact time</label><input class="form-control" id="preferredContactTime" name="preferredContactTime" type="text" maxlength="100" placeholder="e.g. Evenings or weekends" value="' + inputValue(l.preferredContactTime) + '"></div>' +
+      '<div class="col-md-6"><label class="form-label" for="leadOutcome">Lead outcome</label><select class="form-select" id="leadOutcome" name="outcome"><option value=""></option>' + options(EQ.CONFIG.options.leadOutcomes, l.outcome || '') + '</select></div>' +
       '<div class="col-md-6"><label class="form-label" for="leadStatus">Pipeline stage</label><select class="form-select" id="leadStatus" name="status">' + options(EQ.CONFIG.options.statuses, l.status || 'New') + '</select></div>' +
       '</div></section>' +
       '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Notes for your team</h2><p class="section-subtitle">Record preferences, context or anything to remember before reaching out.</p></div></div><textarea class="form-control" id="leadNotes" name="notes" rows="4" placeholder="Client preferences, questions, next steps...">' + inputValue(l.notes) + '</textarea></section>' +
@@ -83,7 +88,14 @@
     if (!field('source') || !field('propertyType') || !field('purpose') || !field('timeline') || !field('location') || !budgetMax) return U.toast('Complete all required property and budget fields.', 'warning');
     if (budgetMin && budgetMin > budgetMax) return U.toast('The “Budget from” value must be less than or equal to “Budget up to”.', 'warning');
     if (document.getElementById('scheduleFirst').checked && !document.getElementById('firstFollowupAt').value) return U.toast('Choose a date and time for the follow-up, or switch the reminder off.', 'warning');
-    var payload = { name: name, phone: phone, email: email, source: field('source'), propertyType: field('propertyType'), propertyTitle: field('propertyTitle') || field('propertyType') + ' · ' + field('location'), location: field('location'), budgetMin: budgetMin, budgetMax: budgetMax, purpose: field('purpose'), timeline: field('timeline'), status: field('status') || 'New', notes: field('notes') };
+    var payload = {
+      name: name, phone: phone, email: email, source: field('source'), propertyType: field('propertyType'),
+      propertyTitle: field('propertyTitle') || field('propertyType') + ' · ' + field('location'), location: field('location'),
+      budgetMin: budgetMin, budgetMax: budgetMax, purpose: field('purpose'), timeline: field('timeline'),
+      status: field('status') || 'New', notes: field('notes'), requiredSize: field('requiredSize') || null,
+      requiredBedrooms: field('requiredBedrooms') || null, financingReadiness: field('financingReadiness') || 'Unknown',
+      preferredContactTime: field('preferredContactTime'), outcome: field('outcome')
+    };
     if (user.role === 'admin') payload.agentId = field('agentId');
     var button = document.getElementById('saveLeadButton');
     U.setLoading(button, true, id ? 'Saving changes...' : 'Saving lead...');

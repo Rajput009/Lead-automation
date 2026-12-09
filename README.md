@@ -14,6 +14,9 @@ The screenshots below were captured from the running application using only its 
 - Role-based admin and agent workspaces.
 - Remember-me session handling.
 - Public registration for sales agents in live API mode; published demo credentials are for local synthetic data only.
+- **Public customer inquiry:** [`public-inquiry.html`](public-inquiry.html); separate from agent registration; consent + honeypot; requirements intake; assigned agent; `Pending Response`; no customer account is created.
+- **Team management (admin):** create/edit team members; admin/agent roles; contact details; active/inactive; admin-generated password reset; last-active-admin protection; session revocation on deactivation.
+- **In-app notifications:** due/overdue follow-ups; due/overdue payments; new inquiries; deal updates; unread counts; mark read / mark all read. External email/SMS/WhatsApp delivery is not included.
 
 ### Dashboard
 ![EstateIQ admin dashboard with KPIs, today's follow-ups, pipeline insights, team performance, and recent activity](docs/screenshots/dashboard.jpg)
@@ -22,6 +25,15 @@ The screenshots below were captured from the running application using only its 
 - Priority leads, today's and overdue reminders, pipeline stage progress, source breakdown, and recent activity.
 - Admin team performance and agent-specific dashboards.
 - Context-aware next actions and quick navigation.
+- Property matching, Deal/Booking, payment, and matching-result summaries.
+- Separate active/completed deal counts, received, pending, overdue, and property inventory status.
+
+### Property inventory & matching
+- **Properties:** add/edit/delete inventory; location; type; purpose; price; size + unit; bedrooms; features; image URL; `Available / Reserved / Sold`; search + filters.
+- **Requirements:** leads collect required size, required bedrooms, financing readiness, preferred contact time, and structured outcome in addition to budget, location, type, purpose, timeline, and preferred property.
+- **Transparent matching:** rank available properties by **location + budget + type + size/bedrooms**; `matchScore`, matching reasons, unmet requirements; exact match; clearly labelled alternatives; no-match; top-N results; saved `property_matches` records.
+- **AI separation:** existing `score` / Hot/Warm/Cold predicts conversion propensity; `matchScore` evaluates property suitability. **No model retraining is required.** Simply adding property matching does not change `ml-ensemble-v1.0`.
+- `Flat`, `Apartment`, `House`, `Villa`, `Plot`, and `Commercial` property types; `Booking`, `Closed Won`, `Closed Lost`, `Not Interested`, `No Match`, `Property Unavailable`, `Pending Response`, `Information Only`, and other outcomes where implemented.
 
 ### Lead management
 ![EstateIQ lead pipeline with search, filters, AI score, stage, temperature, ownership, budget, and pagination](docs/screenshots/leads.jpg)
@@ -50,12 +62,22 @@ The screenshots below were captured from the running application using only its 
 - Edit, reschedule, complete, schedule, and inspect follow-ups where permitted.
 - Create an installment plan for eligible stages.
 
+### Recommendations + Deal / Booking
+- Recommend suitable available properties.
+- Contact information; schedule a site visit.
+- Select a property; create a **Booking**; save `agreedPrice`, `bookingAmount`, notes; track `Negotiation / Booking / Closed Won / Closed Lost`.
+- Link deal + property to installment plans and payments.
+- Mark a Booking `Closed Won` (property `Sold`) or `Closed Lost` (property released when appropriate).
+- Ownership transfers carry follow-ups, deals, payment plans; historical activity actors are preserved.
+- Not every lead reaches a deal; explicit no-match / property-unavailable / not-interested outcomes are supported.
+
 ### Follow-ups
 ![EstateIQ follow-ups page with upcoming, overdue, completed, scheduling, rescheduling, completion, filters, and search](docs/screenshots/follow-ups.jpg)
 
 - Schedule calls, WhatsApp, email, meetings, and site visits.
 - **Today, Overdue, Upcoming, Completed**, and **All** views.
 - Search, reschedule, add notes, record outcomes, complete, and review history.
+- Structured customer response: Interested / Not Interested / Pending Response / Requested Alternatives / Requested Callback / Site Visit Scheduled / No Match / Property Unavailable / Information Only.
 - Admin team scope and per-agent filtering; agents see their own records.
 - Follow-up counts and automatic lead scoring refresh after completion.
 
@@ -67,6 +89,8 @@ The screenshots below were captured from the running application using only its 
 - Eligible-stage checks and one-plan-per-lead protection.
 - Partial and full payments, balance validation, payment methods, references, receipts, and overdue tracking.
 - **Plans** and **Payments** views, upcoming collections, schedule details, receipt copying, CSV export, and role-scoped records.
+- Full payment-history pagination (not limited to the 20 most recent transactions); CSV exports can include up to 5,000 rows.
+- Optional `propertyId`, `dealId`, `propertyTitle`, `agreedPrice`, and `bookingAmount` linkage for booked properties.
 - Idempotent payment retries, transactional balances, unique receipts, and financial-history preservation.
 
 ### Analytics & reports
@@ -132,13 +156,15 @@ The backend stores password hashes (PBKDF2-HMAC-SHA256), not the original passwo
 ## Backend features
 
 - SQLite schema with foreign keys, idempotent payment retries, and transactional installment/payment records.
-- Bearer-token login, agent registration, active-user listing and role/ownership checks.
+- Bearer-token login, agent registration, active-user listing and role/ownership checks; protected admin team management.
 - Lead list/search/filter, detail, create, edit and delete; the lead pipeline uses server-side pagination and leads with financial plans cannot be deleted.
 - Paginated collection APIs with backward-compatible array responses; CSV downloads are capped at 5,000 data rows and warn when truncated.
 - Configurable login/registration rate limits with `429`/`Retry-After` responses.
 - Explainable `/ml/predict` scoring (trained `ml-ensemble-v1.0` when `ml/artifacts/` is present, deterministic `baseline-rules-v1` fallback otherwise) and `/ml/metrics` returning held-out evaluation metrics when an evaluated model is bundled.
-- Follow-up create, reschedule and completion with activity history and ownership transfer.
-- Eligible-stage installment plan generation (monthly or quarterly), schedules, partial payments, balance validation and unique receipt numbers.
+- Property inventory + matching + recommendations; transparent matching; available-only inventory; match score + reasons; exact/alternative/no-match; `property_matches`.
+- Deal/Booking + payment linkage; Booking; agreed price; selected property; payment plan property/deal IDs; property status `Available / Reserved / Sold`.
+- Follow-up create, reschedule and completion with activity history, ownership transfer, customer response; in-app notification synchronization.
+- Eligible-stage installment plan generation (monthly or quarterly), schedules, partial payments, balance validation and unique receipt numbers; `Booking` is payment-plan eligible.
 - Payment recording requires an `Idempotency-Key` header; identical retries return the original payment instead of inserting a duplicate.
 - Agent-scoped access to leads, follow-ups, plans, installments, payments and activity; admins can see the team.
 - Synthetic seed data from `ml/data/leads_synthetic.csv`; no real customer contact data is used.

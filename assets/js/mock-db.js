@@ -10,7 +10,7 @@
   var EQ = (window.EQ = window.EQ || {});
   var C = EQ.CONFIG;
   var DAY = 86400000;
-  var DB_VERSION = 1;
+  var DB_VERSION = 2;
 
   /* ---------- reference data ---------- */
 
@@ -41,6 +41,7 @@
 
   var TYPE_INFO = {
     'Apartment': { sizes: ['2 Bed', '3 Bed', 'Penthouse'], min: 9e6, max: 70e6 },
+    'Flat': { sizes: ['2 Bed', '3 Bed', 'Penthouse'], min: 9e6, max: 70e6 },
     'House': { sizes: ['5 Marla', '10 Marla', '1 Kanal'], min: 25e6, max: 180e6 },
     'Villa': { sizes: ['1 Kanal', '2 Kanal'], min: 60e6, max: 350e6 },
     'Plot': { sizes: ['5 Marla', '10 Marla', '1 Kanal'], min: 6e6, max: 45e6 },
@@ -57,11 +58,11 @@
   // How old (in days) leads in each status usually are, and how many follow-ups they have had.
   var STATUS_AGE = {
     'New': [0, 25], 'Contacted': [2, 60], 'Qualified': [5, 90], 'Site Visit': [10, 120],
-    'Negotiation': [20, 160], 'Closed Won': [60, 330], 'Closed Lost': [30, 240]
+    'Negotiation': [20, 160], 'Booking': [20, 180], 'Closed Won': [60, 330], 'Closed Lost': [30, 240]
   };
   var STATUS_FOLLOWUPS = {
     'New': [0, 1], 'Contacted': [1, 2], 'Qualified': [2, 3], 'Site Visit': [3, 4],
-    'Negotiation': [4, 5], 'Closed Won': [5, 5], 'Closed Lost': [1, 3]
+    'Negotiation': [4, 5], 'Booking': [5, 5], 'Closed Won': [5, 5], 'Closed Lost': [1, 3]
   };
 
   var LEAD_NOTES = [
@@ -150,6 +151,14 @@
     });
 
     var leads = [], followups = [], plans = [], installments = [], payments = [], activities = [];
+    var properties = [
+      { id: 'property_1', propertyTitle: 'Modern Family House', title: 'Modern Family House', location: 'Chakwal City', propertyType: 'House', purpose: 'Buy', price: 24000000, size: 1200, sizeUnit: 'sqft', bedrooms: 4, features: ['Parking', 'Covered kitchen'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -30)), updatedAt: iso(addDays(now, -30)) },
+      { id: 'property_2', propertyTitle: 'City Centre Apartment', title: 'City Centre Apartment', location: 'Chakwal City', propertyType: 'Apartment', purpose: 'Buy', price: 18000000, size: 900, sizeUnit: 'sqft', bedrooms: 3, features: ['Lift', 'Security'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -25)), updatedAt: iso(addDays(now, -25)) },
+      { id: 'property_3', propertyTitle: 'DHA Family Villa', title: 'DHA Family Villa', location: 'DHA Phase 2, Karachi', propertyType: 'Villa', purpose: 'Buy', price: 65000000, size: 3000, sizeUnit: 'sqft', bedrooms: 5, features: ['Garden', 'Servant quarter'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -20)), updatedAt: iso(addDays(now, -20)) },
+      { id: 'property_4', propertyTitle: 'F-10 Residential Plot', title: 'F-10 Residential Plot', location: 'F-10, Islamabad', propertyType: 'Plot', purpose: 'Invest', price: 30000000, size: 125, sizeUnit: 'marla', bedrooms: null, features: ['Corner', 'Metalled road'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -15)), updatedAt: iso(addDays(now, -15)) },
+      { id: 'property_5', propertyTitle: 'Gulberg Commercial Shop', title: 'Gulberg Commercial Shop', location: 'Gulberg III, Lahore', propertyType: 'Commercial', purpose: 'Rent', price: 15000000, size: 700, sizeUnit: 'sqft', bedrooms: null, features: ['Main road', 'Covered parking'], status: 'Reserved', imageUrl: '', createdAt: iso(addDays(now, -10)), updatedAt: iso(addDays(now, -10)) }
+    ];
+    var deals = [], notifications = [];
     var goodSources = ['Referral', 'Walk-in', 'Property Portal', 'Website'];
     var poorSources = ['Cold Call', 'Social Media', 'Billboard', 'Website'];
     var FOLLOWUP_TYPES = ['Call', 'WhatsApp', 'Email', 'Meeting', 'Site Visit'];
@@ -225,7 +234,12 @@
         createdAt: iso(createdAt),
         updatedAt: iso(lastContactAt || createdAt),
         lastContactAt: lastContactAt ? iso(lastContactAt) : null,
-        followupsDone: followupsDone
+        followupsDone: followupsDone,
+        requiredSize: null,
+        requiredBedrooms: null,
+        financingReadiness: 'Unknown',
+        preferredContactTime: '',
+        outcome: status === 'Closed Won' ? 'Interested' : status === 'Closed Lost' ? 'Not Interested' : ''
       };
 
       if (EQ.mockModel) {
@@ -254,7 +268,8 @@
           id: 'fu_' + lead.id + '_' + (k + 1),
           leadId: lead.id, agentId: agentId, type: fType,
           dueAt: iso(at), status: 'Completed', completedAt: iso(at),
-          outcome: pick(OUTCOMES), notes: '', createdAt: iso(addDays(at, -2))
+          outcome: pick(OUTCOMES), notes: '', createdAt: iso(addDays(at, -2)),
+          customerResponse: pick(['Interested', 'Not Interested', 'Pending Response', 'Requested Alternatives', 'Information Only'])
         });
         activities.push({
           id: 'act_f' + i + '_' + k, leadId: lead.id, agentId: agentId, type: 'followup_completed',
@@ -274,7 +289,8 @@
           id: 'fu_' + lead.id + '_next',
           leadId: lead.id, agentId: agentId, type: pick(FOLLOWUP_TYPES),
           dueAt: iso(due), status: 'Pending', completedAt: null, outcome: '',
-          notes: pick(FOLLOWUP_NOTES), createdAt: iso(addDays(now, -int(1, 3)))
+          notes: pick(FOLLOWUP_NOTES), createdAt: iso(addDays(now, -int(1, 3))),
+          customerResponse: ''
         });
       }
 
@@ -300,7 +316,7 @@
 
       plans.push({
         id: planId, leadId: lead.id, agentId: lead.agentId,
-        propertyTitle: lead.propertyTitle, totalAmount: total, downPayment: dp,
+        propertyTitle: lead.propertyTitle, propertyId: null, dealId: null, totalAmount: total, downPayment: dp,
         installmentsCount: n, frequency: 'Monthly', startDate: isoDate(start),
         status: 'Active', createdAt: iso(start)
       });
@@ -333,7 +349,7 @@
         receiptSeq++;
         payments.push({
           id: 'pay_' + receiptSeq, installmentId: p.installmentId, planId: planId, leadId: lead.id,
-          amount: p.amount, date: p.date, method: pick(METHODS),
+          propertyId: null, dealId: null, amount: p.amount, date: p.date, method: pick(METHODS),
           reference: 'TXN-' + int(100000, 999999), receiptNo: 'RCP-' + now.getFullYear() + '-' + receiptSeq
         });
         activities.push({
@@ -379,6 +395,9 @@
       seededAt: Date.now(),
       users: users,
       leads: leads,
+      properties: properties,
+      deals: deals,
+      notifications: notifications,
       followups: followups,
       plans: plans,
       installments: installments,

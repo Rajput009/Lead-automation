@@ -72,9 +72,9 @@
 
 ## Verification performed
 
-- `npm test`: **21 frontend tests passed**.
-- `.venv/bin/python -m unittest backend.test_backend`: **8 backend tests passed** against temporary test databases.
-- Coverage now includes remember-me storage/expiry, login payload choice, mock/API pagination, CSV row caps, backend session TTLs, auth throttling, and paginated collection responses, alongside the earlier regressions.
+- `npm test`: **25 frontend tests passed**.
+- `.venv/bin/python -m unittest discover`: **15 backend tests passed** against temporary test databases.
+- Coverage now includes remember-me storage/expiry, login payload choice, mock/API pagination, CSV row caps, backend session TTLs, auth throttling, paginated collection responses, property matching + Booking + payment links, public inquiries, notifications, team management, and payment history, alongside the earlier regressions.
 - JavaScript syntax checks (`node --check` across app scripts, pages, tools, and tests) and Python compilation checks passed.
 - HTTP regression tests exercised the static-server allowlist and same-origin API proxy, including payment idempotency-header forwarding.
 - The persistent demo database was not used by the backend regression tests; test leads and payments are synthetic and isolated in temporary databases.

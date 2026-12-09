@@ -11,7 +11,7 @@
   var U = EQ.utils;
 
   // Lead stages in which installment plans can be created; keep in sync with backend PLAN_ELIGIBLE_STATUSES.
-  var PLAN_ELIGIBLE_STATUSES = ['Qualified', 'Site Visit', 'Negotiation', 'Closed Won'];
+  var PLAN_ELIGIBLE_STATUSES = ['Qualified', 'Site Visit', 'Negotiation', 'Booking', 'Closed Won'];
 
   function clone(value) {
     return value == null ? value : JSON.parse(JSON.stringify(value));
@@ -215,7 +215,12 @@
           temperature: 'Cold', score: 0, probability: 0, factors: [], modelVersion: EQ.mockModel.version,
           agentId: payload.agentId || (session && session.role === 'agent' ? session.id : (db().users.find(function (x) { return x.role === 'agent'; }) || {}).id),
           notes: String(payload.notes || '').trim(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-          lastContactAt: null, followupsDone: 0
+          lastContactAt: null, followupsDone: 0,
+          requiredSize: payload.requiredSize === '' || payload.requiredSize == null ? null : Number(payload.requiredSize),
+          requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),
+          financingReadiness: payload.financingReadiness || 'Unknown',
+          preferredContactTime: String(payload.preferredContactTime || '').trim(),
+          outcome: payload.outcome || ''
         };
         recalculate(lead);
         db().leads.unshift(lead);
@@ -245,6 +250,7 @@
         if (lead.agentId !== previousOwner) {
           db().followups.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           db().plans.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
+          (db().deals || []).filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           activity(lead.id, session ? session.id : lead.agentId, 'lead_reassigned', 'Lead ownership transferred from ' + previousOwner + ' to ' + lead.agentId);
         } else {
           activity(lead.id, session ? session.id : lead.agentId, 'lead_updated', 'Lead details updated for ' + lead.name);
@@ -266,6 +272,78 @@
         db().activities = db().activities.filter(function (x) { return x.leadId !== id; });
         persist();
         return { success: true };
+      });
+    },
+
+    getProperties: function (filters) {
+      filters = filters || {};
+      return request('GET', '/properties' + queryString(filters), null, function () {
+        var rows = db().properties.slice();
+        if (filters.status) rows = rows.filter(function (p) { return p.status === filters.status; });
+        if (filters.propertyType) rows = rows.filter(function (p) { return p.propertyType === filters.propertyType; });
+        if (filters.purpose) rows = rows.filter(function (p) { return p.purpose === filters.purpose; });
+        var q = String(filters.q || filters.search || '').trim().toLowerCase();
+        if (q) rows = rows.filter(function (p) { return [p.propertyTitle, p.title, p.location, p.propertyType, (p.features || []).join(' ')].join(' ').toLowerCase().indexOf(q) !== -1; });
+        return rows.sort(function (a, b) { return String(a.propertyTitle || a.title).localeCompare(String(b.propertyTitle || b.title)); });
+      });
+    },
+
+    saveProperty: function (payload) {
+      return request('POST', '/properties', payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        var title = String(payload.propertyTitle || payload.title || '').trim();
+        var location = String(payload.location || '').trim();
+        if (!title || !location) throw new Error('Property title and location are required.');
+        var now = new Date().toISOString();
+        var prop = {
+          id: U.uid('property'), propertyTitle: title, title: title, location: location,
+          propertyType: payload.propertyType || 'Apartment', purpose: payload.purpose || 'Buy',
+          price: Math.max(0, Number(payload.price) || 0), size: payload.size === '' || payload.size == null ? null : Number(payload.size),
+          sizeUnit: payload.sizeUnit || 'sqft', bedrooms: payload.bedrooms === '' || payload.bedrooms == null ? null : Number(payload.bedrooms),
+          features: Array.isArray(payload.features) ? payload.features : String(payload.features || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean),
+          status: payload.status || 'Available', imageUrl: String(payload.imageUrl || '').trim(), createdAt: now, updatedAt: now
+        };
+        db().properties.push(prop); persist(); return prop;
+      });
+    },
+
+    updateProperty: function (id, payload) {
+      return request('PATCH', '/properties/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        var prop = db().properties.find(function (x) { return x.id === id; });
+        if (!prop) throw new Error('Property not found.');
+        Object.keys(payload).forEach(function (key) { if (payload[key] !== undefined) prop[key] = payload[key]; });
+        if (payload.title != null && payload.propertyTitle == null) prop.propertyTitle = payload.title;
+        if (payload.propertyTitle != null) prop.title = payload.propertyTitle;
+        prop.updatedAt = new Date().toISOString(); persist(); return prop;
+      });
+    },
+
+    deleteProperty: function (id) {
+      return request('DELETE', '/properties/' + encodeURIComponent(id), null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        if (db().deals.some(function (x) { return x.propertyId === id; })) throw new Error('A property linked to a deal cannot be deleted.');
+        if (db().plans.some(function (x) { return x.propertyId === id; })) throw new Error('A property with payment history cannot be deleted.');
+        db().properties = db().properties.filter(function (x) { return x.id !== id; }); persist(); return { success: true };
+      });
+    },
+
+    getMatches: function (leadId, limit) {
+      var query = limit ? '?limit=' + encodeURIComponent(limit) : '';
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/matches' + query, null, function () {
+        var lead = leadById(leadId); if (!lead) throw new Error('Lead not found.');
+        return EQ.matching.matchProperties(lead, db().properties, limit || 5);
+      });
+    },
+
+    refreshMatches: function (leadId, limit) {
+      var query = limit ? '?limit=' + encodeURIComponent(limit) : '';
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/matches/refresh' + query, {}, function () {
+        var lead = leadById(leadId); if (!lead) throw new Error('Lead not found.');
+        return EQ.matching.matchProperties(lead, db().properties, limit || 5);
       });
     },
 
@@ -335,6 +413,7 @@
         f.completedAt = new Date().toISOString();
         f.outcome = String((payload && payload.outcome) || 'Completed');
         f.notes = String((payload && payload.notes) || f.notes || '').trim();
+        f.customerResponse = String((payload && payload.customerResponse) || '').trim();
         var lead = leadById(f.leadId);
         if (lead) {
           lead.lastContactAt = f.completedAt;
@@ -368,9 +447,13 @@
         if (C.options.frequencies.indexOf(frequency) < 0) throw new Error('Choose a supported payment frequency.');
         var start = U.parseDate(payload.startDate) || U.addDays(new Date(), 30);
         var planId = U.uid('plan');
+        var deal = db().deals.find(function (x) { return x.leadId === lead.id; }) || null;
+        var linkedProperty = deal ? db().properties.find(function (x) { return x.id === deal.propertyId; }) : null;
         var plan = {
           id: planId, leadId: lead.id, agentId: lead.agentId,
-          propertyTitle: lead.propertyTitle, totalAmount: total, downPayment: down,
+          propertyTitle: linkedProperty ? (linkedProperty.propertyTitle || linkedProperty.title) : lead.propertyTitle,
+          propertyId: deal ? deal.propertyId : null, dealId: deal ? deal.id : null,
+          totalAmount: total, downPayment: down,
           installmentsCount: count, frequency: frequency, startDate: U.toISODate(start),
           status: 'Active', createdAt: new Date().toISOString()
         };
@@ -398,7 +481,9 @@
     },
 
     getPayments: function () {
-      return request('GET', '/payments', null, function () { return db().payments.slice().sort(function (a, b) { return new Date(b.date) - new Date(a.date); }); });
+      return request('GET', '/payments' + (C.apiBaseUrl ? '?page=1&pageSize=5000' : ''), null, function () {
+        return db().payments.slice().sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+      }).then(function (result) { return result && result.items ? result.items : (result || []); });
     },
 
     recordPayment: function (payload, idempotencyKey) {
@@ -434,6 +519,7 @@
         ins.paidDate = new Date().toISOString().slice(0, 10);
         var payment = {
           id: U.uid('pay'), installmentId: ins.id, planId: plan.id, leadId: plan.leadId,
+          propertyId: plan.propertyId || null, dealId: plan.dealId || null,
           amount: amount, date: ins.paidDate, method: payload.method || 'Bank Transfer',
           reference: String(payload.reference || ('TXN-' + Math.floor(100000 + Math.random() * 900000))),
           receiptNo: 'RCP-' + new Date().getFullYear() + '-' + String(Date.now()).slice(-6)
@@ -461,6 +547,139 @@
         if (filters.agentId) rows = rows.filter(function (x) { return x.agentId === filters.agentId; });
         if (filters.limit) rows = rows.slice(0, Number(filters.limit));
         return rows.sort(function (a, b) { return new Date(b.at) - new Date(a.at); });
+      });
+    },
+
+    selectMatch: function (leadId, propertyId, payload) {
+      payload = payload || {};
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/matches/' + encodeURIComponent(propertyId) + '/select', payload, function () {
+        var lead = leadById(leadId); if (!lead) throw new Error('Lead not found.');
+        var prop = db().properties.find(function (x) { return x.id === propertyId; });
+        if (!prop || prop.status !== 'Available') throw new Error('Choose an available property.');
+        if (db().deals.some(function (x) { return x.leadId === leadId; })) throw new Error('This lead already has a deal.');
+        if (db().deals.some(function (x) { return x.propertyId === propertyId && ['Booking', 'Closed Won'].indexOf(x.stage) !== -1; })) throw new Error('This property is already reserved.');
+        var session = EQ.auth && EQ.auth.current();
+        var deal = {
+          id: U.uid('deal'), leadId: leadId, propertyId: propertyId, agentId: lead.agentId,
+          stage: 'Booking', agreedPrice: Math.round(Number(payload.agreedPrice == null ? prop.price : payload.agreedPrice) || 0),
+          bookingAmount: Math.round(Number(payload.bookingAmount || 0) || 0), notes: String(payload.notes || '').trim(),
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+        };
+        db().deals.push(deal); prop.status = 'Reserved'; prop.updatedAt = deal.updatedAt; lead.status = 'Booking'; lead.updatedAt = deal.updatedAt;
+        activity(leadId, session ? session.id : lead.agentId, 'deal_created', 'Created Booking for ' + (prop.propertyTitle || prop.title));
+        recalculate(lead); persist(); return deal;
+      });
+    },
+
+    createDeal: function (payload) {
+      if (C.apiBaseUrl) return request('POST', '/deals', payload, null);
+      return EQ.api.selectMatch(payload.leadId, payload.propertyId, payload);
+    },
+
+    getDeals: function () {
+      return request('GET', '/deals', null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        var rows = db().deals.slice();
+        if (session && session.role !== 'admin') rows = rows.filter(function (x) { return x.agentId === session.id; });
+        return rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
+      });
+    },
+
+    updateDeal: function (id, payload) {
+      return request('PATCH', '/deals/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        var deal = db().deals.find(function (x) { return x.id === id; });
+        if (!deal || (session && session.role !== 'admin' && deal.agentId !== session.id)) throw new Error('Deal not found.');
+        var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
+        if (payload.stage) deal.stage = payload.stage;
+        if (payload.agreedPrice != null) deal.agreedPrice = Number(payload.agreedPrice) || 0;
+        if (payload.bookingAmount != null) deal.bookingAmount = Number(payload.bookingAmount) || 0;
+        if (payload.notes !== undefined) deal.notes = String(payload.notes || '').trim();
+        deal.updatedAt = new Date().toISOString();
+        var lead = leadById(deal.leadId); if (lead) { lead.status = deal.stage; lead.updatedAt = deal.updatedAt; recalculate(lead); }
+        if (prop) {
+          if (deal.stage === 'Closed Won') prop.status = 'Sold';
+          else if (deal.stage === 'Closed Lost') prop.status = 'Available';
+          else prop.status = 'Reserved';
+          prop.updatedAt = deal.updatedAt;
+        }
+        persist(); return deal;
+      });
+    },
+
+    submitInquiry: function (payload) {
+      return request('POST', '/inquiries', payload, function () {
+        var session = db().users.find(function (x) { return x.role === 'agent' && x.active !== false; }) || db().users.find(function (x) { return x.role === 'admin'; });
+        var id = U.uid('lead'); var now = new Date().toISOString();
+        var propertyType = payload.propertyType || 'Apartment'; var location = String(payload.location || '').trim();
+        var lead = {
+          id: id, name: String(payload.name || '').trim(), email: String(payload.email || '').trim(), phone: String(payload.phone || '').trim(),
+          source: 'Website', propertyType: propertyType, propertyTitle: String(payload.propertyTitle || (propertyType + ' · ' + location)).trim(),
+          location: location, budgetMin: Number(payload.budgetMin) || 0, budgetMax: Number(payload.budgetMax) || 0,
+          purpose: payload.purpose || 'Buy', timeline: payload.timeline || '1-3 Months', status: 'New', temperature: 'Cold',
+          score: 0, probability: 0, factors: [], modelVersion: EQ.mockModel.version, agentId: session ? session.id : null,
+          notes: String(payload.notes || '').trim(), createdAt: now, updatedAt: now, lastContactAt: null, followupsDone: 0,
+          requiredSize: payload.requiredSize === '' || payload.requiredSize == null ? null : Number(payload.requiredSize),
+          requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),
+          financingReadiness: payload.financingReadiness || 'Unknown', preferredContactTime: String(payload.preferredContactTime || '').trim(),
+          outcome: 'Pending Response'
+        };
+        recalculate(lead); db().leads.unshift(lead); persist(); return { success: true, id: id, message: 'Your inquiry has been received.' };
+      });
+    },
+
+    getTeam: function () {
+      return request('GET', '/team', null, function () { return db().users.slice(); });
+    },
+
+    saveTeamMember: function (payload) {
+      return request('POST', '/team', payload, function () {
+        var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        var email = String(payload.email || '').trim().toLowerCase();
+        if (db().users.some(function (x) { return x.email.toLowerCase() === email; })) throw new Error('An account with this email already exists.');
+        var user = { id: U.uid('user'), name: String(payload.name || '').trim(), email: email, password: payload.password, role: payload.role || 'agent', phone: payload.phone || '', title: payload.title || 'Sales Agent', active: payload.active !== false, createdAt: new Date().toISOString() };
+        db().users.push(user); persist(); return user;
+      });
+    },
+
+    updateTeamMember: function (id, payload) {
+      return request('PATCH', '/team/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        var user = db().users.find(function (x) { return x.id === id; }); if (!user) throw new Error('User not found.');
+        Object.keys(payload).forEach(function (key) { if (key !== 'newPassword' && payload[key] !== undefined) user[key] = payload[key]; });
+        if (payload.newPassword) user.password = payload.newPassword;
+        persist(); return user;
+      });
+    },
+
+    getNotifications: function () {
+      return request('GET', '/notifications', null, function () {
+        var session = EQ.auth && EQ.auth.current(); var userId = session ? session.id : '';
+        var rows = (db().notifications || []).filter(function (x) { return x.userId === userId; });
+        // Reuse due in-app reminders in mock mode.
+        var leadMap = {}; db().leads.forEach(function (l) { leadMap[l.id] = l; });
+        db().followups.filter(function (f) { return f.status === 'Pending' && f.agentId === userId && new Date(f.dueAt) <= new Date(); }).slice(0, 50).forEach(function (f) {
+          var id = 'followup_due_' + f.id; if (rows.some(function (x) { return x.id === id; })) return;
+          var n = { id: id, userId: userId, leadId: f.leadId, type: 'followup', title: f.type + ' due', body: (leadMap[f.leadId] ? leadMap[f.leadId].name : 'Lead') + ' · ' + (f.notes || 'Follow-up scheduled'), createdAt: new Date().toISOString(), readAt: null, unread: true };
+          (db().notifications || (db().notifications = [])).push(n); rows.push(n);
+        });
+        persist();
+        rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
+        return { items: rows, notifications: rows, unreadCount: rows.filter(function (x) { return !x.readAt; }).length };
+      });
+    },
+
+    markNotificationRead: function (id) {
+      return request('PATCH', '/notifications/' + encodeURIComponent(id) + '/read', {}, function () {
+        var session = EQ.auth && EQ.auth.current(); var n = (db().notifications || []).find(function (x) { return x.id === id && x.userId === (session ? session.id : ''); });
+        if (!n) throw new Error('Notification not found.'); if (!n.readAt) { n.readAt = new Date().toISOString(); n.unread = false; persist(); } return n;
+      });
+    },
+
+    markAllNotificationsRead: function () {
+      return request('POST', '/notifications/read-all', {}, function () {
+        var session = EQ.auth && EQ.auth.current(); var userId = session ? session.id : '';
+        (db().notifications || []).forEach(function (n) { if (n.userId === userId && !n.readAt) { n.readAt = new Date().toISOString(); n.unread = false; } }); persist(); return { success: true };
       });
     },
 

@@ -69,6 +69,24 @@ The schema below documents the DDL in `backend/app.py::SCHEMA`. `NOT NULL` is om
 | `created_at` | `TEXT` | Required timestamp. |
 | `expires_at` | `TEXT` | Required expiration timestamp checked on authenticated requests. |
 
+### `properties`
+
+| Column | SQLite type | Rules / meaning |
+|---|---|---|
+| `id` | `TEXT` | Primary key. |
+| `title` | `TEXT` | Required property title. |
+| `location` | `TEXT` | Required location. |
+| `property_type` | `TEXT` | `Apartment`, `Flat`, `House`, `Villa`, `Plot`, `Commercial`. |
+| `purpose` | `TEXT` | `Buy`, `Invest`, `Rent`; default `Buy`. |
+| `price` | `INTEGER` | Required PKR; check `>= 0`. |
+| `size` | `REAL` | Nullable size. |
+| `size_unit` | `TEXT` | `sqft`, `sqm`, `marla`, `kanal`, `acre`; default `sqft`. |
+| `bedrooms` | `INTEGER` | Nullable nonnegative count. |
+| `features_json` | `TEXT` | JSON array; default `[]`. |
+| `status` | `TEXT` | `Available`, `Reserved`, `Sold`; default `Available`. |
+| `image_url` | `TEXT` | Required; defaults empty; image link/path, no binary upload. |
+| `created_at` / `updated_at` | `TEXT` | Required timestamps. |
+
 ### `leads`
 
 | Column | SQLite type | Rules / meaning |
@@ -97,17 +115,22 @@ The schema below documents the DDL in `backend/app.py::SCHEMA`. `NOT NULL` is om
 | `updated_at` | `TEXT` | Required timestamp. |
 | `last_contact_at` | `TEXT` | Nullable timestamp. |
 | `followups_done` | `INTEGER` | Required; defaults to `0`; check `>= 0`. |
+| `required_size` | `REAL` | Nullable required property size from customer. |
+| `required_bedrooms` | `INTEGER` | Nullable required bedroom count. |
+| `financing_readiness` | `TEXT` | Required; `Unknown`, `Ready / Self-funded`, `Financing Required`, `Bank Approval Pending`, `Bank Approved`, or blank. |
+| `preferred_contact_time` | `TEXT` | Required; defaults empty; customer contact-time preference. |
+| `outcome` | `TEXT` | Required; defaults empty; `Information Only`, `Pending Response`, `Interested`, `Not Interested`, `No Match`, `Property Unavailable`, or blank. |
 
 The accepted values are validated in Python. Except for `temperature`, the following lead fields do not have SQL `CHECK` constraints in the current DDL, so writes should go through the API:
 
 | Constant | Accepted values |
 |---|---|
 | `SOURCES` | `Property Portal`, `Website`, `Referral`, `Walk-in`, `Social Media`, `Billboard`, `Cold Call` |
-| `PROPERTY_TYPES` | `Apartment`, `House`, `Villa`, `Plot`, `Commercial` |
+| `PROPERTY_TYPES` | `Apartment`, `Flat`, `House`, `Villa`, `Plot`, `Commercial` |
 | `PURPOSES` | `Buy`, `Invest`, `Rent` |
 | `TIMELINES` | `Immediate`, `1-3 Months`, `3-6 Months`, `6+ Months` |
-| `LEAD_STATUSES` | `New`, `Contacted`, `Qualified`, `Site Visit`, `Negotiation`, `Closed Won`, `Closed Lost` |
-| `PLAN_ELIGIBLE_STATUSES` | `Qualified`, `Site Visit`, `Negotiation`, `Closed Won` |
+| `LEAD_STATUSES` | `New`, `Contacted`, `Qualified`, `Site Visit`, `Negotiation`, `Booking`, `Closed Won`, `Closed Lost` |
+| `PLAN_ELIGIBLE_STATUSES` | `Qualified`, `Site Visit`, `Negotiation`, `Booking`, `Closed Won` |
 | `FOLLOWUP_TYPES` | `Call`, `WhatsApp`, `Email`, `Meeting`, `Site Visit` |
 | `PAYMENT_METHODS` | `Bank Transfer`, `Cash`, `Card`, `Cheque` |
 | `FREQUENCIES` | `Monthly`, `Quarterly` |
@@ -126,6 +149,43 @@ The accepted values are validated in Python. Except for `temperature`, the follo
 | `outcome` | `TEXT` | Required; defaults to empty string. |
 | `notes` | `TEXT` | Required; defaults to empty string. |
 | `created_at` | `TEXT` | Required timestamp. |
+| `customer_response` | `TEXT` | Required; defaults empty; `Interested`, `Not Interested`, `Pending Response`, `Requested Alternatives`, `Requested Callback`, `Site Visit Scheduled`, `No Match`, `Property Unavailable`, `Information Only`, or blank. |
+
+### `property_matches`
+
+| Column | SQLite type | Rules / meaning |
+|---|---|---|
+| `id` | `TEXT` | Primary key. |
+| `lead_id` | `TEXT` | FK to `leads.id`; cascades; unique with `property_id`. |
+| `property_id` | `TEXT` | FK to `properties.id`; cascades; unique with `lead_id`. |
+| `match_score` | `INTEGER` | `0..100`, separate from AI conversion score. |
+| `matching_reasons_json` / `unmet_requirements_json` | `TEXT` | JSON arrays. |
+| `match_type` | `TEXT` | `exact` or `alternative`. |
+| `generated_at` | `TEXT` | Required timestamp. |
+
+### `deals`
+
+| Column | SQLite type | Rules / meaning |
+|---|---|---|
+| `id` | `TEXT` | Primary key. |
+| `lead_id` | `TEXT` | Unique FK to `leads.id`; one Deal per lead; cascades. |
+| `property_id` | `TEXT` | FK to `properties.id`; restrict delete. |
+| `agent_id` | `TEXT` | FK to `users.id`; current lead owner. |
+| `stage` | `TEXT` | `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`. |
+| `agreed_price` / `booking_amount` | `INTEGER` | PKR; nonnegative; booking amount cannot exceed agreed price where set through checked APIs. |
+| `notes` | `TEXT` | Required; defaults empty. |
+| `created_at` / `updated_at` | `TEXT` | Required timestamps. |
+
+### `notifications`
+
+| Column | SQLite type | Rules / meaning |
+|---|---|---|
+| `id` | `TEXT` | Primary key; stable IDs are used for due reminders. |
+| `user_id` | `TEXT` | FK to `users.id`; cascades. |
+| `lead_id` | `TEXT` | Nullable FK to `leads.id`; cascades. |
+| `type` / `title` / `body` | `TEXT` | Notification type, title, body; `inquiry`, `deal`, `payment`, `followup`, `custom`. |
+| `created_at` | `TEXT` | Required timestamp. |
+| `read_at` | `TEXT` | Nullable read timestamp. |
 
 ### `activities`
 
@@ -145,7 +205,9 @@ The accepted values are validated in Python. Except for `temperature`, the follo
 | `id` | `TEXT` | Primary key. |
 | `lead_id` | `TEXT` | Required unique FK to `leads.id`; at most one plan per lead; cascades on lead deletion at the FK layer. The delete trigger below blocks normal deletion when a plan exists. |
 | `agent_id` | `TEXT` | Required FK to `users.id`; current lead owner; user deletion restricted. |
-| `property_title` | `TEXT` | Required title copied from the lead at plan creation. |
+| `property_title` | `TEXT` | Required title copied from selected property or lead at plan creation. |
+| `property_id` | `TEXT` | Nullable FK to `properties.id`; selected property. |
+| `deal_id` | `TEXT` | Nullable FK to `deals.id`; linked Booking/Deal. |
 | `total_amount` | `INTEGER` | Required; check `> 0`. |
 | `down_payment` | `INTEGER` | Required; defaults to `0`; check `>= 0` and `< total_amount`. |
 | `installments_count` | `INTEGER` | Required; check from `1` to `60`. |
@@ -154,7 +216,7 @@ The accepted values are validated in Python. Except for `temperature`, the follo
 | `status` | `TEXT` | Required; check `Active` or `Completed`. |
 | `created_at` | `TEXT` | Required timestamp. |
 
-The API additionally allows plan creation only while the lead status is `Qualified`, `Site Visit`, `Negotiation`, or `Closed Won`.
+The API additionally allows plan creation only while the lead status is `Qualified`, `Site Visit`, `Negotiation`, `Booking`, or `Closed Won`.
 
 ### `installments`
 
@@ -179,6 +241,8 @@ Unique constraint: `(plan_id, number)`.
 | `installment_id` | `TEXT` | Required FK to `installments.id`; cascades with the installment. |
 | `plan_id` | `TEXT` | Required FK to `installment_plans.id`; cascades with the plan. |
 | `lead_id` | `TEXT` | Required FK to `leads.id`; cascades with the lead at the FK layer. |
+| `property_id` | `TEXT` | Nullable FK to `properties.id`; selected property. |
+| `deal_id` | `TEXT` | Nullable FK to `deals.id`; linked Booking/Deal. |
 | `amount` | `INTEGER` | Required; check `> 0`; the payment amount in PKR. |
 | `date` | `TEXT` | Required Pakistan-local payment date (`YYYY-MM-DD`). |
 | `method` | `TEXT` | Required; checked against `PAYMENT_METHODS` by the API. |

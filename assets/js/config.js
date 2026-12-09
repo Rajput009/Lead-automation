@@ -42,10 +42,15 @@
     // These must match the values stored in the database (keep in sync with backend allowed values).
     options: {
       sources: ['Property Portal', 'Website', 'Referral', 'Walk-in', 'Social Media', 'Billboard', 'Cold Call'],
-      propertyTypes: ['Apartment', 'House', 'Villa', 'Plot', 'Commercial'],
+      propertyTypes: ['Apartment', 'Flat', 'House', 'Villa', 'Plot', 'Commercial'],
       purposes: ['Buy', 'Invest', 'Rent'],
       timelines: ['Immediate', '1-3 Months', '3-6 Months', '6+ Months'],
-      statuses: ['New', 'Contacted', 'Qualified', 'Site Visit', 'Negotiation', 'Closed Won', 'Closed Lost'],
+      statuses: ['New', 'Contacted', 'Qualified', 'Site Visit', 'Negotiation', 'Booking', 'Closed Won', 'Closed Lost'],
+      leadOutcomes: ['Information Only', 'Pending Response', 'Interested', 'Not Interested', 'No Match', 'Property Unavailable'],
+      financingReadiness: ['Unknown', 'Ready / Self-funded', 'Financing Required', 'Bank Approval Pending', 'Bank Approved'],
+      propertyStatuses: ['Available', 'Reserved', 'Sold'],
+      propertySizeUnits: ['sqft', 'sqm', 'marla', 'kanal', 'acre'],
+      followupResponses: ['Interested', 'Not Interested', 'Pending Response', 'Requested Alternatives', 'Requested Callback', 'Site Visit Scheduled', 'No Match', 'Property Unavailable', 'Information Only'],
       followupTypes: ['Call', 'WhatsApp', 'Email', 'Meeting', 'Site Visit'],
       paymentMethods: ['Bank Transfer', 'Cash', 'Card', 'Cheque'],
       frequencies: ['Monthly', 'Quarterly']

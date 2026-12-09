@@ -8,8 +8,11 @@
   var activeLinks = [
     { id: 'dashboard', label: 'Dashboard', icon: 'grid-fill', hrefAdmin: 'dashboard.html', hrefAgent: 'agent-dashboard.html', section: 'Workspace' },
     { id: 'leads', label: 'Lead management', icon: 'people', href: 'leads.html', section: 'CRM' },
+    { id: 'properties', label: 'Properties', icon: 'house-door-fill', href: 'properties.html', section: 'CRM' },
     { id: 'followups', label: 'Follow-ups', icon: 'calendar-check-fill', href: 'followups.html', section: 'CRM', badge: true },
     { id: 'payments', label: 'Payments', icon: 'wallet2', href: 'payments.html', section: 'Operations' },
+    { id: 'notifications', label: 'Notifications', icon: 'bell-fill', href: 'notifications.html', section: 'Operations' },
+    { id: 'team', label: 'Team', icon: 'people-fill', href: 'team.html', section: 'Workspace', adminOnly: true },
     { id: 'analytics', label: 'Analytics & reports', icon: 'bar-chart-fill', href: 'analytics.html', section: 'Insights' }
   ];
 
@@ -17,6 +20,7 @@
     var currentSection = '';
     var out = '';
     activeLinks.forEach(function (item) {
+      if (item.adminOnly && user.role !== 'admin') return;
       if (item.section !== currentSection) {
         currentSection = item.section;
         out += '<div class="sidebar-section-label">' + U.esc(currentSection) + '</div>';
@@ -60,7 +64,7 @@
           '<div class="topbar-breadcrumb"><span>EstateIQ</span>' + EQ.icon('chevron-right') + '<strong>' + U.esc(title) + '</strong></div>' +
           '<form class="topbar-search" id="globalSearchForm" role="search"><span>' + EQ.icon('search') + '</span><input id="globalSearchInput" type="search" placeholder="Search leads, contacts..." aria-label="Search leads"><kbd>Enter</kbd></form>' +
           '<div class="topbar-actions"><span class="topbar-date" id="topbarDate"></span>' +
-            '<a class="icon-button notification-button" href="followups.html" aria-label="View follow-up reminders" title="Follow-up reminders">' + EQ.icon('bell-fill') + '<span class="notification-dot" id="notificationDot" hidden></span></a>' +
+            '<a class="icon-button notification-button" href="notifications.html" aria-label="View notifications" title="Notifications">' + EQ.icon('bell-fill') + '<span class="notification-dot" id="notificationDot" hidden></span></a>' +
             '<a class="btn btn-primary btn-sm topbar-add" href="lead-form.html">' + EQ.icon('plus-lg') + '<span>New lead</span></a>' +
             '<div class="dropdown topbar-profile"><button class="profile-trigger" type="button" data-bs-toggle="dropdown" aria-expanded="false">' + U.avatar(user.name, user.id) + '<span class="profile-trigger-copy"><strong>' + U.esc(user.name.split(' ')[0]) + '</strong><small>' + U.esc(roleLabel) + '</small></span>' + EQ.icon('chevron-down') + '</button><ul class="dropdown-menu dropdown-menu-end"><li><span class="dropdown-item-text"><b>' + U.esc(user.email) + '</b></span></li><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="../login.html" data-logout>' + EQ.icon('box-arrow-right') + ' Sign out</a></li></ul></div>' +
           '</div>' +
@@ -111,11 +115,13 @@
       EQ.api.getFollowups({ bucket: 'overdue' }).then(function (late) {
         var count = pending + late.length;
         var badge = document.getElementById('sidebarFollowupCount');
-        var dot = document.getElementById('notificationDot');
         if (badge && count) { badge.textContent = count > 99 ? '99+' : count; badge.hidden = false; }
         if (badge && !count) badge.hidden = true;
-        if (dot) dot.hidden = !count;
       }).catch(function () {});
+    }).catch(function () {});
+    if (EQ.api.getNotifications) EQ.api.getNotifications().then(function (result) {
+      var count = Number(result.unreadCount || (result.items || []).filter(function (n) { return !n.readAt; }).length || 0);
+      var dot = document.getElementById('notificationDot'); if (dot) dot.hidden = !count;
     }).catch(function () {});
 
     if (window.matchMedia && window.matchMedia('(max-width: 980px)').matches) closeSidebar();

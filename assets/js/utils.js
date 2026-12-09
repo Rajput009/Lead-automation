@@ -329,6 +329,7 @@
   U.propertyImage = function (type) {
     var map = {
       'Apartment': 'prop-apartment.jpg',
+      'Flat': 'prop-apartment.jpg',
       'House': 'prop-house.jpg',
       'Villa': 'prop-villa.jpg',
       'Plot': 'prop-plot.jpg',

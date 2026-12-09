@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REAL_ROOT = fs.realpathSync(ROOT);
 const PUBLIC_ROOTS = ['assets', 'pages'].map((name) => fs.realpathSync(path.join(REAL_ROOT, name)));
-const PUBLIC_ROOT_FILES = new Set(['index.html', 'login.html', 'register.html'].map((name) => path.join(REAL_ROOT, name)));
+const PUBLIC_ROOT_FILES = new Set(['index.html', 'login.html', 'register.html', 'public-inquiry.html'].map((name) => path.join(REAL_ROOT, name)));
 const PORT = Number(process.env.PORT || 8000);
 const HOST = process.env.HOST || '0.0.0.0';
 const API_TARGET = (process.env.ESTATEIQ_API_TARGET || '').replace(/\/$/, '');

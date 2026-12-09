@@ -151,17 +151,57 @@ Temperature thresholds in the current UI are Hot ≥ 70, Warm ≥ 40, otherwise 
 - `GET /followups` — list reminders; optional filters: `status`, `leadId`, `agentId`, `bucket` (`overdue`, `today`, `upcoming`, `completed`); supports pagination.
 - `POST /followups` — `{ "leadId": "...", "agentId": "...", "type": "Call", "dueAt": "2026-12-03T05:00:00.000Z", "notes": "Confirm site visit" }`. The assigned agent must be the lead's current owner; a transfer updates linked follow-up ownership.
 - `PATCH /followups/{id}` — update `type`, `dueAt`, and/or `notes` for an open reminder.
-- `PATCH /followups/{id}/complete` — `{ "outcome": "Site visit confirmed", "notes": "Bring floor plan" }`; mark completed and update the lead's last-contact/follow-up features.
+- `PATCH /followups/{id}/complete` — `{ "outcome": "Site visit confirmed", "notes": "Bring floor plan", "customerResponse": "Interested" }`; mark completed, save customer response, and update the lead's last-contact/follow-up features. `customerResponse` may be blank, Interested, Not Interested, Pending Response, Requested Alternatives, Requested Callback, Site Visit Scheduled, No Match, Property Unavailable, or Information Only.
 - `GET /activities` — recent CRM events; optional `leadId`, `agentId`, and `limit` query parameters; supports pagination.
 
 A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`Pending` or `Completed`), `completedAt`, `outcome`, `notes`, and `createdAt`.
 
+## Property inventory, matching and Booking
+
+### `GET /properties`, `POST /properties`, `GET /properties/{id}`, `PATCH /properties/{id}`, `DELETE /properties/{id}`
+
+Property fields: `id`, `propertyTitle`, `location`, `propertyType`, `purpose`, `price`, `size`, `sizeUnit`, `bedrooms`, `features`, `status`, `imageUrl`, `createdAt`, `updatedAt`. `status` is `Available`, `Reserved`, or `Sold`. Optional filters: `q`, `status`, `propertyType`, `purpose`. Create/edit/delete is admin-only; delete is rejected for properties linked to a deal or payment. `imageUrl` stores an image link/path; binary image upload is not included. Property type includes `Apartment`, `Flat`, `House`, `Villa`, `Plot`, `Commercial`. `sizeUnit` is `sqft`, `sqm`, `marla`, `kanal`, or `acre` (unit conversion between lead and property sizes is not inferred).
+
+Lead requirements added: `requiredSize`, `requiredBedrooms`, `financingReadiness`, `preferredContactTime`, `outcome`. `outcome` can be `Information Only`, `Pending Response`, `Interested`, `Not Interested`, `No Match`, `Property Unavailable`, or blank. Pipeline `Booking` is also supported.
+
+### `GET /leads/{leadId}/matches`, `POST /leads/{leadId}/matches/refresh`
+
+Returns `status` (`exact_match`, `alternatives`, or `no_match`), `items`, `alternatives`, `matches`, `message`. Optional `limit` 1–50. Only `Available` properties are considered. Ranking uses `matchScore` (0–100), separate from AI conversion `score`. Components: location 30 + budget 30 + type 20 + optional size/bedrooms 20, renormalized when size requirements are absent. `matchingReasons`, `unmetRequirements`, `matchType`, `property`, `propertyTitle`, and `propertyId`. Results are persisted in `property_matches`. The existing trained conversion model is unchanged.
+
+### `POST /leads/{leadId}/matches/{propertyId}/select`, `POST /deals`
+
+Creates one **Booking** per lead for an available property. `POST /deals` takes `leadId`, `propertyId`, `agreedPrice`, `bookingAmount`, `notes`. The shorter match-select route accepts `agreedPrice`, `bookingAmount`, `notes`. `agreedPrice`, `bookingAmount`, `id`, `stage`, timestamps. Booking sets lead `Booking`, property `Reserved`. Conflicting deals for a lead/property are rejected.
+
+### `GET /deals`, `PATCH /deals/{id}`
+
+Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact.
+
+## Public inquiries
+
+### `POST /inquiries` (public; no agent registration)
+
+Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budgetMax`, `consent`. Optional `budgetMin`, `propertyTitle`, `purpose`, `timeline`, `requiredSize`, `requiredBedrooms`, `financingReadiness`, `preferredContactTime`, `notes`. `source` is `Website`; `outcome=Pending Response`; `status=New`. Honeypot `websiteUrl` or `companyWebsite`. Rate-limited with `INQUIRY_RATE_LIMIT_ATTEMPTS`. Assigns first active agent (or admin fallback); creates no customer/agent account.
+
+## Team management (admin)
+
+- `GET /team` — list active + inactive users.
+- `POST /team` — `name`, `email`, `password`, `role`, `phone`, `title`, `active`. Role `admin` or `agent`.
+- `PATCH /team/{id}` — update `name`, `email`, `phone`, `title`, `role`, `active`, `newPassword`. Admin-generated password reset. At least one active admin remains. Deactivation revokes sessions. Duplicate emails rejected.
+
+## Notifications
+
+- `GET /notifications` — `items`, `notifications`, `unreadCount`. Due/overdue follow-ups, due/overdue payments, `inquiry`, `deal`, `payment`, `followup`, `custom`. Per-user read state.
+- `POST /notifications` — `title`, `body`, `leadId`.
+- `PATCH /notifications/{id}/read`
+- `POST /notifications/read-all`
+- In-app only; no external email/SMS/WhatsApp provider.
+
 ## Installments and payments
 
 - `GET /installments/plans` — list plans with `id`, `leadId`, `agentId`, `propertyTitle`, `totalAmount`, `downPayment`, `installmentsCount`, `frequency`, `startDate`, and `status`; supports pagination.
-- `POST /installments/plans` — `{ "leadId": "...", "totalAmount": 25000000, "downPayment": 6000000, "installmentsCount": 12, "frequency": "Monthly", "startDate": "2027-01-15" }`. Create the plan and its pending installment schedule in one transaction; allow only leads in `Qualified`, `Site Visit`, `Negotiation`, or `Closed Won`; reject a duplicate plan for the same lead.
+- `POST /installments/plans` — `{ "leadId": "...", "totalAmount": 25000000, "downPayment": 6000000, "installmentsCount": 12, "frequency": "Monthly", "startDate": "2027-01-15" }`. Create the plan and its pending installment schedule in one transaction; allow only leads in `Qualified`, `Site Visit`, `Negotiation`, `Booking`, or `Closed Won`; reject a duplicate plan for the same lead. If a Deal exists, link `propertyId`, `dealId`, and use the selected property title.
 - `GET /installments?planId={id}` — list installment rows with `id`, `planId`, `number` (0 = down payment), `dueDate`, `amount`, `paidAmount`, `status`, and `paidDate`; supports pagination.
-- `GET /payments` — list transaction rows with `id`, `installmentId`, `planId`, `leadId`, `amount`, `date`, `method`, `reference`, and `receiptNo`; supports pagination.
+- `GET /payments` — list transaction rows with `id`, `installmentId`, `planId`, `leadId`, `propertyId`, `dealId`, `amount`, `date`, `method`, `reference`, and `receiptNo`; supports pagination. The Payments UI retrieves up to 5,000 matching transactions and paginates them locally; CSV export uses the returned history.
 - `POST /payments` — `{ "installmentId": "...", "amount": 250000, "method": "Bank Transfer", "reference": "TXN-123456" }`. Require an `Idempotency-Key` header (1–128 letters, numbers, dots, underscores, colons, or hyphens). Validate the outstanding balance and record a unique receipt number server-side; partial payments are supported. A new request returns `201`; a retry with the same key and equivalent payload returns the original response with `200` and `Idempotent-Replay: true`. Reusing a key with different payment details returns `409`.
 
 ## Analytics and demo utilities

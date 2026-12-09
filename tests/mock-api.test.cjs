@@ -12,6 +12,7 @@ const SCRIPTS = [
   'assets/js/utils.js',
   'assets/js/mock-model.js',
   'assets/js/mock-db.js',
+  'assets/js/matching.js',
   'assets/js/api.js',
   'assets/js/auth.js'
 ];
@@ -359,4 +360,74 @@ test('mock getFollowups scopes agents to their own follow-ups and supports pagin
   assert.equal(page.items.length, 1);
   assert.equal(page.pagination.pageSize, 1);
   assert.equal(page.pagination.totalItems, all.length);
+});
+
+test('mock property matching creates a Booking with property/deal links and payment-plan readiness', async () => {
+  const { EQ } = createApp();
+  await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const prop = await EQ.api.saveProperty({
+    propertyTitle: 'Matching House', location: 'Chakwal City', propertyType: 'House', purpose: 'Buy',
+    price: 24_000_000, size: 1200, bedrooms: 4, sizeUnit: 'sqft', status: 'Available', features: ['Parking']
+  });
+  const lead = await EQ.api.saveLead(leadPayload({
+    location: 'Chakwal City', propertyType: 'House', budgetMin: 18_000_000, budgetMax: 25_000_000,
+    requiredSize: 1000, requiredBedrooms: 4, financingReadiness: 'Bank Approved', preferredContactTime: 'Evenings'
+  }));
+
+  const matching = await EQ.api.getMatches(lead.id);
+  assert.equal(matching.status, 'exact_match', matching.message);
+  assert.equal(matching.matches[0].propertyId, prop.id);
+  assert.equal(matching.matches[0].matchScore, 100);
+  assert.ok(matching.matches[0].matchingReasons.includes('Preferred location matches'));
+
+  const deal = await EQ.api.createDeal({ leadId: lead.id, propertyId: prop.id, agreedPrice: prop.price });
+  assert.equal(deal.stage, 'Booking');
+  assert.equal(deal.propertyId, prop.id);
+  assert.equal((await EQ.api.getProperties({})).find((x) => x.id === prop.id).status, 'Reserved');
+  assert.equal((await EQ.api.getLead(lead.id)).status, 'Booking');
+  assert.ok(EQ.CONFIG.options.statuses.includes('Booking'));
+
+  const plan = await EQ.api.createPlan({ leadId: lead.id, totalAmount: prop.price, downPayment: 1_000_000, installmentsCount: 4, frequency: 'Monthly', startDate: '2027-01-15' });
+  assert.equal(plan.propertyId, prop.id);
+  assert.equal(plan.dealId, deal.id);
+});
+
+test('mock reserved/sold properties are excluded and only available properties are returned', async () => {
+  const { EQ } = createApp();
+  await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const prop = await EQ.api.saveProperty({ propertyTitle: 'Sold House', location: 'Sold-only Location', propertyType: 'House', price: 24_000_000, status: 'Sold' });
+  const lead = await EQ.api.saveLead(leadPayload({ location: 'Sold-only Location', propertyType: 'House', budgetMin: 18_000_000, budgetMax: 25_000_000 }));
+  const result = await EQ.api.getMatches(lead.id);
+  assert.notEqual(result.status, 'exact_match');
+  assert.ok(!result.matches.some((x) => x.propertyId === prop.id));
+  assert.ok(result.matches.every((x) => x.property.status === 'Available'));
+});
+
+test('mock public inquiry collects requirements without creating an agent account', async () => {
+  const { EQ } = createApp();
+  const result = await EQ.api.submitInquiry({
+    name: 'Public Customer', phone: '+92 300 0000000', propertyType: 'Flat', location: 'Chakwal City',
+    budgetMin: 10_000_000, budgetMax: 20_000_000, purpose: 'Buy', timeline: '1-3 Months', requiredSize: 1000,
+    requiredBedrooms: 3, financingReadiness: 'Financing Required', preferredContactTime: 'Weekends', consent: true
+  });
+  assert.equal(result.success, true);
+  // Public inquiry uses an existing agent as owner; it does not register a customer/agent user.
+  const inquiry = await EQ.api.getLead(result.id);
+  assert.equal(inquiry.id, result.id);
+  assert.equal(inquiry.source, 'Website');
+  assert.equal(inquiry.propertyType, 'Flat');
+  assert.equal(inquiry.requiredSize, 1000);
+});
+
+test('mock admin team management and in-app notifications', async () => {
+  const { EQ } = createApp();
+  await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const member = await EQ.api.saveTeamMember({ name: 'New Agent', email: 'new.agent@example.com', password: 'Agent@1234', role: 'agent' });
+  await EQ.api.updateTeamMember(member.id, { title: 'Senior Sales Agent', active: true });
+  const team = await EQ.api.getTeam();
+  assert.ok(team.some((x) => x.id === member.id && x.title === 'Senior Sales Agent'));
+
+  const notifications = await EQ.api.getNotifications();
+  assert.ok(Array.isArray(notifications.items));
+  assert.ok(Number.isInteger(notifications.unreadCount));
 });

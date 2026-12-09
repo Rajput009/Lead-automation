@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from flask import Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
+from .matching import match_properties
 from .scoring import MODEL_VERSION, features_from_lead, metrics as model_metrics, predict
 from .seed import seed_demo_data
 
@@ -32,12 +33,28 @@ DEFAULT_SYNTHETIC_CSV = ROOT / "ml" / "data" / "leads_synthetic.csv"
 PAKISTAN_TZ = ZoneInfo("Asia/Karachi")
 
 SOURCES = {"Property Portal", "Website", "Referral", "Walk-in", "Social Media", "Billboard", "Cold Call"}
-PROPERTY_TYPES = {"Apartment", "House", "Villa", "Plot", "Commercial"}
+PROPERTY_TYPES = {"Apartment", "Flat", "House", "Villa", "Plot", "Commercial"}
+PROPERTY_STATUSES = {"Available", "Reserved", "Sold"}
+PROPERTY_SIZE_UNITS = {"sqft", "sqm", "marla", "kanal", "acre"}
 PURPOSES = {"Buy", "Invest", "Rent"}
 TIMELINES = {"Immediate", "1-3 Months", "3-6 Months", "6+ Months"}
-LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Closed Won", "Closed Lost"}
-PLAN_ELIGIBLE_STATUSES = {"Qualified", "Site Visit", "Negotiation", "Closed Won"}
+LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won", "Closed Lost"}
+LEAD_OUTCOMES = {"", "Information Only", "Pending Response", "Interested", "Not Interested", "No Match", "Property Unavailable"}
+FINANCING_READINESS = {"", "Unknown", "Ready / Self-funded", "Financing Required", "Bank Approval Pending", "Bank Approved"}
+PLAN_ELIGIBLE_STATUSES = {"Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won"}
 FOLLOWUP_TYPES = {"Call", "WhatsApp", "Email", "Meeting", "Site Visit"}
+FOLLOWUP_RESPONSES = {
+    "",
+    "Interested",
+    "Not Interested",
+    "Pending Response",
+    "Requested Alternatives",
+    "Requested Callback",
+    "Site Visit Scheduled",
+    "No Match",
+    "Property Unavailable",
+    "Information Only",
+}
 PAYMENT_METHODS = {"Bank Transfer", "Cash", "Card", "Cheque"}
 FREQUENCIES = {"Monthly", "Quarterly"}
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -63,6 +80,22 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS properties (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    location TEXT NOT NULL,
+    property_type TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'Buy',
+    price INTEGER NOT NULL CHECK(price >= 0),
+    size REAL,
+    size_unit TEXT NOT NULL DEFAULT 'sqft',
+    bedrooms INTEGER,
+    features_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'Available' CHECK(status IN ('Available','Reserved','Sold')),
+    image_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS leads (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -87,7 +120,12 @@ CREATE TABLE IF NOT EXISTS leads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_contact_at TEXT,
-    followups_done INTEGER NOT NULL DEFAULT 0 CHECK(followups_done >= 0)
+    followups_done INTEGER NOT NULL DEFAULT 0 CHECK(followups_done >= 0),
+    required_size REAL,
+    required_bedrooms INTEGER,
+    financing_readiness TEXT NOT NULL DEFAULT 'Unknown',
+    preferred_contact_time TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS followups (
     id TEXT PRIMARY KEY,
@@ -99,7 +137,41 @@ CREATE TABLE IF NOT EXISTS followups (
     completed_at TEXT,
     outcome TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    customer_response TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS property_matches (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    match_score INTEGER NOT NULL CHECK(match_score BETWEEN 0 AND 100),
+    matching_reasons_json TEXT NOT NULL DEFAULT '[]',
+    unmet_requirements_json TEXT NOT NULL DEFAULT '[]',
+    match_type TEXT NOT NULL DEFAULT 'exact' CHECK(match_type IN ('exact','alternative')),
+    generated_at TEXT NOT NULL,
+    UNIQUE(lead_id, property_id)
+);
+CREATE TABLE IF NOT EXISTS deals (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE RESTRICT,
+    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    stage TEXT NOT NULL DEFAULT 'Booking' CHECK(stage IN ('Negotiation','Booking','Closed Won','Closed Lost')),
+    agreed_price INTEGER NOT NULL CHECK(agreed_price >= 0),
+    booking_amount INTEGER NOT NULL DEFAULT 0 CHECK(booking_amount >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    read_at TEXT
 );
 CREATE TABLE IF NOT EXISTS activities (
     id TEXT PRIMARY KEY,
@@ -114,6 +186,8 @@ CREATE TABLE IF NOT EXISTS installment_plans (
     lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     property_title TEXT NOT NULL,
+    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
+    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
     total_amount INTEGER NOT NULL CHECK(total_amount > 0),
     down_payment INTEGER NOT NULL DEFAULT 0 CHECK(down_payment >= 0),
     installments_count INTEGER NOT NULL CHECK(installments_count BETWEEN 1 AND 60),
@@ -140,6 +214,8 @@ CREATE TABLE IF NOT EXISTS payments (
     installment_id TEXT NOT NULL REFERENCES installments(id) ON DELETE CASCADE,
     plan_id TEXT NOT NULL REFERENCES installment_plans(id) ON DELETE CASCADE,
     lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
+    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
     amount INTEGER NOT NULL CHECK(amount > 0),
     date TEXT NOT NULL,
     method TEXT NOT NULL,
@@ -162,6 +238,9 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
 );
 CREATE INDEX IF NOT EXISTS idx_leads_agent_created ON leads(agent_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_followups_agent_due ON followups(agent_id, due_at);
+CREATE INDEX IF NOT EXISTS idx_property_matches_lead ON property_matches(lead_id, match_score DESC);
+CREATE INDEX IF NOT EXISTS idx_deals_property_stage ON deals(property_id, stage);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, read_at, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activities_lead_at ON activities(lead_id, at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_lead_date ON payments(lead_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window ON auth_rate_limits(window_started);
@@ -241,6 +320,13 @@ def close_db(_error: BaseException | None = None) -> None:
         conn.close()
 
 
+def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    """Small forward-only migration for existing EstateIQ SQLite databases."""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def initialize_database(app: Flask) -> None:
     path = str(app.config["DATABASE"])
     if path != ":memory:":
@@ -251,6 +337,21 @@ def initialize_database(app: Flask) -> None:
     if path != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+
+    # CREATE TABLE IF NOT EXISTS does not upgrade pre-existing tables.
+    ensure_column(conn, "leads", "required_size", "REAL")
+    ensure_column(conn, "leads", "required_bedrooms", "INTEGER")
+    ensure_column(conn, "leads", "financing_readiness", "TEXT NOT NULL DEFAULT 'Unknown'")
+    ensure_column(conn, "leads", "preferred_contact_time", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "leads", "outcome", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "followups", "customer_response", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "installment_plans", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
+    ensure_column(conn, "installment_plans", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
+    ensure_column(conn, "payments", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
+    ensure_column(conn, "payments", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
+
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         seed_demo_data(
             conn,
@@ -286,6 +387,24 @@ def clean_text(value: Any, field: str, *, required: bool = False, max_length: in
     if len(text) > max_length:
         raise ApiError(f"{field} must be {max_length} characters or fewer.")
     return text
+
+
+def parse_optional_number(value: Any, field: str, *, minimum: float = 0.0, maximum: float | None = None) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ApiError(f"{field} must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ApiError(f"{field} must be a number.") from None
+    if not math.isfinite(number):
+        raise ApiError(f"{field} must be a finite number.")
+    if number < minimum:
+        raise ApiError(f"{field} must be at least {minimum}.")
+    if maximum is not None and number > maximum:
+        raise ApiError(f"{field} must be no more than {maximum}.")
+    return number
 
 
 def parse_integer(value: Any, field: str, *, minimum: int | None = None, maximum: int | None = None, default: int | None = None) -> int:
@@ -479,6 +598,11 @@ def serialize_lead(row: sqlite3.Row) -> dict[str, Any]:
         "factors": factors, "modelVersion": row["model_version"], "agentId": row["agent_id"], "notes": row["notes"],
         "createdAt": row["created_at"], "updatedAt": row["updated_at"], "lastContactAt": row["last_contact_at"],
         "followupsDone": row["followups_done"],
+        "requiredSize": row["required_size"] if "required_size" in row.keys() else None,
+        "requiredBedrooms": row["required_bedrooms"] if "required_bedrooms" in row.keys() else None,
+        "financingReadiness": row["financing_readiness"] if "financing_readiness" in row.keys() else "Unknown",
+        "preferredContactTime": row["preferred_contact_time"] if "preferred_contact_time" in row.keys() else "",
+        "outcome": row["outcome"] if "outcome" in row.keys() else "",
     }
 
 
@@ -487,15 +611,49 @@ def serialize_followup(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"], "leadId": row["lead_id"], "agentId": row["agent_id"], "type": row["type"],
         "dueAt": row["due_at"], "status": row["status"], "completedAt": row["completed_at"],
         "outcome": row["outcome"], "notes": row["notes"], "createdAt": row["created_at"],
+        "customerResponse": row["customer_response"] if "customer_response" in row.keys() else "",
+    }
+
+
+def serialize_property(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        features = json.loads(row["features_json"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        features = []
+    return {
+        "id": row["id"], "propertyTitle": row["title"], "title": row["title"], "location": row["location"],
+        "propertyType": row["property_type"], "purpose": row["purpose"], "price": row["price"],
+        "size": row["size"], "sizeUnit": row["size_unit"], "bedrooms": row["bedrooms"],
+        "features": features if isinstance(features, list) else [], "status": row["status"],
+        "imageUrl": row["image_url"], "createdAt": row["created_at"], "updatedAt": row["updated_at"],
     }
 
 
 def serialize_plan(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"], "leadId": row["lead_id"], "agentId": row["agent_id"],
-        "propertyTitle": row["property_title"], "totalAmount": row["total_amount"], "downPayment": row["down_payment"],
+        "propertyTitle": row["property_title"],
+        "propertyId": row["property_id"] if "property_id" in row.keys() else None,
+        "dealId": row["deal_id"] if "deal_id" in row.keys() else None,
+        "totalAmount": row["total_amount"], "downPayment": row["down_payment"],
         "installmentsCount": row["installments_count"], "frequency": row["frequency"], "startDate": row["start_date"],
         "status": row["status"], "createdAt": row["created_at"],
+    }
+
+
+def serialize_deal(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"], "leadId": row["lead_id"], "propertyId": row["property_id"], "agentId": row["agent_id"],
+        "stage": row["stage"], "agreedPrice": row["agreed_price"], "bookingAmount": row["booking_amount"],
+        "notes": row["notes"], "createdAt": row["created_at"], "updatedAt": row["updated_at"],
+    }
+
+
+def serialize_notification(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"], "leadId": row["lead_id"], "type": row["type"], "title": row["title"],
+        "body": row["body"], "createdAt": row["created_at"], "readAt": row["read_at"],
+        "unread": row["read_at"] is None,
     }
 
 
@@ -509,6 +667,8 @@ def serialize_installment(row: sqlite3.Row) -> dict[str, Any]:
 def serialize_payment(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"], "installmentId": row["installment_id"], "planId": row["plan_id"], "leadId": row["lead_id"],
+        "propertyId": row["property_id"] if "property_id" in row.keys() else None,
+        "dealId": row["deal_id"] if "deal_id" in row.keys() else None,
         "amount": row["amount"], "date": row["date"], "method": row["method"], "reference": row["reference"],
         "receiptNo": row["receipt_no"],
     }
@@ -523,6 +683,52 @@ def record_activity(conn: sqlite3.Connection, lead_id: str | None, agent_id: str
         "INSERT INTO activities (id,lead_id,agent_id,type,text,at) VALUES (?,?,?,?,?,?)",
         (make_id("act"), lead_id, agent_id, event_type, text, at or iso_datetime()),
     )
+
+
+def create_notification(
+    conn: sqlite3.Connection,
+    user_id: str | None,
+    lead_id: str | None,
+    notification_type: str,
+    title: str,
+    body: str = "",
+    *,
+    notification_id: str | None = None,
+) -> None:
+    if not user_id:
+        return
+    conn.execute(
+        """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
+           VALUES (?,?,?,?,?,?,?,NULL)""",
+        (notification_id or make_id("notification"), user_id, lead_id, notification_type, title, body, iso_datetime()),
+    )
+
+
+def persist_property_matches(conn: sqlite3.Connection, lead_id: str, result: dict[str, Any]) -> None:
+    conn.execute("DELETE FROM property_matches WHERE lead_id=?", (lead_id,))
+    generated_at = iso_datetime()
+    for item in result.get("matches") or []:
+        conn.execute(
+            """INSERT OR REPLACE INTO property_matches
+               (id,lead_id,property_id,match_score,matching_reasons_json,unmet_requirements_json,match_type,generated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                make_id("match"), lead_id, item.get("propertyId"), int(item.get("matchScore") or 0),
+                json.dumps(item.get("matchingReasons") or [], ensure_ascii=False),
+                json.dumps(item.get("unmetRequirements") or [], ensure_ascii=False),
+                item.get("matchType") or "exact", generated_at,
+            ),
+        )
+
+
+def lead_matching_response(conn: sqlite3.Connection, lead_id: str, *, limit: int = 5) -> dict[str, Any]:
+    lead_row = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+    if lead_row is None:
+        raise ApiError("Lead not found.", 404)
+    property_rows = conn.execute("SELECT * FROM properties WHERE status='Available' ORDER BY title COLLATE NOCASE").fetchall()
+    result = match_properties(serialize_lead(lead_row), [serialize_property(row) for row in property_rows], limit=limit)
+    persist_property_matches(conn, lead_id, result)
+    return result
 
 
 def require_auth(fn: Callable) -> Callable:
@@ -585,10 +791,46 @@ def get_visible_plan(conn: sqlite3.Connection, plan_id: str) -> sqlite3.Row:
     return row
 
 
+def property_values(data: dict[str, Any], *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    old = existing or {}
+    merged: dict[str, Any] = dict(old)
+    merged.update(data)
+    if data.get("title") is not None and data.get("propertyTitle") is None:
+        merged["propertyTitle"] = data["title"]
+    title = clean_text(merged.get("propertyTitle") or merged.get("title"), "Property title", required=True, max_length=200)
+    location = clean_text(merged.get("location"), "Location", required=True, max_length=200)
+    property_type = enum_value(merged.get("propertyType"), "Property type", PROPERTY_TYPES)
+    purpose = enum_value(merged.get("purpose", "Buy"), "Purpose", PURPOSES, default="Buy")
+    if merged.get("price") is None or merged.get("price") == "":
+        raise ApiError("Price is required.")
+    price = parse_integer(merged.get("price"), "Price", minimum=0, maximum=10**15)
+    size = parse_optional_number(merged.get("size"), "Size", minimum=0, maximum=10**12)
+    size_unit = enum_value(merged.get("sizeUnit", "sqft"), "Size unit", PROPERTY_SIZE_UNITS, default="sqft")
+    bedrooms_raw = merged.get("bedrooms")
+    bedrooms = None if bedrooms_raw is None or bedrooms_raw == "" else parse_integer(bedrooms_raw, "Bedrooms", minimum=0, maximum=100, default=0)
+    status = enum_value(merged.get("status", "Available"), "Property status", PROPERTY_STATUSES, default="Available")
+    image_url = clean_text(merged.get("imageUrl"), "Image URL", max_length=1000)
+    raw_features = merged.get("features") or []
+    if isinstance(raw_features, str):
+        raw_features = [part.strip() for part in raw_features.split(",") if part.strip()]
+    if not isinstance(raw_features, list):
+        raise ApiError("Features must be a list or comma-separated string.")
+    features = [clean_text(item, "Feature", max_length=120) for item in raw_features if clean_text(item, "Feature", max_length=120)]
+    return {
+        "title": title, "location": location, "property_type": property_type, "purpose": purpose,
+        "price": price, "size": size, "size_unit": size_unit, "bedrooms": bedrooms,
+        "features_json": json.dumps(features, ensure_ascii=False), "status": status, "image_url": image_url,
+    }
+
+
 def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = None) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     old = serialize_lead(existing) if existing else {}
-    allowed = {"name", "email", "phone", "source", "propertyType", "propertyTitle", "location", "budgetMin", "budgetMax", "purpose", "timeline", "status", "agentId", "notes"}
+    allowed = {
+        "name", "email", "phone", "source", "propertyType", "propertyTitle", "location", "budgetMin", "budgetMax",
+        "purpose", "timeline", "status", "agentId", "notes", "requiredSize", "requiredBedrooms",
+        "financingReadiness", "preferredContactTime", "outcome",
+    }
     for key in allowed:
         if key in data:
             merged[key] = data[key]
@@ -617,10 +859,22 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
         raise ApiError("Minimum budget must be less than or equal to maximum budget.")
     notes = clean_text(merged.get("notes"), "Notes", max_length=4000)
     agent_id = clean_text(merged.get("agentId"), "Assigned agent", max_length=100)
+    required_size = parse_optional_number(merged.get("requiredSize"), "Required size", minimum=0, maximum=10**12)
+    required_bedrooms_raw = merged.get("requiredBedrooms")
+    required_bedrooms = (
+        None
+        if required_bedrooms_raw is None or required_bedrooms_raw == ""
+        else parse_integer(required_bedrooms_raw, "Required bedrooms", minimum=0, maximum=100, default=0)
+    )
+    financing_readiness = enum_value(merged.get("financingReadiness", "Unknown"), "Financing readiness", FINANCING_READINESS, default="Unknown")
+    preferred_contact_time = clean_text(merged.get("preferredContactTime"), "Preferred contact time", max_length=100)
+    outcome = enum_value(merged.get("outcome", ""), "Lead outcome", LEAD_OUTCOMES, default="")
     return {
         "name": name, "email": email, "phone": phone, "source": source, "property_type": property_type,
         "property_title": property_title, "location": location, "budget_min": budget_min, "budget_max": budget_max,
         "purpose": purpose, "timeline": timeline, "status": status, "notes": notes, "agent_id": agent_id,
+        "required_size": required_size, "required_bedrooms": required_bedrooms,
+        "financing_readiness": financing_readiness, "preferred_contact_time": preferred_contact_time, "outcome": outcome,
     }
 
 
@@ -650,6 +904,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         AUTH_RATE_LIMIT_WINDOW_SECONDS=int(os.environ.get("ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS", "900")),
         LOGIN_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS", "5")),
         REGISTER_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS", "5")),
+        INQUIRY_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS", "10")),
         AUTH_RATE_LIMIT_HASH_SECRET=os.environ.get("ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET", "estateiq-auth-rate-limit-v1"),
         HOT_SCORE_THRESHOLD=70,
         WARM_SCORE_THRESHOLD=40,
@@ -856,11 +1111,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             conn.execute(
                 """INSERT INTO leads
                    (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
-                    temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
+                    required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (lead_id, values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
                  values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"],
-                 "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned, values["notes"], now, now, None, 0),
+                 "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned, values["notes"], now, now, None, 0,
+                 values["required_size"], values["required_bedrooms"], values["financing_readiness"],
+                 values["preferred_contact_time"], values["outcome"]),
             )
             saved = save_prediction(conn, lead_id)
             agent = conn.execute("SELECT name FROM users WHERE id=?", (assigned,)).fetchone()
@@ -899,14 +1157,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             owner_changed = assigned != existing["agent_id"]
             conn.execute(
                 """UPDATE leads SET name=?,email=?,phone=?,source=?,property_type=?,property_title=?,location=?,budget_min=?,budget_max=?,
-                   purpose=?,timeline=?,status=?,agent_id=?,notes=?,updated_at=? WHERE id=?""",
+                   purpose=?,timeline=?,status=?,agent_id=?,notes=?,updated_at=?,
+                   required_size=?,required_bedrooms=?,financing_readiness=?,preferred_contact_time=?,outcome=? WHERE id=?""",
                 (values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
-                 values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"], assigned, values["notes"], now, lead_id),
+                 values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"], assigned, values["notes"], now,
+                 values["required_size"], values["required_bedrooms"], values["financing_readiness"], values["preferred_contact_time"],
+                 values["outcome"], lead_id),
             )
             if owner_changed:
                 # Child records inherit the lead owner so a transfer revokes the previous agent's access.
                 conn.execute("UPDATE followups SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE installment_plans SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
+                conn.execute("UPDATE deals SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 record_activity(conn, lead_id, user["id"], "lead_reassigned", f"Lead ownership transferred from {existing['agent_id']} to {assigned}", at=now)
             if values["status"] != existing["status"]:
                 record_activity(conn, lead_id, user["id"], "stage_changed", f"{values['name']} moved from {existing['status']} to {values['status']}", at=now)
@@ -1109,8 +1371,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             data = parse_json_object()
             outcome = clean_text(data.get("outcome") or "Completed", "Outcome", required=True, max_length=500)
             notes = clean_text(data.get("notes", row["notes"]), "Notes", max_length=2000)
+            customer_response = enum_value(data.get("customerResponse", ""), "Customer response", FOLLOWUP_RESPONSES, default="")
             now = iso_datetime()
-            conn.execute("UPDATE followups SET status='Completed',completed_at=?,outcome=?,notes=? WHERE id=?", (now, outcome, notes, followup_id))
+            conn.execute(
+                "UPDATE followups SET status='Completed',completed_at=?,outcome=?,notes=?,customer_response=? WHERE id=?",
+                (now, outcome, notes, customer_response, followup_id),
+            )
             conn.execute("UPDATE leads SET last_contact_at=?,updated_at=?,followups_done=followups_done+1 WHERE id=?", (now, now, row["lead_id"]))
             saved_lead = save_prediction(conn, row["lead_id"])
             record_activity(conn, row["lead_id"], current_user()["id"], "followup_completed", f"Completed a {row['type']} follow-up with {saved_lead['name']}: {outcome}", at=now)
@@ -1199,11 +1465,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 raise ApiError("This lead already has an installment plan.", 409)
             plan_id = make_id("plan")
             now = iso_datetime()
+            deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
+            property_id = deal["property_id"] if deal is not None else None
+            property_title = lead["property_title"]
+            if property_id:
+                linked_property = conn.execute("SELECT title FROM properties WHERE id=?", (property_id,)).fetchone()
+                if linked_property is not None:
+                    property_title = linked_property["title"]
             conn.execute(
                 """INSERT INTO installment_plans
-                   (id,lead_id,agent_id,property_title,total_amount,down_payment,installments_count,frequency,start_date,status,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,'Active',?)""",
-                (plan_id, lead_id, lead["agent_id"], lead["property_title"], total, down_payment, count, frequency, start_date, now),
+                   (id,lead_id,agent_id,property_title,property_id,deal_id,total_amount,down_payment,installments_count,frequency,start_date,status,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,'Active',?)""",
+                (
+                    plan_id, lead_id, lead["agent_id"], property_title, property_id,
+                    deal["id"] if deal is not None else None, total, down_payment, count, frequency, start_date, now,
+                ),
             )
             first_due = date.fromisoformat(start_date)
             if down_payment > 0:
@@ -1349,9 +1625,13 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 (paid_amount, status, payment_date, installment_id),
             )
             conn.execute(
-                """INSERT INTO payments (id,installment_id,plan_id,lead_id,amount,date,method,reference,receipt_no,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (payment_id, installment_id, plan["id"], plan["lead_id"], amount, payment_date, method, reference, receipt_no, now_text),
+                """INSERT INTO payments
+                   (id,installment_id,plan_id,lead_id,property_id,deal_id,amount,date,method,reference,receipt_no,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    payment_id, installment_id, plan["id"], plan["lead_id"], plan["property_id"], plan["deal_id"],
+                    amount, payment_date, method, reference, receipt_no, now_text,
+                ),
             )
             siblings = conn.execute("SELECT status FROM installments WHERE plan_id=?", (plan["id"],)).fetchall()
             if siblings and all(item["status"] == "Paid" for item in siblings):
@@ -1389,7 +1669,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         conn = get_db()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for table in ("activities", "payment_idempotency", "payments", "installments", "installment_plans", "followups", "leads"):
+            for table in (
+                "notifications", "activities", "payment_idempotency", "payments", "installments",
+                "installment_plans", "followups", "deals", "leads", "property_matches",
+            ):
                 conn.execute(f"DELETE FROM {table}")
             seed_demo_data(
                 conn,
@@ -1406,6 +1689,15 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     with app.app_context():
         initialize_database(app)
+    from .property_routes import register_property_routes
+    from .public_routes import register_public_inquiry_routes
+    from .team_routes import register_notification_routes, register_team_routes
+
+    register_property_routes(app)
+    register_team_routes(app)
+    register_notification_routes(app)
+    register_public_inquiry_routes(app)
+
     return app
 
 

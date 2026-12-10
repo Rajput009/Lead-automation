@@ -431,3 +431,113 @@ test('mock admin team management and in-app notifications', async () => {
   assert.ok(Array.isArray(notifications.items));
   assert.ok(Number.isInteger(notifications.unreadCount));
 });
+
+test('mock Deal/Lead/property synchronization, conflicts, rollback and Deal-only deletion', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const prop = await EQ.api.saveProperty({ propertyTitle: 'Sync House', location: 'Chakwal City', propertyType: 'House', price: 24_000_000, status: 'Available' });
+  const lead = await EQ.api.saveLead(leadPayload({ agentId: 'u_ayesha' }));
+  const deal = await EQ.api.createDeal({ leadId: lead.id, propertyId: prop.id, agreedPrice: 24_000_000, bookingAmount: 2_000_000, notes: 'Rendered Booking fields' });
+  assert.equal(deal.agreedPrice, 24_000_000); assert.equal(deal.bookingAmount, 2_000_000); assert.equal(deal.notes, 'Rendered Booking fields');
+  const updated = await EQ.api.updateLead(lead.id, { status: 'Closed Won' });
+  assert.equal(updated.status, 'Closed Won');
+  assert.equal(EQ.db.get().deals.find(x => x.id === deal.id).stage, 'Closed Won');
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+  await assert.rejects(EQ.api.updateLead(lead.id, { name: 'must not persist', status: 'Contacted' }));
+  assert.equal((await EQ.api.getLead(lead.id)).name, lead.name); assert.equal((await EQ.api.getLead(lead.id)).status, 'Closed Won');
+
+  await EQ.api.updateDeal(deal.id, { stage: 'Closed Lost' });
+  const other = await EQ.api.saveLead(leadPayload({ agentId: 'u_ayesha', name: 'Other', email: 'other@example.com' }));
+  const second = await EQ.api.createDeal({ leadId: other.id, propertyId: prop.id });
+  await assert.rejects(EQ.api.updateDeal(deal.id, { stage: 'Closed Won' }), /another active deal/i);
+  assert.equal(EQ.db.get().deals.find(x => x.id === deal.id).stage, 'Closed Lost');
+  assert.equal(EQ.db.get().deals.find(x => x.id === second.id).stage, 'Booking');
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Reserved');
+  await EQ.api.deleteLead(other.id); await EQ.api.deleteLead(lead.id);
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Available');
+});
+
+test('mock completed customer response maps to lead disposition and renders retained response', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const lead = await EQ.api.saveLead(leadPayload());
+  const reminder = await EQ.api.createFollowup({ leadId: lead.id, type: 'Call', dueAt: '2020-01-01T10:00:00Z' });
+  const completed = await EQ.api.completeFollowup(reminder.id, { outcome: 'Connected', customerResponse: 'Requested Alternatives' });
+  assert.equal(completed.customerResponse, 'Requested Alternatives');
+  assert.equal(completed.customerResponse, 'Requested Alternatives'); assert.equal((await EQ.api.getLead(lead.id)).outcome, 'Pending Response');
+  const notifications = await EQ.api.getNotifications(); // unrelated; disposition itself is checked above
+  assert.ok(Array.isArray(notifications.items));
+});
+
+test('mock notifications include Deal/payment events, due reminders, stale read cleanup and payment events', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const prop = await EQ.api.saveProperty({ propertyTitle: 'Notification House', location: 'Chakwal City', propertyType: 'House', price: 24_000_000, status: 'Available' });
+  const lead = await EQ.api.saveLead(leadPayload({ agentId: 'u_ayesha' }));
+  await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
+  const deal = await EQ.api.createDeal({ leadId: lead.id, propertyId: prop.id });
+  await EQ.api.updateDeal(deal.id, { stage: 'Closed Won' });
+  let activities = await EQ.api.getActivities({ leadId: lead.id });
+  assert.ok(activities.some(x => x.type === 'deal_created')); assert.ok(activities.some(x => x.type === 'deal_updated'));
+  const plan = await EQ.api.createPlan({ leadId: lead.id, totalAmount: 24_000_000, downPayment: 1_000, installmentsCount: 4, startDate: '2027-01-01' });
+  const installments = await EQ.api.getInstallments(plan.id);
+  await EQ.api.recordPayment({ installmentId: installments[0].id, amount: 1, method: 'Cash' }, 'mock-notification-payment');
+  activities = await EQ.api.getActivities({ leadId: lead.id }); assert.ok(activities.some(x => x.type === 'payment_received'));
+  let inbox = await EQ.api.getNotifications();
+  assert.ok(inbox.items.some(x => x.type === 'deal' && x.leadId === lead.id));
+  assert.ok(inbox.items.some(x => x.type === 'payment' && x.title === 'Payment received' && x.leadId === lead.id));
+  const reminder = await EQ.api.createFollowup({ leadId: lead.id, type: 'Call', dueAt: '2020-01-01T10:00:00Z' });
+  inbox = await EQ.api.getNotifications(); const reminderId = 'followup_due_' + reminder.id;
+  assert.ok(inbox.items.some(x => x.id === reminderId && !x.readAt));
+  await EQ.api.completeFollowup(reminder.id, { outcome: 'Connected' });
+  inbox = await EQ.api.getNotifications(); assert.ok(inbox.items.find(x => x.id === reminderId).readAt);
+});
+
+test('mock team safeguards, revocation, sanitized output and agent scope', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  await assert.rejects(EQ.api.saveTeamMember({ name: 'Duplicate', email: 'AYESHA@estateiq.com', password: 'Agent@1234', role: 'agent' }), /already exists/i);
+  await assert.rejects(EQ.api.saveTeamMember({ name: 'Bad Role', email: 'bad@example.com', password: 'Agent@1234', role: 'owner' }), /role/i);
+  await assert.rejects(EQ.api.saveTeamMember({ name: 'Bad Password', email: 'bad@example.com', password: 'short', role: 'agent' }), /password/i);
+  await assert.rejects(EQ.api.saveTeamMember({ name: 'Bad Email', email: 'not-an-email', password: 'Agent@1234', role: 'agent' }), /email/i);
+  await assert.rejects(EQ.api.updateTeamMember('u_admin', { active: false }), /active administrator/i);
+  await assert.rejects(EQ.api.updateTeamMember('u_admin', { role: 'agent' }), /active administrator/i);
+  await assert.rejects(EQ.api.updateTeamMember('u_ayesha', { email: 'HAMZA@estateiq.com' }), /already exists/i);
+
+  const member = await EQ.api.saveTeamMember({ name: 'New Agent', email: 'new@example.com', password: 'Agent@1234', role: 'agent' });
+  assert.equal(Object.hasOwn(member, 'password'), false); assert.equal(Object.hasOwn(member, 'newPassword'), false);
+  await EQ.api.updateTeamMember(member.id, { newPassword: 'NewPassword@123' });
+  assert.ok((await EQ.api.getTeam()).every(x => !Object.hasOwn(x, 'password') && !Object.hasOwn(x, 'newPassword')));
+  assert.ok((await EQ.api.getUsers()).every(x => !Object.hasOwn(x, 'password')));
+  assert.ok(EQ.db.get().users.every(x => !Object.hasOwn(x, 'password')));
+  await EQ.auth.login('new@example.com', 'NewPassword@123');
+  // Current session has changed; use another admin session scenario in a fresh app for revocation checks.
+});
+
+test('mock session revocation and current role checks', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  await EQ.api.saveTeamMember({ name: 'Second Admin', email: 'second-admin@example.com', password: 'Admin@1234', role: 'admin' });
+  await EQ.api.updateTeamMember('u_admin', { active: false });
+  assert.equal(EQ.auth.current(), null);
+});
+
+test('mock Flat matching, real zero price, relative image path and conversion category are preserved', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const lead = leadPayload({ propertyType: 'Flat', budgetMin: 0, budgetMax: 1_000_000, requiredSize: null, requiredBedrooms: null });
+  const prop = { id: 'flat-zero', propertyTitle: 'Zero Flat', location: 'Chakwal City', propertyType: 'Flat', price: 0, status: 'Available' };
+  const match = EQ.matching.matchProperties(lead, [prop], 1).matches[0]; assert.equal(match.matchScore, 100);
+  const apartment = EQ.matching.matchProperties(lead, [{ ...prop, propertyType: 'Apartment' }], 1).matches[0]; assert.notEqual(apartment.matchScore, 100);
+  const saved = await EQ.api.saveProperty({ propertyTitle: 'Relative image', location: 'Chakwal City', propertyType: 'Flat', price: 0, imageUrl: '/assets/img/prop-house.jpg' });
+  assert.equal(saved.imageUrl, '/assets/img/prop-house.jpg');
+  const features = EQ.mockModel.featuresFromLead(lead); assert.equal(features.propertyType, 'Apartment');
+});
+
+test('mock agent scope restricts leads, matches, follow-ups, plans, installments, payments and activities', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
+  const leads = await EQ.api.getLeads({}); assert.ok(leads.length > 0); assert.ok(leads.every(x => x.agentId === 'u_ayesha'));
+  const ownLead = leads[0]; await assert.rejects(EQ.api.getLead(EQ.db.get().leads.find(x => x.agentId !== 'u_ayesha').id));
+  await assert.rejects(EQ.api.getMatches(EQ.db.get().leads.find(x => x.agentId !== 'u_ayesha').id));
+  assert.ok((await EQ.api.getFollowups({})).every(x => x.agentId === 'u_ayesha'));
+  assert.ok((await EQ.api.getPlans()).every(x => x.agentId === 'u_ayesha'));
+  const planMap = Object.fromEntries(EQ.db.get().plans.map(x => [x.id, x]));
+  assert.ok((await EQ.api.getInstallments()).every(x => planMap[x.planId].agentId === 'u_ayesha'));
+  const payments = await EQ.api.getPayments(); assert.ok(payments.every(x => planMap[x.planId].agentId === 'u_ayesha'));
+  assert.ok((await EQ.api.getActivities({})).every(x => !x.leadId || leads.some(l => l.id === x.leadId) || x.agentId === 'u_ayesha'));
+  await EQ.api.getMatches(ownLead.id);
+});

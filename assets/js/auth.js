@@ -45,6 +45,15 @@
         EQ.storage.removeSession(KEY);
         return null;
       }
+      if (EQ.api.mode() !== 'api' && value.user && value.user.id) {
+        var db = EQ.db.get();
+        var account = db.users.find(function (x) { return x.id === value.user.id; });
+        if (!account || account.active === false) { EQ.storage.removeSession(KEY); return null; }
+        // Role and profile changes are read fresh, just like Live API requests re-read users.
+        return Object.assign({}, value.user, {
+          name: account.name, email: account.email, role: account.role, phone: account.phone || '', title: account.title || ''
+        });
+      }
       return value.user;
     },
 

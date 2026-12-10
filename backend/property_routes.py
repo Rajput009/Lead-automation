@@ -8,6 +8,38 @@ from flask import Flask, jsonify, request
 
 LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won", "Closed Lost"}
 DEAL_STAGES = {"Negotiation", "Booking", "Closed Won", "Closed Lost"}
+CONFLICTING_PROPERTY_DEAL_STAGES = ("Negotiation", "Booking", "Closed Won")
+
+
+def apply_deal_stage(conn: sqlite3.Connection, existing_deal: sqlite3.Row | dict, stage: str, *, now: str) -> None:
+    """Synchronize Deal + property + lead state, rechecking conflicts under a write transaction."""
+    from .app import ApiError
+
+    deal_id = existing_deal["id"]
+    lead_id = existing_deal["lead_id"]
+    property_id = existing_deal["property_id"]
+
+    if stage in CONFLICTING_PROPERTY_DEAL_STAGES:
+        placeholders = ",".join("?" for _ in CONFLICTING_PROPERTY_DEAL_STAGES)
+        conflict = conn.execute(
+            f"""SELECT 1 FROM deals WHERE property_id=? AND id<>? AND stage IN ({placeholders})""",
+            (property_id, deal_id, *CONFLICTING_PROPERTY_DEAL_STAGES),
+        ).fetchone()
+        if conflict:
+            raise ApiError("This property already has another active deal.", 409)
+
+    conn.execute("UPDATE leads SET status=?,updated_at=? WHERE id=?", (stage, now, lead_id))
+    if stage == "Closed Won":
+        conn.execute("UPDATE properties SET status='Sold',updated_at=? WHERE id=?", (now, property_id))
+    elif stage == "Closed Lost":
+        other_active = conn.execute(
+            """SELECT 1 FROM deals WHERE property_id=? AND id<>? AND stage IN ('Negotiation','Booking','Closed Won')""",
+            (property_id, deal_id),
+        ).fetchone()
+        if not other_active:
+            conn.execute("UPDATE properties SET status='Available',updated_at=? WHERE id=?", (now, property_id))
+    elif stage in {"Booking", "Negotiation"}:
+        conn.execute("UPDATE properties SET status='Reserved',updated_at=? WHERE id=?", (now, property_id))
 
 
 def register_property_routes(app: Flask) -> None:
@@ -106,13 +138,14 @@ def register_property_routes(app: Flask) -> None:
     def update_property(property_id: str):
         require_admin()
         conn = get_db()
-        existing = conn.execute("SELECT * FROM properties WHERE id=?", (property_id,)).fetchone()
-        if existing is None:
-            raise ApiError("Property not found.", 404)
-        data = parse_json_object()
-        values = property_values(data, existing=serialize_property(existing))
         try:
+            # Read + merge + validate + write under one write lock to avoid lost concurrent updates.
             conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT * FROM properties WHERE id=?", (property_id,)).fetchone()
+            if existing is None:
+                raise ApiError("Property not found.", 404)
+            data = parse_json_object()
+            values = property_values(data, existing=serialize_property(existing))
             conn.execute(
                 """UPDATE properties SET title=?,location=?,property_type=?,purpose=?,price=?,size=?,size_unit=?,bedrooms=?,
                    features_json=?,status=?,image_url=?,updated_at=? WHERE id=?""",
@@ -123,6 +156,9 @@ def register_property_routes(app: Flask) -> None:
                 ),
             )
             conn.commit()
+        except ApiError:
+            conn.rollback()
+            raise
         except sqlite3.IntegrityError:
             conn.rollback()
             raise ApiError("The property update conflicts with existing data.", 409) from None
@@ -278,21 +314,13 @@ def register_property_routes(app: Flask) -> None:
                 "UPDATE deals SET stage=?,agreed_price=?,booking_amount=?,notes=?,updated_at=? WHERE id=?",
                 (stage, agreed_price, booking_amount, notes, now, deal_id),
             )
-            if stage in LEAD_STATUSES:
-                conn.execute("UPDATE leads SET status=?,updated_at=? WHERE id=?", (stage, now, existing["lead_id"]))
-                save_prediction(conn, existing["lead_id"])
-            if stage == "Closed Won":
-                conn.execute("UPDATE properties SET status='Sold',updated_at=? WHERE id=?", (now, existing["property_id"]))
-            elif stage == "Closed Lost":
-                other_active = conn.execute(
-                    """SELECT 1 FROM deals WHERE property_id=? AND id<>? AND stage IN ('Booking','Closed Won')""",
-                    (existing["property_id"], deal_id),
-                ).fetchone()
-                if not other_active:
-                    conn.execute("UPDATE properties SET status='Available',updated_at=? WHERE id=?", (now, existing["property_id"]))
-            elif stage in {"Booking", "Negotiation"}:
-                conn.execute("UPDATE properties SET status='Reserved',updated_at=? WHERE id=?", (now, existing["property_id"]))
+            apply_deal_stage(conn, existing, stage, now=now)
+            save_prediction(conn, existing["lead_id"])
             record_activity(conn, existing["lead_id"], current_user()["id"], "deal_updated", f"Deal stage updated to {stage}", at=now)
+            create_notification(
+                conn, existing["agent_id"], existing["lead_id"], "deal", "Deal updated", f"Stage changed to {stage}",
+                notification_id=f"deal_updated_{deal_id}_{stage}",
+            )
             conn.commit()
         except ApiError:
             conn.rollback()
@@ -325,7 +353,7 @@ def create_deal_record(
     if prop["status"] != "Available":
         raise ApiError("Choose an available property.", 409)
     conflict = conn.execute(
-        "SELECT 1 FROM deals WHERE property_id=? AND stage IN ('Booking','Closed Won')", (property_id,)
+        "SELECT 1 FROM deals WHERE property_id=? AND stage IN ('Negotiation','Booking','Closed Won')", (property_id,)
     ).fetchone()
     if conflict:
         raise ApiError("This property is already reserved or sold by another deal.", 409)

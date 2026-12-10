@@ -69,7 +69,8 @@
       var lastContact = lead.lastContactAt || (extra.lastContactAt) || null;
       return {
         source: lead.source || '',
-        propertyType: lead.propertyType || '',
+        // Keep Flat distinct for matching; use the existing trained Apartment conversion category.
+        propertyType: String(lead.propertyType || '').toLowerCase() === 'flat' ? 'Apartment' : (lead.propertyType || ''),
         budget: Number(lead.budgetMax || lead.budgetMin || 0),
         purpose: lead.purpose || '',
         timeline: lead.timeline || '',

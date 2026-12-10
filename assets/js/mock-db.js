@@ -15,11 +15,11 @@
   /* ---------- reference data ---------- */
 
   var USERS = [
-    { id: 'u_admin', name: 'Bilal Ahmed', email: 'admin@estateiq.com', password: 'Admin@123', role: 'admin', phone: '+92 300 1112233', title: 'Managing Director' },
-    { id: 'u_ayesha', name: 'Ayesha Khan', email: 'ayesha@estateiq.com', password: 'Agent@123', role: 'agent', phone: '+92 301 2345678', title: 'Senior Sales Agent' },
-    { id: 'u_hamza', name: 'Hamza Tariq', email: 'hamza@estateiq.com', password: 'Agent@123', role: 'agent', phone: '+92 302 3456789', title: 'Sales Agent' },
-    { id: 'u_sara', name: 'Sara Mahmood', email: 'sara@estateiq.com', password: 'Agent@123', role: 'agent', phone: '+92 303 4567890', title: 'Sales Agent' },
-    { id: 'u_usman', name: 'Usman Raza', email: 'usman@estateiq.com', password: 'Agent@123', role: 'agent', phone: '+92 304 5678901', title: 'Sales Agent' }
+    { id: 'u_admin', name: 'Bilal Ahmed', email: 'admin@estateiq.com', role: 'admin', phone: '+92 300 1112233', title: 'Managing Director' },
+    { id: 'u_ayesha', name: 'Ayesha Khan', email: 'ayesha@estateiq.com', role: 'agent', phone: '+92 301 2345678', title: 'Senior Sales Agent' },
+    { id: 'u_hamza', name: 'Hamza Tariq', email: 'hamza@estateiq.com', role: 'agent', phone: '+92 302 3456789', title: 'Sales Agent' },
+    { id: 'u_sara', name: 'Sara Mahmood', email: 'sara@estateiq.com', role: 'agent', phone: '+92 303 4567890', title: 'Sales Agent' },
+    { id: 'u_usman', name: 'Usman Raza', email: 'usman@estateiq.com', role: 'agent', phone: '+92 304 5678901', title: 'Sales Agent' }
   ];
 
   var LEAD_NAMES = [
@@ -145,7 +145,7 @@
 
     var users = USERS.map(function (u) {
       return {
-        id: u.id, name: u.name, email: u.email, password: u.password, role: u.role, phone: u.phone,
+        id: u.id, name: u.name, email: u.email, role: u.role, phone: u.phone,
         title: u.title, active: true, createdAt: iso(addDays(now, -400))
       };
     });
@@ -421,7 +421,11 @@
       var stored = EQ.storage.get(C.storageKeys.db, null);
       var fresh = stored && stored.version === DB_VERSION && (Date.now() - (stored.seededAt || 0)) < 3 * DAY;
       data = fresh ? stored : seed();
-      if (!fresh) save();
+      var sanitized = false;
+      (data.users || []).forEach(function (u) {
+        if (Object.prototype.hasOwnProperty.call(u, 'password')) { delete u.password; sanitized = true; }
+      });
+      if (!fresh || sanitized) save();
       EQ.db.data = data;
       return data;
     },

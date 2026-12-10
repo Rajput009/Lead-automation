@@ -37,7 +37,7 @@
       '<div class="col-md-4"><label class="form-label" for="propertySizeUnit">Size unit</label><select class="form-select" id="propertySizeUnit">' + options(EQ.CONFIG.options.propertySizeUnits, p.sizeUnit || 'sqft') + '</select></div>' +
       '<div class="col-md-4"><label class="form-label" for="propertyBedrooms">Bedrooms</label><input class="form-control" id="propertyBedrooms" type="number" min="0" step="1" value="' + U.esc(p.bedrooms == null ? '' : p.bedrooms) + '"></div>' +
       '<div class="col-md-6"><label class="form-label" for="propertyStatus">Availability</label><select class="form-select" id="propertyStatus">' + options(EQ.CONFIG.options.propertyStatuses, p.status || 'Available') + '</select></div>' +
-      '<div class="col-md-6"><label class="form-label" for="propertyImageUrl">Image URL or existing image path</label><input class="form-control" id="propertyImageUrl" type="url" value="' + U.esc(p.imageUrl || '') + '" placeholder="https://…"></div>' +
+      '<div class="col-md-6"><label class="form-label" for="propertyImageUrl">Image URL or existing image path</label><input class="form-control" id="propertyImageUrl" type="text" value="' + U.esc(p.imageUrl || '') + '" placeholder="https://… or /assets/img/prop-house.jpg"></div>' +
       '<div class="col-12"><label class="form-label" for="propertyFeatures">Features (comma-separated)</label><input class="form-control" id="propertyFeatures" value="' + U.esc(propFeatures(p)) + '" placeholder="Parking, garden, covered kitchen"></div>' +
       '</div><div class="form-bottom-actions"><button class="btn btn-light" type="button" id="cancelProperty">Cancel</button><button class="btn btn-primary" type="submit">Save property</button></div></form></section>';
   }

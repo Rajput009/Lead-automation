@@ -21,7 +21,7 @@
       if (filter === 'completed' && f.status !== 'Completed') return false;
       if (query) {
         var l = map[f.leadId], search = query.toLowerCase();
-        if ([l.name, l.phone, l.email, l.propertyTitle, f.type, f.notes, f.outcome].join(' ').toLowerCase().indexOf(search) < 0) return false;
+        if ([l.name, l.phone, l.email, l.propertyTitle, f.type, f.notes, f.outcome, f.customerResponse].join(' ').toLowerCase().indexOf(search) < 0) return false;
       }
       return true;
     });
@@ -42,7 +42,7 @@
       '<td><div class="followup-table-type"><span class="followup-type-icon ' + iconClass + '">' + EQ.icon(U.followupIcon(f.type)) + '</span><span><strong>' + U.esc(f.type) + '</strong><small>' + U.esc(f.notes || 'No reminder note') + '</small></span></div></td>' +
       '<td><a class="lead-name lead-name-compact lead-cell-link" href="lead-detail.html?id=' + encodeURIComponent(l.id) + '">' + U.avatar(l.name, l.id, 'sm') + '<span class="lead-name-copy"><strong>' + U.esc(l.name) + '</strong><small>' + U.esc(contact) + '</small></span></a></td>' +
       '<td><span class="owner-cell">' + U.avatar(findUser(f.agentId), f.agentId, 'sm') + '<span>' + U.esc(findUser(f.agentId).split(' ')[0]) + '</span></span></td>' +
-      '<td>' + U.followupBadge(f) + '</td><td class="text-right"><div class="d-flex justify-content-end gap-1">' + (!done ? '<button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(f.id) + '" title="Reschedule">' + EQ.icon('pencil-square') + '</button><button class="btn btn-primary btn-sm" type="button" data-complete="' + U.esc(f.id) + '">' + EQ.icon('check-lg') + 'Done</button>' : '<span class="completed-outcome">' + U.esc(f.outcome || 'Completed') + '</span>') + '</div></td></tr>';
+      '<td>' + U.followupBadge(f) + '</td><td class="text-right"><div class="d-flex justify-content-end gap-1">' + (!done ? '<button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(f.id) + '" title="Reschedule">' + EQ.icon('pencil-square') + '</button><button class="btn btn-primary btn-sm" type="button" data-complete="' + U.esc(f.id) + '">' + EQ.icon('check-lg') + 'Done</button>' : '<div class="completed-outcome"><strong>' + U.esc(f.outcome || 'Completed') + '</strong><small>Customer response: ' + U.esc(f.customerResponse || 'Not recorded') + '</small><small>Lead disposition: ' + U.esc(l.outcome || 'Not recorded') + '</small></div>') + '</div></td></tr>';
   }
   function render() {
     var keepSearchFocus = document.activeElement && document.activeElement.id === 'followupSearch';

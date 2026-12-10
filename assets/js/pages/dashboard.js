@@ -37,9 +37,11 @@
   }
   function matchingCountsFor(leads) {
     var visibleLeads = (isAdmin ? leads : leads.filter(function (l) { return l.agentId === user.id; })).slice(0, 50);
-    return Promise.all(visibleLeads.map(function (lead) { return EQ.api.getMatches(lead.id, 1).catch(function () { return { status: 'no_match' }; }); })).then(function (results) {
-      var counts = { exact_match: 0, alternatives: 0, no_match: 0 };
-      results.forEach(function (result) { var key = result.status || 'no_match'; counts[key] = (counts[key] || 0) + 1; });
+    return Promise.all(visibleLeads.map(function (lead) {
+      return EQ.api.getMatches(lead.id, 1).catch(function () { return { status: 'error' }; });
+    })).then(function (results) {
+      var counts = { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
+      results.forEach(function (result) { var key = result.status || 'error'; counts[key] = (counts[key] || 0) + 1; });
       return counts;
     });
   }
@@ -80,7 +82,11 @@
     var months = getMonthKeys(6);
     var trendData = months.map(function (m) { return visible.filter(function (l) { return String(l.createdAt).slice(0, 7) === m.key; }).length; });
     var todayLabel = new Date().toLocaleDateString(EQ.CONFIG.dateLocale, { weekday: 'long', day: 'numeric', month: 'long' });
-    var matchingCounts = extra.matchingCounts || { exact_match: 0, alternatives: 0, no_match: 0 };
+    var matchingCounts = extra.matchingCounts || { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
+    var dataLoadErrors = extra.errors || [];
+    var errorNotice = dataLoadErrors.length || matchingCounts.error
+      ? '<div class="alert-banner mb-16" role="alert"><div><strong>Some dashboard data could not be loaded</strong><p>' + U.esc((dataLoadErrors.join(' · ') || (matchingCounts.error + ' matching checks failed'))) + ' Values shown may be incomplete; this is not a genuine zero or no-match result.</p></div></div>'
+      : '';
     var properties = extra.properties || [];
     var deals = extra.deals || [];
     var payments = extra.payments || [];
@@ -95,7 +101,7 @@
     EQ.app.setHeading(isAdmin ? 'Team overview' : 'Good to see you, ' + user.name.split(' ')[0], isAdmin ? 'Your real estate pipeline is moving. Here is the latest team snapshot.' : 'Here is your personal pipeline and the conversations to focus on next.', isAdmin ? 'Workspace · ' + todayLabel : 'My workspace · ' + todayLabel);
     EQ.app.setActions('<a class="btn btn-outline-primary" href="leads.html">' + EQ.icon('people') + 'All leads</a><a class="btn btn-primary" href="lead-form.html">' + EQ.icon('plus-lg') + 'Add lead</a>');
 
-    host.innerHTML = '<div class="metric-grid">' +
+    host.innerHTML = errorNotice + '<div class="metric-grid">' +
       metric('people-fill', 'blue', isAdmin ? 'Total leads' : 'My leads', total, '<span>All captured prospects in the pipeline</span>') +
       metric('lightning-charge-fill', 'orange', 'Active opportunities', active.length, '<span>Currently being worked by the team</span>') +
       metric('graph-up-arrow', 'teal', 'Closed won', won.length, '<span>Win rate <b>' + winRate + '%</b> of closed deals</span>') +
@@ -126,14 +132,18 @@
     }
   }
 
+  var dataLoadErrors = [];
+  function optionalResource(name, promise) {
+    return promise.catch(function (err) { dataLoadErrors.push(name + ': ' + (err.message || 'could not be loaded')); return []; });
+  }
   Promise.all([
     EQ.api.getLeads({}), EQ.api.getFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
-    EQ.api.getProperties({}).catch(function () { return []; }), EQ.api.getDeals().catch(function () { return []; }),
-    EQ.api.getPayments().catch(function () { return []; }), EQ.api.getInstallments().catch(function () { return []; })
+    optionalResource('Properties', EQ.api.getProperties({})), optionalResource('Deals', EQ.api.getDeals()),
+    optionalResource('Payments', EQ.api.getPayments()), optionalResource('Installments', EQ.api.getInstallments())
   ]).then(function (results) {
     return matchingCountsFor(results[0]).then(function (matchingCounts) {
       render(results[0], results[1], results[2], results[3], {
-        matchingCounts: matchingCounts, properties: results[4], deals: results[5], payments: results[6], installments: results[7]
+        matchingCounts: matchingCounts, properties: results[4], deals: results[5], payments: results[6], installments: results[7], errors: dataLoadErrors
       });
     });
   }).catch(function (err) {

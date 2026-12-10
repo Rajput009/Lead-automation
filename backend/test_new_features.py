@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .app import create_app
@@ -11,6 +13,17 @@ from .matching import match_properties, score_property
 
 
 class MatchingUnitTests(unittest.TestCase):
+    def test_flat_and_apartment_are_distinct_and_real_zero_price_is_valid(self) -> None:
+        lead = {"location": "Chakwal City", "propertyType": "Flat", "budgetMin": 0, "budgetMax": 1_000_000}
+        base = {"id": "p", "location": "Chakwal City", "propertyType": "Flat", "price": 500_000, "status": "Available"}
+        self.assertEqual(match_properties(lead, [base])["status"], "exact_match")
+        apartment = match_properties(lead, [{**base, "propertyType": "Apartment"}])
+        self.assertNotEqual(apartment["matches"][0]["matchScore"], 100)
+        zero = match_properties(lead, [{**base, "price": 0}], limit=1)["matches"][0]
+        self.assertEqual(zero["matchScore"], 100)
+        invalid = match_properties(lead, [{**base, "price": -1}], limit=1)["matches"][0]
+        self.assertIn("Property price is outside budget", invalid["unmetRequirements"])
+
     def test_exact_alternative_no_match_and_available_only(self) -> None:
         lead = {
             "location": "Chakwal City", "propertyType": "House", "budgetMin": 18_000_000, "budgetMax": 25_000_000,
@@ -148,6 +161,76 @@ class NewFeatureIntegrationTests(unittest.TestCase):
         sold = self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()
         self.assertEqual(sold["status"], "Sold")
 
+    def test_deal_lead_property_sync_conflicts_and_delete_release(self) -> None:
+        prop = self.client.post("/api/properties", json=self._property_payload(), headers=self.admin).get_json()
+        lead = self.client.post("/api/leads", json=self._lead_payload(agentId="u_ayesha"), headers=self.admin).get_json()
+        created = self.client.post(
+            "/api/deals", json={"leadId": lead["id"], "propertyId": prop["id"], "agreedPrice": prop["price"]}, headers=self.agent
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        deal = created.get_json()
+        self.assertEqual(deal["stage"], "Booking")
+
+        changed = self.client.patch(f"/api/leads/{lead['id']}", json={"status": "Closed Won"}, headers=self.agent)
+        self.assertEqual(changed.status_code, 200, changed.get_data(as_text=True))
+        self.assertEqual(changed.get_json()["status"], "Closed Won")
+        deals = self.client.get("/api/deals", headers=self.admin).get_json()
+        self.assertEqual(next(x for x in deals if x["id"] == deal["id"])["stage"], "Closed Won")
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Sold")
+
+        # Reopen this Deal, then prove another lead cannot take the property or reopen this one past its owner.
+        reopened = self.client.patch(f"/api/deals/{deal['id']}", json={"stage": "Closed Lost"}, headers=self.admin)
+        self.assertEqual(reopened.status_code, 200, reopened.get_data(as_text=True))
+        other = self.client.post("/api/leads", json=self._lead_payload(agentId="u_ayesha", name="Other", email="other@example.com"), headers=self.admin).get_json()
+        second_booking = self.client.post("/api/deals", json={"leadId": other["id"], "propertyId": prop["id"]}, headers=self.agent)
+        self.assertEqual(second_booking.status_code, 201, second_booking.get_data(as_text=True))
+        second = second_booking.get_json()
+        blocked = self.client.patch(f"/api/deals/{deal['id']}", json={"stage": "Closed Won"}, headers=self.admin)
+        self.assertEqual(blocked.status_code, 409)
+        deals = self.client.get("/api/deals", headers=self.admin).get_json()
+        self.assertEqual(next(x for x in deals if x["id"] == deal["id"])["stage"], "Closed Lost")
+        self.assertEqual(next(x for x in deals if x["id"] == second["id"])["stage"], "Booking")
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Reserved")
+
+        # Remove the conflicting Deal-only lead; then this Deal-only lead can be removed and inventory released.
+        self.assertEqual(self.client.delete(f"/api/leads/{other['id']}", headers=self.agent).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Available")
+        self.assertEqual(self.client.delete(f"/api/leads/{lead['id']}", headers=self.agent).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Available")
+
+    def test_concurrent_property_patches_do_not_lose_disjoint_fields(self) -> None:
+        prop = self.client.post("/api/properties", json=self._property_payload(), headers=self.admin).get_json()
+        token = self.admin["Authorization"]
+        barrier = threading.Barrier(2)
+
+        def patch(payload: dict):
+            client = self.app.test_client()
+            barrier.wait(timeout=5)
+            response = client.patch(f"/api/properties/{prop['id']}", json=payload, headers=self.admin)
+            return response.status_code, response.get_json()
+
+        # Reuse only the already-created admin token; each request has its own client and transaction.
+        self.assertEqual(token, self.admin["Authorization"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(patch, {"location": "Concurrent location"})
+            second = pool.submit(patch, {"price": 25_000_000})
+            results = [first.result(timeout=15), second.result(timeout=15)]
+        self.assertTrue(all(code == 200 for code, _ in results), results)
+        saved = self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()
+        self.assertEqual(saved["location"], "Concurrent location")
+        self.assertEqual(saved["price"], 25_000_000)
+        self.assertEqual(saved["propertyTitle"], prop["propertyTitle"])
+
+    def test_lead_with_deal_rejects_invalid_stage_atomically(self) -> None:
+        prop = self.client.post("/api/properties", json=self._property_payload(), headers=self.admin).get_json()
+        lead = self.client.post("/api/leads", json=self._lead_payload(agentId="u_ayesha"), headers=self.admin).get_json()
+        self.client.post("/api/deals", json={"leadId": lead["id"], "propertyId": prop["id"]}, headers=self.agent)
+        rejected = self.client.patch(f"/api/leads/{lead['id']}", json={"name": "Must not persist", "status": "Contacted"}, headers=self.agent)
+        self.assertEqual(rejected.status_code, 409)
+        saved = self.client.get(f"/api/leads/{lead['id']}", headers=self.agent).get_json()
+        self.assertEqual(saved["status"], "Booking")
+        self.assertEqual(saved["name"], "Matching Customer")
+
     def test_public_inquiry_requirements_and_no_agent_account_creation(self) -> None:
         inquiry = {
             "name": "Public Customer", "phone": "+92 300 1234567", "email": "public@example.com", "propertyType": "Flat",
@@ -199,12 +282,27 @@ class NewFeatureIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(complete.status_code, 200, complete.get_data(as_text=True))
         self.assertEqual(complete.get_json()["customerResponse"], "Interested")
+        disposition = self.client.get(f"/api/leads/{lead['id']}", headers=self.agent).get_json()
+        self.assertEqual(disposition["outcome"], "Interested")
 
         reminder = self.client.post(
             "/api/followups", json={"leadId": lead["id"], "type": "Call", "dueAt": "2020-01-01T10:00:00+05:00"},
             headers=self.agent,
         ).get_json()
         self.assertTrue(reminder["id"])
+        second_complete = self.client.patch(
+            f"/api/followups/{reminder['id']}/complete",
+            json={"outcome": "Connected", "customerResponse": "Requested Alternatives"}, headers=self.agent,
+        )
+        self.assertEqual(second_complete.status_code, 200, second_complete.get_data(as_text=True))
+        self.assertEqual(second_complete.get_json()["customerResponse"], "Requested Alternatives")
+        disposition = self.client.get(f"/api/leads/{lead['id']}", headers=self.agent).get_json()
+        self.assertEqual(disposition["outcome"], "Pending Response")
+        notification_reminder = self.client.post(
+            "/api/followups", json={"leadId": lead["id"], "type": "Call", "dueAt": "2020-01-01T10:00:00+05:00"},
+            headers=self.agent,
+        ).get_json()
+        self.assertTrue(notification_reminder["id"])
 
         notifications = self.client.get("/api/notifications", headers=self.agent)
         self.assertEqual(notifications.status_code, 200, notifications.get_data(as_text=True))

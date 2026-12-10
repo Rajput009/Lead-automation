@@ -100,6 +100,7 @@ def seed_demo_data(
     password_hasher: Callable[[str], str],
     iterations: int,
     seed_users: bool = True,
+    commit: bool = True,
 ) -> None:
     """Insert users plus 60 reproducible synthetic leads and linked CRM records."""
     if seed_users:
@@ -294,4 +295,5 @@ def seed_demo_data(
     conn.execute("CREATE INDEX IF NOT EXISTS idx_followups_agent_due ON followups(agent_id,due_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_activities_lead_at ON activities(lead_id,at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_agent_date ON payments(lead_id,date DESC)")
-    conn.commit()
+    if commit:
+        conn.commit()

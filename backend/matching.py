@@ -18,7 +18,7 @@ MATCH_WEIGHTS = {
 }
 
 _TYPE_ALIASES = {
-    "flat": "apartment",
+    "flat": "flat",
     "apartment": "apartment",
     "house": "house",
     "villa": "villa",
@@ -92,15 +92,23 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
     # Budget: a property price must fit both supplied customer limits.
     budget_weight = MATCH_WEIGHTS["budget"]
     total_weight += budget_weight
-    price = _number(prop.get("price"))
+    raw_price = prop.get("price")
+    price_missing = raw_price is None or raw_price == ""
+    try:
+        raw_price_number = None if price_missing else float(raw_price)
+        price_valid = raw_price_number is not None and math.isfinite(raw_price_number) and raw_price_number >= 0
+    except (TypeError, ValueError):
+        raw_price_number = None
+        price_valid = False
+    price = _number(raw_price)
     budget_min = _number(lead.get("budgetMin") or lead.get("budget_min"))
     budget_max = _number(lead.get("budgetMax") or lead.get("budget_max"))
     lower_ok = price >= budget_min if budget_min > 0 else True
     upper_ok = price <= budget_max if budget_max > 0 else True
-    if price > 0 and lower_ok and upper_ok:
+    if price_valid and lower_ok and upper_ok:
         earned += budget_weight
         reasons.append("Price is within budget")
-    elif price <= 0:
+    elif price_missing:
         unmet.append("Property price is missing")
     else:
         unmet.append("Property price is outside budget")

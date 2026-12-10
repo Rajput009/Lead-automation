@@ -55,6 +55,17 @@ FOLLOWUP_RESPONSES = {
     "Property Unavailable",
     "Information Only",
 }
+FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME = {
+    "Interested": "Interested",
+    "Not Interested": "Not Interested",
+    "Pending Response": "Pending Response",
+    "Requested Alternatives": "Pending Response",
+    "Requested Callback": "Pending Response",
+    "Site Visit Scheduled": "Interested",
+    "No Match": "No Match",
+    "Property Unavailable": "Property Unavailable",
+    "Information Only": "Information Only",
+}
 PAYMENT_METHODS = {"Bank Transfer", "Cash", "Card", "Cheque"}
 FREQUENCIES = {"Monthly", "Quarterly"}
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -327,49 +338,80 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+SCHEMA_VERSION = 1
+
+
 def initialize_database(app: Flask) -> None:
     path = str(app.config["DATABASE"])
     if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     if path != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL")
-    conn.executescript(SCHEMA)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                conn.close()
+                raise
+            # Another initializer holds SQLite; it can enable WAL before releasing the lock.
+            # BEGIN IMMEDIATE below still waits and serializes the actual migration.
 
-    # CREATE TABLE IF NOT EXISTS does not upgrade pre-existing tables.
-    ensure_column(conn, "leads", "required_size", "REAL")
-    ensure_column(conn, "leads", "required_bedrooms", "INTEGER")
-    ensure_column(conn, "leads", "financing_readiness", "TEXT NOT NULL DEFAULT 'Unknown'")
-    ensure_column(conn, "leads", "preferred_contact_time", "TEXT NOT NULL DEFAULT ''")
-    ensure_column(conn, "leads", "outcome", "TEXT NOT NULL DEFAULT ''")
-    ensure_column(conn, "followups", "customer_response", "TEXT NOT NULL DEFAULT ''")
-    ensure_column(conn, "installment_plans", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
-    ensure_column(conn, "installment_plans", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
-    ensure_column(conn, "payments", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
-    ensure_column(conn, "payments", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
+    migration_schema = SCHEMA + """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+"""
+    try:
+        # SQLite DDL is transactional. BEGIN IMMEDIATE serializes concurrent migrators;
+        # schema, versioning, optional synthetic seeding, and repairs share one transaction.
+        conn.executescript("BEGIN IMMEDIATE;\n" + migration_schema)
 
-    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-        seed_demo_data(
-            conn,
-            csv_path=Path(app.config["SYNTHETIC_CSV"]),
-            password_hasher=hash_password,
-            iterations=app.config["PASSWORD_ITERATIONS"],
+        # CREATE TABLE IF NOT EXISTS does not upgrade pre-existing tables.
+        ensure_column(conn, "leads", "required_size", "REAL")
+        ensure_column(conn, "leads", "required_bedrooms", "INTEGER")
+        ensure_column(conn, "leads", "financing_readiness", "TEXT NOT NULL DEFAULT 'Unknown'")
+        ensure_column(conn, "leads", "preferred_contact_time", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "leads", "outcome", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "followups", "customer_response", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "installment_plans", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
+        ensure_column(conn, "installment_plans", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
+        ensure_column(conn, "payments", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
+        ensure_column(conn, "payments", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
+        conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (?,?)", (SCHEMA_VERSION, iso_datetime()))
+
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            seed_demo_data(
+                conn,
+                csv_path=Path(app.config["SYNTHETIC_CSV"]),
+                password_hasher=hash_password,
+                iterations=app.config["PASSWORD_ITERATIONS"],
+                commit=False,
+            )
+        # Repair denormalized owner columns left stale by pre-fix lead transfers.
+        # The activities table is intentionally untouched: its agent_id is audit history.
+        conn.execute(
+            """UPDATE followups SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)
+               WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)"""
         )
-    # Repair denormalized owner columns left stale by pre-fix lead transfers.
-    # The activities table is intentionally untouched: its agent_id is audit history.
-    conn.execute(
-        """UPDATE followups SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)
-           WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)"""
-    )
-    conn.execute(
-        """UPDATE installment_plans SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)
-           WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)"""
-    )
-    conn.commit()
+        conn.execute(
+            """UPDATE installment_plans SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)
+               WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)"""
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass  # preserve the original migration failure; close releases the connection
+        finally:
+            conn.close()
+        raise
     conn.close()
 
 
@@ -1155,6 +1197,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 assigned = user["id"]
             now = iso_datetime()
             owner_changed = assigned != existing["agent_id"]
+            existing_deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
+            status_changed = values["status"] != existing["status"]
             conn.execute(
                 """UPDATE leads SET name=?,email=?,phone=?,source=?,property_type=?,property_title=?,location=?,budget_min=?,budget_max=?,
                    purpose=?,timeline=?,status=?,agent_id=?,notes=?,updated_at=?,
@@ -1164,14 +1208,31 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                  values["required_size"], values["required_bedrooms"], values["financing_readiness"], values["preferred_contact_time"],
                  values["outcome"], lead_id),
             )
+            if existing_deal and status_changed:
+                from .property_routes import DEAL_STAGES, apply_deal_stage
+
+                if values["status"] not in DEAL_STAGES:
+                    raise ApiError("Leads with a Deal can only move to Negotiation, Booking, Closed Won, or Closed Lost.", 409)
+                conn.execute(
+                    "UPDATE deals SET stage=?,updated_at=? WHERE id=?",
+                    (values["status"], now, existing_deal["id"]),
+                )
+                apply_deal_stage(conn, existing_deal, values["status"], now=now)
+                create_notification(
+                    conn, existing_deal["agent_id"], lead_id, "deal", "Deal updated",
+                    f"Stage changed to {values['status']}", notification_id=f"deal_updated_{existing_deal['id']}_{values['status']}",
+                )
             if owner_changed:
                 # Child records inherit the lead owner so a transfer revokes the previous agent's access.
                 conn.execute("UPDATE followups SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE installment_plans SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE deals SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 record_activity(conn, lead_id, user["id"], "lead_reassigned", f"Lead ownership transferred from {existing['agent_id']} to {assigned}", at=now)
-            if values["status"] != existing["status"]:
-                record_activity(conn, lead_id, user["id"], "stage_changed", f"{values['name']} moved from {existing['status']} to {values['status']}", at=now)
+            if status_changed:
+                if existing_deal:
+                    record_activity(conn, lead_id, user["id"], "deal_updated", f"Deal stage updated to {values['status']}", at=now)
+                else:
+                    record_activity(conn, lead_id, user["id"], "stage_changed", f"{values['name']} moved from {existing['status']} to {values['status']}", at=now)
             elif not owner_changed:
                 record_activity(conn, lead_id, user["id"], "lead_updated", f"Lead details updated for {values['name']}", at=now)
             saved = save_prediction(conn, lead_id)
@@ -1193,6 +1254,17 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             get_visible_lead(conn, lead_id)
             if conn.execute("SELECT 1 FROM installment_plans WHERE lead_id=?", (lead_id,)).fetchone():
                 raise ApiError("A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.", 409)
+            deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
+            if deal is not None:
+                # Remove a Deal-only Booking atomically and release inventory when no other deal owns it.
+                conn.execute("DELETE FROM deals WHERE id=?", (deal["id"],))
+                other_active = conn.execute(
+                    """SELECT 1 FROM deals WHERE property_id=? AND id<>?
+                       AND stage IN ('Negotiation','Booking','Closed Won')""",
+                    (deal["property_id"], deal["id"]),
+                ).fetchone()
+                if not other_active:
+                    conn.execute("UPDATE properties SET status='Available',updated_at=? WHERE id=?", (iso_datetime(), deal["property_id"]))
             conn.execute("DELETE FROM leads WHERE id=?", (lead_id,))
             conn.commit()
         except ApiError:
@@ -1377,7 +1449,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 "UPDATE followups SET status='Completed',completed_at=?,outcome=?,notes=?,customer_response=? WHERE id=?",
                 (now, outcome, notes, customer_response, followup_id),
             )
-            conn.execute("UPDATE leads SET last_contact_at=?,updated_at=?,followups_done=followups_done+1 WHERE id=?", (now, now, row["lead_id"]))
+            if customer_response:
+                lead_outcome = FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME[customer_response]
+                conn.execute(
+                    "UPDATE leads SET last_contact_at=?,updated_at=?,followups_done=followups_done+1,outcome=? WHERE id=?",
+                    (now, now, lead_outcome, row["lead_id"]),
+                )
+            else:
+                conn.execute("UPDATE leads SET last_contact_at=?,updated_at=?,followups_done=followups_done+1 WHERE id=?", (now, now, row["lead_id"]))
             saved_lead = save_prediction(conn, row["lead_id"])
             record_activity(conn, row["lead_id"], current_user()["id"], "followup_completed", f"Completed a {row['type']} follow-up with {saved_lead['name']}: {outcome}", at=now)
             saved = conn.execute("SELECT * FROM followups WHERE id=?", (followup_id,)).fetchone()
@@ -1638,6 +1717,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 conn.execute("UPDATE installment_plans SET status='Completed' WHERE id=?", (plan["id"],))
             lead = conn.execute("SELECT name FROM leads WHERE id=?", (plan["lead_id"],)).fetchone()
             record_activity(conn, plan["lead_id"], plan["agent_id"], "payment_received", f"Payment of PKR {amount:,} received from {lead['name'] if lead else 'client'} · {receipt_no}", at=now_text)
+            create_notification(
+                conn, plan["agent_id"], plan["lead_id"], "payment", "Payment received",
+                f"Payment of PKR {amount:,} · {receipt_no}", notification_id=f"payment_received_{payment_id}",
+            )
             payment = conn.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
             saved_installment = conn.execute("SELECT * FROM installments WHERE id=?", (installment_id,)).fetchone()
             saved_plan = conn.execute("SELECT * FROM installment_plans WHERE id=?", (plan["id"],)).fetchone()

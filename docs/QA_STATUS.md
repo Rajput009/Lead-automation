@@ -1,14 +1,21 @@
 # EstateIQ full-stack QA status
 
-**Checked:** 9 December 2026 · **Scope:** responsive CRM frontend, Flask/SQLite API, same-origin development proxy, the seven code-review remediations, follow-up auth/pagination/export improvements, property matching, Booking, payments, public inquiry, notifications, and team management
+**Checked:** 10 December 2026 · **Scope:** responsive CRM frontend, Flask/SQLite API, same-origin development proxy, property matching, Booking, payments, public inquiry, notifications, team management, customer response, Mock/Live parity, and review regressions
 
 ## Current automated checks
 
-- `npm test` — **25/25 frontend tests passed**. Covers mock auth/workflows, remember-me storage and expiry, API login choice, mock pagination/scope, mock ownership transfer, mock plan-stage eligibility, agent reassignment blocking, `getLeads` sorting/scope, `getFollowups` scope/pagination, payment idempotency and financial-delete protection, CSV formula neutralization and the 5,000-row export cap, down-payment step validation, static-file allowlisting, API-proxy header forwarding, property matching + Booking + payment readiness, reserved/sold exclusion, public inquiry, team management, and notifications.
-- `.venv/bin/python -m unittest discover` — **15/15 backend tests passed** against temporary SQLite databases. Includes current-owner access after reassignment, lead deletion protection, plan-stage eligibility, `create_plan` validation rollback, correct acting-admin attribution, `/ml/metrics` requiring an active model artifact, same-key payment retry handling, 7-day/12-hour session TTL caps, login/registration rate limits, paginated collection routes, normal payment/follow-up flows, matching exact/alternative/no-match, property CRUD support, Booking + property/deal payment links, public inquiries, team management, customer response, and notifications.
+- `npm test` — **32/32 frontend tests passed**. Original coverage remains, plus Deal/Lead/property synchronization, conflicts and atomic rollback, Deal-only cleanup, customer response + disposition, Deal/payment/follow-up notification cleanup and events, team validation/sanitization/revocation, agent scope, Flat vs Apartment, real zero, relative image paths, rendered-critical Booking fields, matching, and conversion checks.
+- `.venv\Scripts\python.exe -m unittest discover` — **22/22 backend tests passed** against temporary SQLite databases. Original coverage remains, plus Flat vs Apartment, real zero, Deal/Lead/property synchronization, conflicts, atomic rollback, concurrent property updates, deletion, customer response, notifications, atomic/versioned migration, populated-database preservation, retry, rollback, and concurrent initialization. The repository's documented POSIX equivalent is `.venv/bin/python -m unittest discover`.
 - JavaScript syntax checks (`node --check` across app scripts, pages, tools and tests) — passed.
 - Python compilation checks (`backend/*.py`, `ml/generate_synthetic.py`) — passed.
 - Tests use synthetic leads and temporary SQLite databases; the backend regression suite does not mutate the persistent demo database.
+
+## Review rendered checks (synthetic scratch data)
+
+- Live rendered checks used temporary Flask + proxy servers and a scratch SQLite database. Flat matching returned `Match 100%`; relative `/assets/img/prop-house.jpg` passed `checkValidity`; Booking `agreedPrice`, `bookingAmount`, notes, and stage rendered and saved; created + editable Deal forms remained synchronized. Requested Alternatives rendered `Customer response: Requested Alternatives` and `Lead disposition: Pending Response`.
+- Rendered completed customer response + disposition, Mock/Live shared output, notification rendering, team rendering, and agent restrictions were checked. Agent rendered Properties has no Add property control, team access is rejected, and lead/payment scope remains restricted. Admin access remained available.
+- Isolated rendered dashboard checks at **375 px** and **1440 px** had no horizontal overflow and rendered Property matching + Deals/payments. Injected Properties, Deals, Payments, Installments, and matching failures rendered an explicit incomplete-data warning rather than silently presenting failed loads as zeros/no-match.
+- Console errors were checked on rendered pages; none were reported. Screenshot export occurred, but image inspection was unavailable in this environment. No physical-device, cross-browser, accessibility-audit, or production verification is claimed.
 
 ## Remediation-specific regression coverage
 

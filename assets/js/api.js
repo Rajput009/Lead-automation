@@ -12,6 +12,36 @@
 
   // Lead stages in which installment plans can be created; keep in sync with backend PLAN_ELIGIBLE_STATUSES.
   var PLAN_ELIGIBLE_STATUSES = ['Qualified', 'Site Visit', 'Negotiation', 'Booking', 'Closed Won'];
+  var FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME = {
+    'Interested': 'Interested', 'Not Interested': 'Not Interested', 'Pending Response': 'Pending Response',
+    'Requested Alternatives': 'Pending Response', 'Requested Callback': 'Pending Response', 'Site Visit Scheduled': 'Interested',
+    'No Match': 'No Match', 'Property Unavailable': 'Property Unavailable', 'Information Only': 'Information Only'
+  };
+  var MOCK_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  // Browser mock credentials are synthetic and separate from persisted team/user records; mock is not a security test.
+  var MOCK_PASSWORDS = {
+    u_admin: 'Admin@123', u_ayesha: 'Agent@123', u_hamza: 'Agent@123', u_sara: 'Agent@123', u_usman: 'Agent@123'
+  };
+
+  function publicUser(user) {
+    if (!user) return user;
+    var safe = clone(user); delete safe.password; delete safe.newPassword; delete safe.passwordHash; return safe;
+  }
+  function validMockEmail(email) { return MOCK_EMAIL_PATTERN.test(email); }
+  function validMockPassword(password, required) {
+    if (password == null || password === '') { if (required) throw new Error('Password is required.'); return; }
+    if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('Password must be at least 8 characters and no more than 1024 characters.');
+  }
+  function revokeMockUserSessions(userId) {
+    var session = EQ.storage.getSession(C.storageKeys.session, null);
+    if (session && session.user && session.user.id === userId) EQ.storage.removeSession(C.storageKeys.session);
+  }
+  function restoreDb(snapshot) {
+    var current = db();
+    Object.keys(current).forEach(function (key) { delete current[key]; });
+    Object.keys(snapshot).forEach(function (key) { current[key] = snapshot[key]; });
+    EQ.db.data = current;
+  }
 
   function clone(value) {
     return value == null ? value : JSON.parse(JSON.stringify(value));
@@ -25,6 +55,13 @@
   }
   function activity(leadId, agentId, type, text) {
     db().activities.unshift({ id: U.uid('act'), leadId: leadId || null, agentId: agentId || null, type: type, text: text, at: new Date().toISOString() });
+  }
+  function notify(userId, leadId, type, title, body, id) {
+    if (!userId) return null;
+    var notifications = db().notifications || (db().notifications = []);
+    var item = { id: id || U.uid('notification'), userId: userId, leadId: leadId || null, type: type, title: title, body: body || '', createdAt: new Date().toISOString(), readAt: null, unread: true };
+    if (!notifications.some(function (x) { return x.id === item.id; })) notifications.push(item);
+    return item;
   }
   function wait(value) {
     return new Promise(function (resolve) {
@@ -115,6 +152,27 @@
     if (extra) Object.keys(extra).forEach(function (key) { result[key] = extra[key]; });
     return result;
   }
+  function syncMockDeal(lead, stage) {
+    var deals = db().deals || [];
+    var deal = deals.find(function (x) { return x.leadId === lead.id; });
+    if (!deal) throw new Error('Lead not found.');
+    var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
+    var active = ['Negotiation', 'Booking', 'Closed Won'];
+    if (active.indexOf(stage) !== -1) {
+      var conflict = deals.some(function (x) { return x.id !== deal.id && x.propertyId === deal.propertyId && active.indexOf(x.stage || 'Booking') !== -1; });
+      if (conflict) throw new Error('This property already has another active deal.');
+    }
+    deal.stage = stage; deal.updatedAt = new Date().toISOString(); lead.status = stage; lead.updatedAt = deal.updatedAt;
+    if (prop) {
+      if (stage === 'Closed Won') prop.status = 'Sold';
+      else if (stage === 'Closed Lost') {
+        var otherActive = deals.some(function (x) { return x.id !== deal.id && x.propertyId === deal.propertyId && active.indexOf(x.stage || 'Booking') !== -1; });
+        if (!otherActive) prop.status = 'Available';
+      } else if (stage === 'Booking' || stage === 'Negotiation') prop.status = 'Reserved';
+      prop.updatedAt = deal.updatedAt;
+    }
+  }
+
   function recalculate(lead) {
     if (!EQ.mockModel) return lead;
     var done = db().followups.filter(function (f) { return f.leadId === lead.id && f.status === 'Completed'; }).length;
@@ -139,29 +197,30 @@
     login: function (credentials) {
       return request('POST', '/auth/login', credentials, function () {
         var email = String(credentials.email || '').trim().toLowerCase();
-        var user = db().users.find(function (x) { return x.email.toLowerCase() === email && x.password === credentials.password && x.active !== false; });
-        if (!user) throw new Error('Email or password is incorrect. Try one of the demo accounts below.');
-        return { user: user, token: null };
+        var user = db().users.find(function (x) { return String(x.email || '').toLowerCase() === email && x.active !== false; });
+        if (!user || MOCK_PASSWORDS[user.id] !== credentials.password) throw new Error('Email or password is incorrect. Try one of the demo accounts below.');
+        return { user: publicUser(user), token: null };
       });
     },
 
     register: function (payload) {
       return request('POST', '/auth/register', payload, function () {
-        var exists = db().users.some(function (x) { return x.email.toLowerCase() === String(payload.email).toLowerCase(); });
+        var email = String(payload.email || '').trim().toLowerCase();
+        var exists = db().users.some(function (x) { return String(x.email || '').toLowerCase() === email; });
         if (exists) throw new Error('An account with this email already exists.');
+        validMockPassword(payload.password, true);
+        var id = U.uid('user');
         var user = {
-          id: U.uid('user'), name: String(payload.name || '').trim(), email: String(payload.email || '').trim().toLowerCase(),
-          password: payload.password, role: 'agent', phone: String(payload.phone || '').trim(), title: 'Sales Agent',
+          id: id, name: String(payload.name || '').trim(), email: email, role: 'agent', phone: String(payload.phone || '').trim(), title: 'Sales Agent',
           active: true, createdAt: new Date().toISOString()
         };
-        db().users.push(user);
-        persist();
-        return { user: user, token: null };
+        MOCK_PASSWORDS[id] = payload.password;
+        db().users.push(user); persist(); return { user: publicUser(user), token: null };
       });
     },
 
     getUsers: function () {
-      return request('GET', '/users', null, function () { return db().users.filter(function (x) { return x.active !== false; }); });
+      return request('GET', '/users', null, function () { return db().users.filter(function (x) { return x.active !== false; }).map(publicUser); });
     },
 
     getLeads: function (filters) {
@@ -192,8 +251,9 @@
 
     getLead: function (id) {
       return request('GET', '/leads/' + encodeURIComponent(id), null, function () {
-        var lead = leadById(id);
-        if (!lead) throw new Error('Lead not found.');
+        var lead = leadById(id); if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
         return lead;
       });
     },
@@ -232,9 +292,11 @@
 
     updateLead: function (id, payload) {
       return request('PATCH', '/leads/' + encodeURIComponent(id), payload, function () {
-        var lead = leadById(id);
-        if (!lead) throw new Error('Lead not found.');
+        var lead = leadById(id); if (!lead) throw new Error('Lead not found.');
+        var snapshot = clone(db());
+        try {
         var previousOwner = lead.agentId;
+        var previousStatus = lead.status;
         var session = EQ.auth && EQ.auth.current();
         if (session && session.role !== 'admin' && payload.agentId != null && payload.agentId !== '' && payload.agentId !== session.id) {
           throw new Error('Agents cannot reassign lead ownership.');
@@ -246,17 +308,34 @@
         lead.budgetMin = Number(lead.budgetMin) || 0;
         lead.budgetMax = Number(lead.budgetMax) || 0;
         lead.updatedAt = new Date().toISOString();
+        var statusChanged = payload.status != null && payload.status !== previousStatus;
+        var leadDeal = null;
+        if (statusChanged) {
+          leadDeal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
+          if (leadDeal) {
+            var dealStages = ['Negotiation', 'Booking', 'Closed Won', 'Closed Lost'];
+            if (dealStages.indexOf(lead.status) === -1) throw new Error('Leads with a Deal can only move to Negotiation, Booking, Closed Won, or Closed Lost.');
+            syncMockDeal(lead, lead.status);
+          }
+        }
         recalculate(lead);
-        if (lead.agentId !== previousOwner) {
+        var ownerChanged = lead.agentId !== previousOwner;
+        if (ownerChanged) {
           db().followups.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           db().plans.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           (db().deals || []).filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           activity(lead.id, session ? session.id : lead.agentId, 'lead_reassigned', 'Lead ownership transferred from ' + previousOwner + ' to ' + lead.agentId);
-        } else {
+        }
+        if (statusChanged) {
+          if (leadDeal) {
+            activity(lead.id, session ? session.id : lead.agentId, 'deal_updated', 'Deal stage updated to ' + lead.status);
+            notify(lead.agentId, lead.id, 'deal', 'Deal updated', 'Stage changed to ' + lead.status, 'deal_updated_' + leadDeal.id + '_' + lead.status);
+          } else activity(lead.id, session ? session.id : lead.agentId, 'stage_changed', lead.name + ' moved from ' + previousStatus + ' to ' + lead.status);
+        } else if (!ownerChanged) {
           activity(lead.id, session ? session.id : lead.agentId, 'lead_updated', 'Lead details updated for ' + lead.name);
         }
-        persist();
-        return lead;
+        persist(); return lead;
+        } catch (err) { restoreDb(snapshot); throw err; }
       });
     },
 
@@ -266,6 +345,13 @@
         if (!lead) throw new Error('Lead not found.');
         if (db().plans.some(function (plan) { return plan.leadId === id; })) {
           throw new Error('A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.');
+        }
+        var deal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
+        if (deal) {
+          db().deals = db().deals.filter(function (x) { return x.id !== deal.id; });
+          var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && ['Negotiation', 'Booking', 'Closed Won'].indexOf(x.stage || 'Booking') !== -1; });
+          var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
+          if (prop && !otherActive) { prop.status = 'Available'; prop.updatedAt = new Date().toISOString(); }
         }
         db().leads = db().leads.filter(function (x) { return x.id !== id; });
         db().followups = db().followups.filter(function (x) { return x.leadId !== id; });
@@ -335,6 +421,8 @@
       var query = limit ? '?limit=' + encodeURIComponent(limit) : '';
       return request('GET', '/leads/' + encodeURIComponent(leadId) + '/matches' + query, null, function () {
         var lead = leadById(leadId); if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
         return EQ.matching.matchProperties(lead, db().properties, limit || 5);
       });
     },
@@ -343,6 +431,8 @@
       var query = limit ? '?limit=' + encodeURIComponent(limit) : '';
       return request('POST', '/leads/' + encodeURIComponent(leadId) + '/matches/refresh' + query, {}, function () {
         var lead = leadById(leadId); if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
         return EQ.matching.matchProperties(lead, db().properties, limit || 5);
       });
     },
@@ -418,6 +508,9 @@
         if (lead) {
           lead.lastContactAt = f.completedAt;
           lead.updatedAt = f.completedAt;
+          if (f.customerResponse && FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME[f.customerResponse]) {
+            lead.outcome = FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME[f.customerResponse];
+          }
           recalculate(lead);
           activity(lead.id, session ? session.id : f.agentId, 'followup_completed', 'Completed a ' + f.type + ' follow-up with ' + lead.name + ': ' + f.outcome);
         }
@@ -427,7 +520,15 @@
     },
 
     getPlans: function () {
-      return request('GET', '/installments/plans', null, function () { return db().plans.slice().sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); }); });
+      return request('GET', '/installments/plans', null, function () {
+        var session = EQ.auth && EQ.auth.current(); var rows = db().plans.slice();
+        if (session && session.role !== 'admin') {
+          rows = rows.filter(function (p) { return p.agentId === session.id; });
+          var ownLeadIds = db().leads.filter(function (l) { return l.agentId === session.id; }).map(function (l) { return l.id; });
+          rows = rows.filter(function (p) { return ownLeadIds.indexOf(p.leadId) !== -1; });
+        }
+        return rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
+      });
     },
 
     createPlan: function (payload) {
@@ -476,13 +577,24 @@
     getInstallments: function (planId) {
       var path = '/installments' + (planId ? '?planId=' + encodeURIComponent(planId) : '');
       return request('GET', path, null, function () {
-        return db().installments.filter(function (x) { return !planId || x.planId === planId; }).sort(function (a, b) { return new Date(a.dueDate) - new Date(b.dueDate); });
+        var session = EQ.auth && EQ.auth.current(); var planMap = {}; db().plans.forEach(function (p) { planMap[p.id] = p; });
+        var leadMap = {}; db().leads.forEach(function (l) { leadMap[l.id] = l; });
+        var rows = db().installments.filter(function (x) { return !planId || x.planId === planId; });
+        if (session && session.role !== 'admin') rows = rows.filter(function (x) {
+          var plan = planMap[x.planId]; return plan && plan.agentId === session.id && leadMap[plan.leadId] && leadMap[plan.leadId].agentId === session.id;
+        });
+        return rows.sort(function (a, b) { return new Date(a.dueDate) - new Date(b.dueDate); });
       });
     },
 
     getPayments: function () {
       return request('GET', '/payments' + (C.apiBaseUrl ? '?page=1&pageSize=5000' : ''), null, function () {
-        return db().payments.slice().sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+        var session = EQ.auth && EQ.auth.current(); var planMap = {}; db().plans.forEach(function (p) { planMap[p.id] = p; });
+        var leadMap = {}; db().leads.forEach(function (l) { leadMap[l.id] = l; }); var rows = db().payments.slice();
+        if (session && session.role !== 'admin') rows = rows.filter(function (payment) {
+          var plan = planMap[payment.planId]; return plan && plan.agentId === session.id && leadMap[plan.leadId] && leadMap[plan.leadId].agentId === session.id;
+        });
+        return rows.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
       }).then(function (result) { return result && result.items ? result.items : (result || []); });
     },
 
@@ -528,6 +640,7 @@
         var siblings = db().installments.filter(function (x) { return x.planId === plan.id; });
         if (siblings.every(function (x) { return x.status === 'Paid'; })) plan.status = 'Completed';
         if (lead) activity(lead.id, plan.agentId, 'payment_received', 'Payment of ' + U.formatCurrency(amount) + ' received from ' + lead.name + ' · ' + payment.receiptNo);
+        notify(plan.agentId, plan.leadId, 'payment', 'Payment received', 'Payment of ' + U.formatCurrency(amount) + ' · ' + payment.receiptNo, 'payment_received_' + payment.id);
         var result = { payment: payment, installment: ins, plan: plan };
         requestStore.push({ key: idempotencyKey, fingerprint: requestFingerprint, response: clone(result) });
         persist();
@@ -542,11 +655,16 @@
     getActivities: function (filters) {
       return request('GET', '/activities' + queryString(filters), null, function () {
         filters = filters || {};
-        var rows = db().activities.slice();
+        var session = EQ.auth && EQ.auth.current(); var rows = db().activities.slice();
+        if (session && session.role !== 'admin') {
+          var ownLeadIds = db().leads.filter(function (l) { return l.agentId === session.id; }).map(function (l) { return l.id; });
+          rows = rows.filter(function (x) { return x.leadId ? ownLeadIds.indexOf(x.leadId) !== -1 : x.agentId === session.id; });
+        }
         if (filters.leadId) rows = rows.filter(function (x) { return x.leadId === filters.leadId; });
         if (filters.agentId) rows = rows.filter(function (x) { return x.agentId === filters.agentId; });
+        rows.sort(function (a, b) { return new Date(b.at) - new Date(a.at); });
         if (filters.limit) rows = rows.slice(0, Number(filters.limit));
-        return rows.sort(function (a, b) { return new Date(b.at) - new Date(a.at); });
+        return rows;
       });
     },
 
@@ -557,7 +675,7 @@
         var prop = db().properties.find(function (x) { return x.id === propertyId; });
         if (!prop || prop.status !== 'Available') throw new Error('Choose an available property.');
         if (db().deals.some(function (x) { return x.leadId === leadId; })) throw new Error('This lead already has a deal.');
-        if (db().deals.some(function (x) { return x.propertyId === propertyId && ['Booking', 'Closed Won'].indexOf(x.stage) !== -1; })) throw new Error('This property is already reserved.');
+        if (db().deals.some(function (x) { return x.propertyId === propertyId && ['Negotiation', 'Booking', 'Closed Won'].indexOf(x.stage || 'Booking') !== -1; })) throw new Error('This property is already reserved.');
         var session = EQ.auth && EQ.auth.current();
         var deal = {
           id: U.uid('deal'), leadId: leadId, propertyId: propertyId, agentId: lead.agentId,
@@ -567,6 +685,7 @@
         };
         db().deals.push(deal); prop.status = 'Reserved'; prop.updatedAt = deal.updatedAt; lead.status = 'Booking'; lead.updatedAt = deal.updatedAt;
         activity(leadId, session ? session.id : lead.agentId, 'deal_created', 'Created Booking for ' + (prop.propertyTitle || prop.title));
+        notify(lead.agentId, leadId, 'deal', 'Property booking created', prop.propertyTitle || prop.title, 'deal_created_' + deal.id);
         recalculate(lead); persist(); return deal;
       });
     },
@@ -590,20 +709,23 @@
         var session = EQ.auth && EQ.auth.current();
         var deal = db().deals.find(function (x) { return x.id === id; });
         if (!deal || (session && session.role !== 'admin' && deal.agentId !== session.id)) throw new Error('Deal not found.');
-        var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
-        if (payload.stage) deal.stage = payload.stage;
+        var snapshot = clone(db());
+        try {
         if (payload.agreedPrice != null) deal.agreedPrice = Number(payload.agreedPrice) || 0;
         if (payload.bookingAmount != null) deal.bookingAmount = Number(payload.bookingAmount) || 0;
+        if (Number(deal.bookingAmount || 0) > Number(deal.agreedPrice || 0)) throw new Error('Booking amount cannot exceed agreed price.');
         if (payload.notes !== undefined) deal.notes = String(payload.notes || '').trim();
-        deal.updatedAt = new Date().toISOString();
-        var lead = leadById(deal.leadId); if (lead) { lead.status = deal.stage; lead.updatedAt = deal.updatedAt; recalculate(lead); }
-        if (prop) {
-          if (deal.stage === 'Closed Won') prop.status = 'Sold';
-          else if (deal.stage === 'Closed Lost') prop.status = 'Available';
-          else prop.status = 'Reserved';
-          prop.updatedAt = deal.updatedAt;
+        var lead = leadById(deal.leadId); if (!lead) throw new Error('Lead not found.');
+        if (payload.stage) {
+          syncMockDeal(lead, payload.stage);
+        } else {
+          deal.updatedAt = new Date().toISOString();
         }
-        persist(); return deal;
+        var sessionUser = session || {};
+        activity(deal.leadId, sessionUser.id || deal.agentId, 'deal_updated', 'Deal stage updated to ' + deal.stage);
+        notify(deal.agentId, deal.leadId, 'deal', 'Deal updated', 'Stage changed to ' + deal.stage, 'deal_updated_' + id + '_' + deal.stage);
+        recalculate(lead); persist(); return deal;
+        } catch (err) { restoreDb(snapshot); throw err; }
       });
     },
 
@@ -624,21 +746,35 @@
           financingReadiness: payload.financingReadiness || 'Unknown', preferredContactTime: String(payload.preferredContactTime || '').trim(),
           outcome: 'Pending Response'
         };
-        recalculate(lead); db().leads.unshift(lead); persist(); return { success: true, id: id, message: 'Your inquiry has been received.' };
+        recalculate(lead); db().leads.unshift(lead);
+        notify(lead.agentId, id, 'inquiry', 'New customer inquiry', lead.name, 'inquiry_' + id);
+        persist(); return { success: true, id: id, message: 'Your inquiry has been received.' };
       });
     },
 
     getTeam: function () {
-      return request('GET', '/team', null, function () { return db().users.slice(); });
+      return request('GET', '/team', null, function () {
+        var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
+        return db().users.slice().map(publicUser);
+      });
     },
 
     saveTeamMember: function (payload) {
       return request('POST', '/team', payload, function () {
         var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
-        var email = String(payload.email || '').trim().toLowerCase();
-        if (db().users.some(function (x) { return x.email.toLowerCase() === email; })) throw new Error('An account with this email already exists.');
-        var user = { id: U.uid('user'), name: String(payload.name || '').trim(), email: email, password: payload.password, role: payload.role || 'agent', phone: payload.phone || '', title: payload.title || 'Sales Agent', active: payload.active !== false, createdAt: new Date().toISOString() };
-        db().users.push(user); persist(); return user;
+        var name = String(payload.name || '').trim(); if (name.length < 2) throw new Error('Name must contain at least 2 characters.');
+        var email = String(payload.email || '').trim().toLowerCase(); if (!validMockEmail(email)) throw new Error('Enter a valid email address.');
+        if (db().users.some(function (x) { return String(x.email || '').toLowerCase() === email; })) throw new Error('An account with this email already exists.');
+        validMockPassword(payload.password, true);
+        var role = String(payload.role || 'agent').trim(); if (role !== 'admin' && role !== 'agent') throw new Error('Role must be admin or agent.');
+        var active = payload.active == null ? true : payload.active; if (typeof active !== 'boolean') throw new Error('active must be true or false.');
+        var id = U.uid('user');
+        var user = {
+          id: id, name: name, email: email, role: role, phone: String(payload.phone || '').trim(),
+          title: String(payload.title || '').trim() || (role === 'admin' ? 'Managing Director' : 'Sales Agent'), active: active, createdAt: new Date().toISOString()
+        };
+        MOCK_PASSWORDS[id] = payload.password;
+        db().users.push(user); persist(); return publicUser(user);
       });
     },
 
@@ -646,26 +782,72 @@
       return request('PATCH', '/team/' + encodeURIComponent(id), payload, function () {
         var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
         var user = db().users.find(function (x) { return x.id === id; }); if (!user) throw new Error('User not found.');
-        Object.keys(payload).forEach(function (key) { if (key !== 'newPassword' && payload[key] !== undefined) user[key] = payload[key]; });
-        if (payload.newPassword) user.password = payload.newPassword;
-        persist(); return user;
+        var name = String(payload.name == null ? user.name : payload.name).trim(); if (name.length < 2) throw new Error('Name must contain at least 2 characters.');
+        var email = String(payload.email == null ? user.email : payload.email).trim().toLowerCase(); if (!validMockEmail(email)) throw new Error('Enter a valid email address.');
+        if (db().users.some(function (x) { return x.id !== id && String(x.email || '').toLowerCase() === email; })) throw new Error('An account with this email already exists.');
+        var role = String(payload.role == null ? user.role : payload.role).trim(); if (role !== 'admin' && role !== 'agent') throw new Error('Role must be admin or agent.');
+        var active = payload.active == null ? user.active !== false : payload.active; if (typeof active !== 'boolean') throw new Error('active must be true or false.');
+        var removingAdmin = user.role === 'admin' && user.active !== false && (role !== 'admin' || !active);
+        if (removingAdmin) {
+          var otherAdmins = db().users.filter(function (x) { return x.id !== id && x.role === 'admin' && x.active !== false; }).length;
+          if (otherAdmins < 1) throw new Error('At least one active administrator must remain.');
+        }
+        if (payload.newPassword !== undefined && payload.newPassword !== null && payload.newPassword !== '') validMockPassword(payload.newPassword, true);
+
+        user.name = name; user.email = email; user.role = role; user.active = active;
+        user.phone = String(payload.phone == null ? (user.phone || '') : payload.phone).trim();
+        user.title = String(payload.title == null ? (user.title || '') : payload.title).trim();
+        if (payload.newPassword) MOCK_PASSWORDS[id] = payload.newPassword;
+        if (!active) revokeMockUserSessions(id);
+        persist(); return publicUser(user);
       });
     },
 
     getNotifications: function () {
       return request('GET', '/notifications', null, function () {
         var session = EQ.auth && EQ.auth.current(); var userId = session ? session.id : '';
-        var rows = (db().notifications || []).filter(function (x) { return x.userId === userId; });
-        // Reuse due in-app reminders in mock mode.
+        var isAdmin = !!session && session.role === 'admin';
+        var notifications = db().notifications || (db().notifications = []);
+        var rows = notifications.filter(function (x) { return x.userId === userId; });
+        var now = new Date().toISOString(), nowMs = Date.now();
+        var today = U.toISODate(new Date());
         var leadMap = {}; db().leads.forEach(function (l) { leadMap[l.id] = l; });
-        db().followups.filter(function (f) { return f.status === 'Pending' && f.agentId === userId && new Date(f.dueAt) <= new Date(); }).slice(0, 50).forEach(function (f) {
-          var id = 'followup_due_' + f.id; if (rows.some(function (x) { return x.id === id; })) return;
-          var n = { id: id, userId: userId, leadId: f.leadId, type: 'followup', title: f.type + ' due', body: (leadMap[f.leadId] ? leadMap[f.leadId].name : 'Lead') + ' · ' + (f.notes || 'Follow-up scheduled'), createdAt: new Date().toISOString(), readAt: null, unread: true };
-          (db().notifications || (db().notifications = [])).push(n); rows.push(n);
+        var dueFollowups = db().followups.filter(function (f) {
+          return f.status === 'Pending' && new Date(f.dueAt) <= new Date(nowMs) && (isAdmin || f.agentId === userId);
+        }).slice(0, 100);
+        dueFollowups.forEach(function (f) {
+          var id = 'followup_due_' + f.id; if (notifications.some(function (x) { return x.id === id; })) return;
+          var recipient = f.agentId || userId;
+          var n = { id: id, userId: recipient, leadId: f.leadId, type: 'followup', title: f.type + ' due', body: (leadMap[f.leadId] ? leadMap[f.leadId].name : 'Lead') + ' · ' + (f.notes || 'Follow-up scheduled'), createdAt: now, readAt: null, unread: true };
+          notifications.push(n);
+        });
+        var activeFollowupIds = dueFollowups.map(function (f) { return 'followup_due_' + f.id; });
+
+        var planMap = {}; db().plans.forEach(function (p) { planMap[p.id] = p; });
+        var duePayments = db().installments.filter(function (i) {
+          if (i.status === 'Paid' || !i.dueDate || i.dueDate > today) return false;
+          var plan = planMap[i.planId]; if (!plan) return false;
+          return isAdmin || plan.agentId === userId;
+        }).slice(0, 100);
+        duePayments.forEach(function (i) {
+          var id = 'payment_due_' + i.id; if (notifications.some(function (x) { return x.id === id; })) return;
+          var plan = planMap[i.planId] || {}; var lead = leadMap[plan.leadId] || {};
+          var recipient = plan.agentId || userId;
+          var outstanding = Math.max(0, Number(i.amount || 0) - Number(i.paidAmount || 0));
+          var n = { id: id, userId: recipient, leadId: plan.leadId || null, type: 'payment', title: i.dueDate < today ? 'Overdue payment' : 'Payment due today', body: (lead.name || 'Lead') + ' · ' + (plan.propertyTitle || '') + ' · PKR ' + Math.round(outstanding).toLocaleString('en-PK'), createdAt: now, readAt: null, unread: true };
+          notifications.push(n);
+        });
+        var activePaymentIds = duePayments.map(function (i) { return 'payment_due_' + i.id; });
+        var activeIds = activeFollowupIds.concat(activePaymentIds);
+
+        notifications.forEach(function (n) {
+          if (n.userId !== userId || n.readAt) return;
+          if ((n.id.indexOf('followup_due_') === 0 || n.id.indexOf('payment_due_') === 0) && activeIds.indexOf(n.id) === -1) { n.readAt = now; n.unread = false; }
         });
         persist();
+        rows = notifications.filter(function (x) { return x.userId === userId; });
         rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
-        return { items: rows, notifications: rows, unreadCount: rows.filter(function (x) { return !x.readAt; }).length };
+        return { items: rows.slice(0, 100), notifications: rows.slice(0, 100), unreadCount: notifications.filter(function (x) { return x.userId === userId && !x.readAt; }).length };
       });
     },
 

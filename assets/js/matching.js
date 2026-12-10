@@ -4,7 +4,7 @@
   var EQ = (window.EQ = window.EQ || {});
 
   var WEIGHTS = { location: 30, budget: 30, propertyType: 20, sizeOrBedrooms: 20 };
-  var TYPE_ALIASES = { flat: 'apartment', apartment: 'apartment', house: 'house', villa: 'villa', plot: 'plot', commercial: 'commercial' };
+  var TYPE_ALIASES = { flat: 'flat', apartment: 'apartment', house: 'house', villa: 'villa', plot: 'plot', commercial: 'commercial' };
 
   function number(value) {
     if (value == null || value === '') return 0;
@@ -35,13 +35,17 @@
     else unmet.push('Preferred location does not match');
 
     totalWeight += w.budget;
-    var price = number(prop.price);
+    var rawPrice = prop.price;
+    var priceMissing = rawPrice == null || rawPrice === '';
+    var numericPrice = priceMissing ? NaN : Number(rawPrice);
+    var priceValid = isFinite(numericPrice) && numericPrice >= 0;
+    var price = priceValid ? numericPrice : 0;
     var budgetMin = number(lead.budgetMin || lead.budget_min);
     var budgetMax = number(lead.budgetMax || lead.budget_max);
     var lowerOK = budgetMin <= 0 || price >= budgetMin;
     var upperOK = budgetMax <= 0 || price <= budgetMax;
-    if (price > 0 && lowerOK && upperOK) { earned += w.budget; reasons.push('Price is within budget'); }
-    else if (price <= 0) unmet.push('Property price is missing');
+    if (priceValid && lowerOK && upperOK) { earned += w.budget; reasons.push('Price is within budget'); }
+    else if (priceMissing) unmet.push('Property price is missing');
     else unmet.push('Property price is outside budget');
 
     totalWeight += w.propertyType;

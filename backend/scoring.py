@@ -230,7 +230,8 @@ def features_from_lead(lead: dict[str, Any], *, now: datetime | None = None) -> 
             days = None
     return {
         "source": lead.get("source") or "",
-        "propertyType": lead.get("propertyType") or "",
+        # Flat has a distinct matching type; map it explicitly to the existing trained Apartment category.
+        "propertyType": "Apartment" if str(lead.get("propertyType") or "").strip().lower() == "flat" else (lead.get("propertyType") or ""),
         "budget": lead.get("budgetMax") or lead.get("budgetMin") or 0,
         "purpose": lead.get("purpose") or "",
         "timeline": lead.get("timeline") or "",

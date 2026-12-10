@@ -112,7 +112,7 @@ The lead shape used by the UI:
 }
 ```
 
-The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` saves the lead, calls the current deterministic baseline scorer, and returns the persisted lead with its prediction. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. The current backend scorer is a temporary, explainable rules baseline; replace it with the trained model before making ML-performance claims.
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` saves the lead, calls the retained `ml-ensemble-v1.0` scorer when its artifact loads, and returns the persisted lead with its prediction; transparent `baseline-rules-v1` is only the documented fallback. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
 
 ### `POST /ml/predict`
 
@@ -151,10 +151,10 @@ Temperature thresholds in the current UI are Hot ≥ 70, Warm ≥ 40, otherwise 
 - `GET /followups` — list reminders; optional filters: `status`, `leadId`, `agentId`, `bucket` (`overdue`, `today`, `upcoming`, `completed`); supports pagination.
 - `POST /followups` — `{ "leadId": "...", "agentId": "...", "type": "Call", "dueAt": "2026-12-03T05:00:00.000Z", "notes": "Confirm site visit" }`. The assigned agent must be the lead's current owner; a transfer updates linked follow-up ownership.
 - `PATCH /followups/{id}` — update `type`, `dueAt`, and/or `notes` for an open reminder.
-- `PATCH /followups/{id}/complete` — `{ "outcome": "Site visit confirmed", "notes": "Bring floor plan", "customerResponse": "Interested" }`; mark completed, save customer response, and update the lead's last-contact/follow-up features. `customerResponse` may be blank, Interested, Not Interested, Pending Response, Requested Alternatives, Requested Callback, Site Visit Scheduled, No Match, Property Unavailable, or Information Only.
+- `PATCH /followups/{id}/complete` — `{ "outcome": "Site visit confirmed", "notes": "Bring floor plan", "customerResponse": "Interested" }`; mark completed, save customer response, and update the lead's last-contact/follow-up features. `customerResponse` may be blank, Interested, Not Interested, Pending Response, Requested Alternatives, Requested Callback, Site Visit Scheduled, No Match, Property Unavailable, or Information Only. The complete response is retained on `followups.customerResponse`. A nonblank response also updates `leads.outcome`; it does not silently change pipeline `leads.status`. Explicit response-to-disposition mapping: Interested→Interested; Not Interested→Not Interested; Pending Response→Pending Response; Requested Alternatives→Pending Response; Requested Callback→Pending Response; Site Visit Scheduled→Interested; No Match→No Match; Property Unavailable→Property Unavailable; Information Only→Information Only. Blank leaves existing disposition unchanged. Rendered completed rows show customer response and lead disposition.
 - `GET /activities` — recent CRM events; optional `leadId`, `agentId`, and `limit` query parameters; supports pagination.
 
-A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`Pending` or `Completed`), `completedAt`, `outcome`, `notes`, and `createdAt`.
+A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`Pending` or `Completed`), `completedAt`, `outcome`, `customerResponse`, `notes`, and `createdAt`.
 
 ## Property inventory, matching and Booking
 
@@ -166,7 +166,7 @@ Lead requirements added: `requiredSize`, `requiredBedrooms`, `financingReadiness
 
 ### `GET /leads/{leadId}/matches`, `POST /leads/{leadId}/matches/refresh`
 
-Returns `status` (`exact_match`, `alternatives`, or `no_match`), `items`, `alternatives`, `matches`, `message`. Optional `limit` 1–50. Only `Available` properties are considered. Ranking uses `matchScore` (0–100), separate from AI conversion `score`. Components: location 30 + budget 30 + type 20 + optional size/bedrooms 20, renormalized when size requirements are absent. `matchingReasons`, `unmetRequirements`, `matchType`, `property`, `propertyTitle`, and `propertyId`. Results are persisted in `property_matches`. The existing trained conversion model is unchanged.
+Returns `status` (`exact_match`, `alternatives`, or `no_match`), `items`, `alternatives`, `matches`, `message`. Optional `limit` 1–50. Only `Available` properties are considered. Ranking uses `matchScore` (0–100), separate from AI conversion `score`. Components: location 30 + budget 30 + type 20 + optional size/bedrooms 20, renormalized when size requirements are absent. `matchingReasons`, `unmetRequirements`, `matchType`, `property`, `propertyTitle`, and `propertyId`. Results are persisted in `property_matches`. The existing trained conversion model is unchanged. `Flat` and `Apartment` are distinct matching types; real zero prices are valid; invalid, negative, missing, or non-finite prices cannot earn budget points. A rendered request failure uses client-side `matching.status='error'`, `Matching unavailable`, rather than `no_match`. For conversion scoring only, existing `Flat` leads explicitly map to the trained `Apartment` category; no retraining occurs. Purpose is not currently a matching weight; unit conversion is not inferred.
 
 ### `POST /leads/{leadId}/matches/{propertyId}/select`, `POST /deals`
 
@@ -174,7 +174,7 @@ Creates one **Booking** per lead for an available property. `POST /deals` takes 
 
 ### `GET /deals`, `PATCH /deals/{id}`
 
-Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact.
+Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`, conflicting property ownership, invalid-stage atomic rollback, and concurrent updates are checked transactionally. Lead `status`, Deal `stage`, and property `status` stay synchronized; invalid Lead stages on a Deal are rejected and rolled back. A Deal-only lead can be removed only when no financial plan/payment history exists; removing its last active Deal releases property when no other active Deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact. Deal `agreedPrice`, `bookingAmount`, and notes can be created and edited; `bookingAmount` cannot exceed `agreedPrice`. They are PKR whole-number Deal fields, not automatic payments, and are not automatically converted into payment-plan or installment amounts. `Flat`, `Booking`, property/deal/payment linkage, and relative `imageUrl` / existing image paths remain supported.
 
 ## Public inquiries
 
@@ -186,15 +186,16 @@ Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budg
 
 - `GET /team` — list active + inactive users.
 - `POST /team` — `name`, `email`, `password`, `role`, `phone`, `title`, `active`. Role `admin` or `agent`.
-- `PATCH /team/{id}` — update `name`, `email`, `phone`, `title`, `role`, `active`, `newPassword`. Admin-generated password reset. At least one active admin remains. Deactivation revokes sessions. Duplicate emails rejected.
+- `PATCH /team/{id}` — update `name`, `email`, `phone`, `title`, `role`, `active`, `newPassword`. Admin-generated password reset. At least one active admin remains. Deactivation revokes sessions. Duplicate emails rejected. Password hashes, plaintext passwords, and `newPassword` are never returned. Mock applies matching basic validation, duplicate/role/active checks, password reset checks, last-active-admin protection, session revocation, current-role reload, sanitized output, and per-user scope for development tests; it does not encrypt persisted synthetic demo data or replace Live server authorization.
 
 ## Notifications
 
-- `GET /notifications` — `items`, `notifications`, `unreadCount`. Due/overdue follow-ups, due/overdue payments, `inquiry`, `deal`, `payment`, `followup`, `custom`. Per-user read state.
+- `GET /notifications` — `items`, `notifications`, `unreadCount`. Due/overdue follow-ups, due/overdue payments, `inquiry`, `deal`, `payment`, `followup`, `custom`. Per-user read state. Retrieving notifications synchronizes active reminders and marks generated reminders `followup_due_*` / `payment_due_*` read once no longer active; completed, paid, rescheduled, or otherwise inactive reminders are not left as stale unread alerts. Mock and Live both implement this cleanup.
 - `POST /notifications` — `title`, `body`, `leadId`.
 - `PATCH /notifications/{id}/read`
 - `POST /notifications/read-all`
-- In-app only; no external email/SMS/WhatsApp provider.
+- Deal activity types include `deal_created`, `deal_updated`, and `deal_won` where emitted; in-app `deal` notices accompany Booking creation, stage changes, and updates. `payment_received` payment activity is accompanied by a `payment` in-app notice for received payments. Mock `activity`, `notify`, `recordPayment`, `createDeal`, `updateDeal`, `updateLead`, `submitInquiry`, and Live equivalents preserve matching event/notification parity where implemented; no event claims external delivery.
+- In-app only; no external email/SMS/WhatsApp provider. Mock and Live expose the same response shapes, but **Mock browser storage is not a security boundary**; Live Flask + SQLite authorization checks are authoritative.
 
 ## Installments and payments
 

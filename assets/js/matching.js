@@ -36,9 +36,10 @@
 
     totalWeight += w.budget;
     var rawPrice = prop.price;
-    var priceMissing = rawPrice == null || rawPrice === '';
-    var numericPrice = priceMissing ? NaN : Number(rawPrice);
-    var priceValid = isFinite(numericPrice) && numericPrice >= 0;
+    var priceMissing = rawPrice == null || rawPrice === '' || (typeof rawPrice === 'string' && rawPrice.trim() === '');
+    var numericPrice = NaN;
+    if (!priceMissing && typeof rawPrice !== 'boolean' && typeof rawPrice !== 'object') numericPrice = Number(rawPrice);
+    var priceValid = !priceMissing && typeof rawPrice !== 'boolean' && typeof rawPrice !== 'object' && isFinite(numericPrice) && numericPrice >= 0;
     var price = priceValid ? numericPrice : 0;
     var budgetMin = number(lead.budgetMin || lead.budget_min);
     var budgetMax = number(lead.budgetMax || lead.budget_max);

@@ -24,6 +24,19 @@ class MatchingUnitTests(unittest.TestCase):
         invalid = match_properties(lead, [{**base, "price": -1}], limit=1)["matches"][0]
         self.assertIn("Property price is outside budget", invalid["unmetRequirements"])
 
+    def test_invalid_price_sources_never_earn_budget_but_real_zero_does(self) -> None:
+        lead = {"location": "Chakwal City", "propertyType": "House", "budgetMin": 0, "budgetMax": 1_000_000}
+        base = {"id": "p", "location": "Chakwal City", "propertyType": "House", "status": "Available"}
+        invalid = [False, None, "", "   ", [], {}, "not-a-number", "-1", -1, float("nan"), float("inf"), float("-inf")]
+        for price in invalid:
+            with self.subTest(price=price):
+                result = match_properties(lead, [{**base, "price": price}], limit=1)
+                match = result["matches"][0]
+                self.assertNotIn("Price is within budget", match["matchingReasons"])
+        zero = match_properties(lead, [{**base, "price": 0}], limit=1)["matches"][0]
+        self.assertIn("Price is within budget", zero["matchingReasons"])
+        self.assertEqual(zero["matchScore"], 100)
+
     def test_exact_alternative_no_match_and_available_only(self) -> None:
         lead = {
             "location": "Chakwal City", "propertyType": "House", "budgetMin": 18_000_000, "budgetMax": 25_000_000,

@@ -93,13 +93,16 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
     budget_weight = MATCH_WEIGHTS["budget"]
     total_weight += budget_weight
     raw_price = prop.get("price")
-    price_missing = raw_price is None or raw_price == ""
-    try:
-        raw_price_number = None if price_missing else float(raw_price)
-        price_valid = raw_price_number is not None and math.isfinite(raw_price_number) and raw_price_number >= 0
-    except (TypeError, ValueError):
-        raw_price_number = None
-        price_valid = False
+    price_missing = raw_price is None or raw_price == "" or (isinstance(raw_price, str) and not raw_price.strip())
+    raw_price_number = None
+    price_valid = False
+    if not price_missing and not isinstance(raw_price, bool):
+        try:
+            raw_price_number = float(raw_price)
+            price_valid = math.isfinite(raw_price_number) and raw_price_number >= 0
+        except (TypeError, ValueError):
+            raw_price_number = None
+            price_valid = False
     price = _number(raw_price)
     budget_min = _number(lead.get("budgetMin") or lead.get("budget_min"))
     budget_max = _number(lead.get("budgetMax") or lead.get("budget_max"))

@@ -17,6 +17,9 @@
     'Requested Alternatives': 'Pending Response', 'Requested Callback': 'Pending Response', 'Site Visit Scheduled': 'Interested',
     'No Match': 'No Match', 'Property Unavailable': 'Property Unavailable', 'Information Only': 'Information Only'
   };
+  var DEAL_STAGES = ['Negotiation', 'Booking', 'Closed Won', 'Closed Lost'];
+  var CONFLICTING_PROPERTY_DEAL_STAGES = ['Negotiation', 'Booking', 'Closed Won'];
+  var FOLLOWUP_RESPONSES = ['', 'Interested', 'Not Interested', 'Pending Response', 'Requested Alternatives', 'Requested Callback', 'Site Visit Scheduled', 'No Match', 'Property Unavailable', 'Information Only'];
   var MOCK_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   // Browser mock credentials are synthetic and separate from persisted team/user records; mock is not a security test.
   var MOCK_PASSWORDS = {
@@ -35,6 +38,14 @@
   function revokeMockUserSessions(userId) {
     var session = EQ.storage.getSession(C.storageKeys.session, null);
     if (session && session.user && session.user.id === userId) EQ.storage.removeSession(C.storageKeys.session);
+  }
+  function parseWholeAmount(value, field) {
+    if (value == null || value === '' || typeof value === 'boolean') throw new Error(field + ' must be a whole number.');
+    if (typeof value !== 'number' && typeof value !== 'string') throw new Error(field + ' must be a whole number.');
+    if (typeof value === 'string' && value.trim() === '') throw new Error(field + ' must be a whole number.');
+    var numeric = Number(value);
+    if (!isFinite(numeric) || numeric < 0 || numeric % 1 !== 0) throw new Error(field + ' must be a non-negative whole number.');
+    return numeric;
   }
   function restoreDb(snapshot) {
     var current = db();
@@ -153,11 +164,12 @@
     return result;
   }
   function syncMockDeal(lead, stage) {
+    if (DEAL_STAGES.indexOf(stage) === -1) throw new Error('Deal stage must be one of: ' + DEAL_STAGES.join(', ') + '.');
     var deals = db().deals || [];
     var deal = deals.find(function (x) { return x.leadId === lead.id; });
     if (!deal) throw new Error('Lead not found.');
     var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
-    var active = ['Negotiation', 'Booking', 'Closed Won'];
+    var active = CONFLICTING_PROPERTY_DEAL_STAGES;
     if (active.indexOf(stage) !== -1) {
       var conflict = deals.some(function (x) { return x.id !== deal.id && x.propertyId === deal.propertyId && active.indexOf(x.stage || 'Booking') !== -1; });
       if (conflict) throw new Error('This property already has another active deal.');
@@ -313,8 +325,7 @@
         if (statusChanged) {
           leadDeal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
           if (leadDeal) {
-            var dealStages = ['Negotiation', 'Booking', 'Closed Won', 'Closed Lost'];
-            if (dealStages.indexOf(lead.status) === -1) throw new Error('Leads with a Deal can only move to Negotiation, Booking, Closed Won, or Closed Lost.');
+            if (DEAL_STAGES.indexOf(lead.status) === -1) throw new Error('Leads with a Deal can only move to Negotiation, Booking, Closed Won, or Closed Lost.');
             syncMockDeal(lead, lead.status);
           }
         }
@@ -349,7 +360,7 @@
         var deal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
         if (deal) {
           db().deals = db().deals.filter(function (x) { return x.id !== deal.id; });
-          var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && ['Negotiation', 'Booking', 'Closed Won'].indexOf(x.stage || 'Booking') !== -1; });
+          var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && CONFLICTING_PROPERTY_DEAL_STAGES.indexOf(x.stage || 'Booking') !== -1; });
           var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
           if (prop && !otherActive) { prop.status = 'Available'; prop.updatedAt = new Date().toISOString(); }
         }
@@ -499,16 +510,20 @@
         var session = EQ.auth && EQ.auth.current();
         if (session && session.role !== 'admin' && f.agentId !== session.id) throw new Error('Follow-up not found.');
         if (f.status === 'Completed') return f;
+        var rawCustomerResponse = payload && payload.customerResponse != null ? payload.customerResponse : '';
+        if (rawCustomerResponse !== '' && typeof rawCustomerResponse !== 'string') throw new Error('Customer response is not supported.');
+        var customerResponse = String(rawCustomerResponse).trim();
+        if (customerResponse && FOLLOWUP_RESPONSES.indexOf(customerResponse) === -1) throw new Error('Customer response is not supported.');
         f.status = 'Completed';
         f.completedAt = new Date().toISOString();
         f.outcome = String((payload && payload.outcome) || 'Completed');
         f.notes = String((payload && payload.notes) || f.notes || '').trim();
-        f.customerResponse = String((payload && payload.customerResponse) || '').trim();
+        f.customerResponse = customerResponse;
         var lead = leadById(f.leadId);
         if (lead) {
           lead.lastContactAt = f.completedAt;
           lead.updatedAt = f.completedAt;
-          if (f.customerResponse && FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME[f.customerResponse]) {
+          if (f.customerResponse && Object.prototype.hasOwnProperty.call(FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME, f.customerResponse)) {
             lead.outcome = FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME[f.customerResponse];
           }
           recalculate(lead);
@@ -675,12 +690,14 @@
         var prop = db().properties.find(function (x) { return x.id === propertyId; });
         if (!prop || prop.status !== 'Available') throw new Error('Choose an available property.');
         if (db().deals.some(function (x) { return x.leadId === leadId; })) throw new Error('This lead already has a deal.');
-        if (db().deals.some(function (x) { return x.propertyId === propertyId && ['Negotiation', 'Booking', 'Closed Won'].indexOf(x.stage || 'Booking') !== -1; })) throw new Error('This property is already reserved.');
+        if (db().deals.some(function (x) { return x.propertyId === propertyId && CONFLICTING_PROPERTY_DEAL_STAGES.indexOf(x.stage || 'Booking') !== -1; })) throw new Error('This property is already reserved.');
         var session = EQ.auth && EQ.auth.current();
+        var agreedPrice = parseWholeAmount(payload.agreedPrice == null ? prop.price : payload.agreedPrice, 'Agreed price');
+        var bookingAmount = parseWholeAmount(payload.bookingAmount == null ? 0 : payload.bookingAmount, 'Booking amount');
+        if (bookingAmount > agreedPrice) throw new Error('Booking amount cannot exceed agreed price.');
         var deal = {
           id: U.uid('deal'), leadId: leadId, propertyId: propertyId, agentId: lead.agentId,
-          stage: 'Booking', agreedPrice: Math.round(Number(payload.agreedPrice == null ? prop.price : payload.agreedPrice) || 0),
-          bookingAmount: Math.round(Number(payload.bookingAmount || 0) || 0), notes: String(payload.notes || '').trim(),
+          stage: 'Booking', agreedPrice: agreedPrice, bookingAmount: bookingAmount, notes: String(payload.notes || '').trim(),
           createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
         };
         db().deals.push(deal); prop.status = 'Reserved'; prop.updatedAt = deal.updatedAt; lead.status = 'Booking'; lead.updatedAt = deal.updatedAt;
@@ -711,12 +728,17 @@
         if (!deal || (session && session.role !== 'admin' && deal.agentId !== session.id)) throw new Error('Deal not found.');
         var snapshot = clone(db());
         try {
-        if (payload.agreedPrice != null) deal.agreedPrice = Number(payload.agreedPrice) || 0;
-        if (payload.bookingAmount != null) deal.bookingAmount = Number(payload.bookingAmount) || 0;
-        if (Number(deal.bookingAmount || 0) > Number(deal.agreedPrice || 0)) throw new Error('Booking amount cannot exceed agreed price.');
-        if (payload.notes !== undefined) deal.notes = String(payload.notes || '').trim();
+        var agreedPrice = payload.agreedPrice != null ? parseWholeAmount(payload.agreedPrice, 'Agreed price') : parseWholeAmount(deal.agreedPrice, 'Agreed price');
+        var bookingAmount = payload.bookingAmount != null ? parseWholeAmount(payload.bookingAmount, 'Booking amount') : parseWholeAmount(deal.bookingAmount || 0, 'Booking amount');
+        if (bookingAmount > agreedPrice) throw new Error('Booking amount cannot exceed agreed price.');
         var lead = leadById(deal.leadId); if (!lead) throw new Error('Lead not found.');
-        if (payload.stage) {
+        // Validate stage before mutating any Deal, Lead, or property field.
+        if (payload.stage !== undefined && payload.stage !== null) {
+          if (DEAL_STAGES.indexOf(payload.stage) === -1) throw new Error('Deal stage must be one of: ' + DEAL_STAGES.join(', ') + '.');
+        }
+        deal.agreedPrice = agreedPrice; deal.bookingAmount = bookingAmount;
+        if (payload.notes !== undefined) deal.notes = String(payload.notes || '').trim();
+        if (payload.stage !== undefined && payload.stage !== null) {
           syncMockDeal(lead, payload.stage);
         } else {
           deal.updatedAt = new Date().toISOString();

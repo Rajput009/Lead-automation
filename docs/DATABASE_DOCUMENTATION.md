@@ -13,7 +13,7 @@
 
 ## Abstract
 
-EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. The database is implemented in SQLite and contains ten tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
+EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
 
 This report presents the system context, entity-relationship diagrams, relationship/cardinality explanations, a complete column-level data dictionary, integrity and deletion rules, indexes, example transaction workflows, design observations, and the complete current SQL schema. The included seed records are synthetic demonstration data; they are not real customer records and must not be used to support real-world model-performance claims.
 
@@ -33,7 +33,7 @@ The EstateIQ database is designed to:
 
 ### 1.2 Scope and exclusions
 
-This report covers the ten tables defined by `SCHEMA` in `backend/app.py`. It also documents implementation rules in the Python API where the SQL schema alone is not sufficient to explain integrity. No ORM is used; SQLite DDL and SQL statements are issued directly from Flask route handlers and helper functions. The application does not use stored procedures or triggers for business workflows; the only application trigger is the lead-deletion guard documented below.
+This report covers all tables defined by `SCHEMA` in `backend/app.py`, plus `schema_migrations` added by `initialize_database`. It also documents implementation rules in the Python API where the SQL schema alone is not sufficient to explain integrity. No ORM is used; SQLite DDL and SQL statements are issued directly from Flask route handlers and helper functions. The application does not use stored procedures or triggers for business workflows; the only application trigger is the lead-deletion guard documented below.
 
 The deterministic scoring code is documented only where its result is stored on a lead. The database does not contain a trained-model registry or evaluation-results table. Current metrics come from code and explicitly identify the scorer as a baseline rather than a trained model.
 
@@ -406,7 +406,7 @@ A database user writing directly with SQL must implement the API-level validatio
 
 ## 10. Conclusion
 
-The current EstateIQ database contains ten tables organized around user identity, sales leads, activities, and financial collection. The design uses relational constraints for essential ownership and ledger references while delegating several business rules to the Flask application. The one-plan-per-lead rule, per-installment schedule uniqueness, unique receipts, transaction-level payment idempotency, and lead deletion guard address important financial and data-integrity risks. For a classroom prototype, the schema provides a clear foundation and supports the main CRM workflows. For production use, the documented limitations—especially schema migrations, API-only domain validation, cross-row payment consistency, session/deployment security, backups, and scalable analytics—should be addressed before real records are used.
+The current EstateIQ database contains all implemented tables organized around user identity, property inventory and matching, sales leads, Deal/Booking, activities, notifications, financial collection, and schema migration tracking. The design uses relational constraints for essential ownership and ledger references while delegating several business rules to the Flask application. The one-plan-per-lead rule, per-installment schedule uniqueness, unique receipts, transaction-level payment idempotency, and lead deletion guard address important financial and data-integrity risks. For a classroom prototype, the schema provides a clear foundation and supports the main CRM workflows. For production use, the documented limitations—especially schema migrations, API-only domain validation, cross-row payment consistency, session/deployment security, backups, and scalable analytics—should be addressed before real records are used.
 
 ## References (project implementation)
 

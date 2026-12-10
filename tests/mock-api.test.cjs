@@ -432,6 +432,58 @@ test('mock admin team management and in-app notifications', async () => {
   assert.ok(Number.isInteger(notifications.unreadCount));
 });
 
+test('mock matching rejects invalid price sources without earning budget while allowing real zero', async () => {
+  const { EQ } = createApp();
+  const base = { id:'price', propertyTitle:'Price', location:'Chakwal City', propertyType:'House', status:'Available' };
+  const lead = { location:'Chakwal City', propertyType:'House', budgetMin:0, budgetMax:1_000_000 };
+  const invalid = [false, '   ', '', null, undefined, [], {}, 'not-a-number', '-1', -1, NaN, Infinity, -Infinity];
+  for (const price of invalid) {
+    const match = EQ.matching.matchProperties(lead, [{ ...base, price }], 1).matches[0];
+    assert.ok(!match.matchingReasons.includes('Price is within budget'), `price=${String(price)} earned budget`);
+  }
+  const zero = EQ.matching.matchProperties(lead, [{ ...base, price:0 }], 1).matches[0];
+  assert.ok(zero.matchingReasons.includes('Price is within budget')); assert.equal(zero.matchScore, 100);
+});
+
+test('mock Booking rejects non-whole/negative/non-finite amounts, invalid totals and invalid stages atomically', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com','Admin@123');
+  const prop = await EQ.api.saveProperty({ propertyTitle:'Validation', location:'Chakwal City', propertyType:'House', price:24_000_000, status:'Available' });
+  const invalidAmounts = [-1, 0.5, 1.2, NaN, Infinity, -Infinity, 'not-a-number', '1.5', '-1', '', '   ', false, [], {}];
+  for (const field of ['agreedPrice', 'bookingAmount']) {
+    for (const value of invalidAmounts) {
+      const lead = await EQ.api.saveLead(leadPayload({ name:'Validation ' + field + String(value), email:'validation.' + Math.random() + '@example.com' }));
+      // Invalid creation attempts must leave both Lead and property untouched.
+      const before = JSON.stringify(EQ.db.get());
+      await assert.rejects(EQ.api.createDeal({ leadId:lead.id, propertyId:prop.id, [field]:value }));
+      assert.equal(JSON.stringify(EQ.db.get()), before, `${field}=${String(value)}`);
+    }
+  }
+  // Failed creation attempts above used distinct leads and did not reserve inventory.
+  const lead = await EQ.api.saveLead(leadPayload({ name:'Validation update', email:'validation.update@example.com' }));
+  const deal = await EQ.api.createDeal({ leadId:lead.id, propertyId:'nope', agreedPrice:1 }) .catch(() => null);
+  // Use a separate available property for update checks.
+  const prop2 = await EQ.api.saveProperty({ propertyTitle:'Validation update property', location:'Chakwal City', propertyType:'House', price:1, status:'Available' });
+  const deal2Lead = await EQ.api.saveLead(leadPayload({ name:'Validation update lead', email:'validation.update.lead@example.com' }));
+  const created = await EQ.api.createDeal({ leadId:deal2Lead.id, propertyId:prop2.id, agreedPrice:100, bookingAmount:10, notes:'original' });
+  assert.equal(deal, null); assert.ok(created.id);
+  for (const value of invalidAmounts) { await assert.rejects(EQ.api.updateDeal(created.id, { agreedPrice:value })); await assert.rejects(EQ.api.updateDeal(created.id, { bookingAmount:value })); }
+  await assert.rejects(EQ.api.updateDeal(created.id, { bookingAmount:101 }));
+  await assert.rejects(EQ.api.updateDeal(created.id, { agreedPrice:5, bookingAmount:10 }));
+  // Creation `bookingAmount > agreedPrice` check.
+  const overLead = await EQ.api.saveLead(leadPayload({ name:'Over total', email:'over.total@example.com' }));
+  const prop3 = await EQ.api.saveProperty({ propertyTitle:'Over total property', location:'Chakwal City', propertyType:'House', price:1, status:'Available' });
+  await assert.rejects(EQ.api.createDeal({ leadId:overLead.id, propertyId:prop3.id, agreedPrice:100, bookingAmount:101 }));
+  // Invalid stage checks occur before any mutation and `updateDeal` restores its snapshot.
+  const beforeInvalidStage = JSON.stringify(EQ.db.get());
+  await assert.rejects(EQ.api.updateDeal(created.id, { stage:'Contacted', agreedPrice:50, notes:'must not persist' }));
+  assert.equal(JSON.stringify(EQ.db.get()), beforeInvalidStage);
+  // Real zero values are accepted on an available zero-priced property when totals match.
+  const zeroLead = await EQ.api.saveLead(leadPayload({ name:'Zero Booking', email:'zero.booking@example.com' }));
+  const zeroProp = await EQ.api.saveProperty({ propertyTitle:'Zero property', location:'Chakwal City', propertyType:'House', price:0, status:'Available' });
+  const zeroDeal = await EQ.api.createDeal({ leadId:zeroLead.id, propertyId:zeroProp.id, agreedPrice:0, bookingAmount:0 });
+  assert.equal(zeroDeal.agreedPrice, 0); assert.equal(zeroDeal.bookingAmount, 0);
+});
+
 test('mock Deal/Lead/property synchronization, conflicts, rollback and Deal-only deletion', async () => {
   const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
   const prop = await EQ.api.saveProperty({ propertyTitle: 'Sync House', location: 'Chakwal City', propertyType: 'House', price: 24_000_000, status: 'Available' });
@@ -454,6 +506,24 @@ test('mock Deal/Lead/property synchronization, conflicts, rollback and Deal-only
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Reserved');
   await EQ.api.deleteLead(other.id); await EQ.api.deleteLead(lead.id);
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Available');
+});
+
+test('mock completed customer response accepts only contract values and uses safe disposition lookup', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com','Admin@123');
+  const lead = await EQ.api.saveLead(leadPayload());
+  const reminder = await EQ.api.createFollowup({ leadId:lead.id, type:'Call', dueAt:'2020-01-01T10:00:00Z' });
+  for (const invalid of ['Unknown', 'interested', 'constructor', 'toString', '__proto__', 'hasOwnProperty', 0, false, [], {}]) {
+    const before = JSON.stringify(EQ.db.get());
+    await assert.rejects(EQ.api.completeFollowup(reminder.id, { outcome:'Connected', customerResponse:invalid }));
+    assert.equal(JSON.stringify(EQ.db.get()), before, `customerResponse=${String(invalid)}`);
+  }
+  // `'Interested '` has one leading/trailing-space variant which is normalized, not rejected.
+  // But reminder is still pending because every invalid attempt above rolled back before mutation.
+  const trimmed = await EQ.api.completeFollowup(reminder.id, { outcome:'Connected', customerResponse:' Interested ' });
+  assert.equal(trimmed.customerResponse, 'Interested'); assert.equal((await EQ.api.getLead(lead.id)).outcome, 'Interested');
+  const reminder2 = await EQ.api.createFollowup({ leadId:lead.id, type:'Call', dueAt:'2020-01-01T10:00:00Z' });
+  await EQ.api.completeFollowup(reminder2.id, { outcome:'Connected', customerResponse:'Requested Alternatives' });
+  assert.equal((await EQ.api.getLead(lead.id)).outcome, 'Pending Response');
 });
 
 test('mock completed customer response maps to lead disposition and renders retained response', async () => {

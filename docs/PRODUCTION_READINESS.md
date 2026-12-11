@@ -85,7 +85,7 @@ The schema was re-declared with `CREATE TABLE IF NOT EXISTS` on every start, wit
 ### F7 — Medium · Not deployable as shipped
 
 The only documented path was two terminal commands with the Flask development server; no WSGI entry point, container, proxy config, env template, or CI.
-**Change:** `backend/wsgi.py`, a multi-stage `Dockerfile` (non-root user, healthcheck, tini), `docker-compose.yml` + `deploy/Caddyfile` for automatic TLS, `tools/start.sh`, `.env.example`, and `.github/workflows/ci.yml` (lint, tests, coverage gate, image build + health smoke test).
+**Change:** `backend/wsgi.py`, a multi-stage `Dockerfile` (non-root user, healthcheck, tini), `docker-compose.yml` + `deploy/Caddyfile` for automatic TLS, `tools/start.sh`, `.env.example`, and a CI pipeline (lint, tests, coverage gate, image build + health smoke test) shipped as `docs/ci-workflow.example.yml`; copy it to `.github/workflows/ci.yml` to enable GitHub Actions (it is kept out of the repository tree because the automation token used here cannot create workflow files).
 **Verified:** `docker-compose.yml` and the workflow parse as YAML; `start.sh` passes `sh -n`; the live app was started and exercised through the proxy in this environment.
 
 ### F8 — Medium · Backups could be inconsistent

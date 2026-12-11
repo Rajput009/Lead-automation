@@ -126,7 +126,7 @@ tools/dev-server.mjs            Static server + same-origin /api proxy + securit
 tools/start.sh                  Container entrypoint (gunicorn + Node)
 Dockerfile, docker-compose.yml  Production image and stack (Caddy TLS)
 deploy/Caddyfile                TLS reverse proxy configuration
-.github/workflows/ci.yml        Lint, tests, coverage gate, container smoke test
+docs/ci-workflow.example.yml    Lint, tests, coverage gate, container smoke test (copy to .github/workflows/ci.yml to enable)
 docs/                           Architecture, production readiness, deployment, API contract
 ```
 

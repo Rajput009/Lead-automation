@@ -15,10 +15,20 @@
   var rememberMe = document.getElementById('rememberMe');
 
   function showError(message) {
+    alertBox.classList.remove('auth-alert-success');
     alertBox.textContent = message;
     alertBox.classList.add('show');
   }
-  function clearError() { alertBox.textContent = ''; alertBox.classList.remove('show'); }
+  function clearError() { alertBox.classList.remove('auth-alert-success'); alertBox.textContent = ''; alertBox.classList.remove('show'); }
+  // Explain silent session bounces (expired token, signed out elsewhere,
+  // or a stale mock-mode session after switching to the live API).
+  var reason = new URLSearchParams(window.location.search).get('reason');
+  if (reason === 'session') {
+    showError('Your session ended or is no longer valid for this workspace. Please sign in again.');
+  } else if (reason === 'reset') {
+    alertBox.textContent = 'Password updated — sign in with your new password.';
+    alertBox.classList.add('show', 'auth-alert-success');
+  }
   function destination(user) { window.location.href = user.role === 'admin' ? 'pages/dashboard.html' : 'pages/agent-dashboard.html'; }
 
   U.qsa('[data-demo]').forEach(function (button) {
@@ -36,12 +46,6 @@
     var visible = password.type === 'text';
     password.type = visible ? 'password' : 'text';
     this.setAttribute('aria-label', visible ? 'Show password' : 'Hide password');
-  });
-
-  var forgot = U.qs('a[href="#demo-accounts"]');
-  if (forgot) forgot.addEventListener('click', function (event) {
-    event.preventDefault();
-    showError('Password recovery is not connected in this frontend prototype. Use a demo account below or ask your administrator.');
   });
 
   form.addEventListener('submit', function (event) {

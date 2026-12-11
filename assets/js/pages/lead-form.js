@@ -17,7 +17,7 @@
     return U.toDateTimeLocal(future);
   }
   function render() {
-    EQ.app.setHeading(id ? 'Edit lead' : 'Add a new lead', id ? 'Update contact and property details, then refresh the lead score.' : 'Capture a prospect and get an instant AI-assisted score.', 'CRM · Lead intake');
+    EQ.app.setHeading(id ? 'Edit lead' : 'Add a new lead', id ? 'Update contact and property details, then refresh the lead score.' : 'Capture a prospect and refresh the lead score.', id ? 'Edit lead' : 'New lead');
     EQ.app.setActions('<a class="btn btn-light" href="' + (id ? 'lead-detail.html?id=' + encodeURIComponent(id) : 'leads.html') + '">' + EQ.icon('arrow-left') + 'Cancel</a>');
     var l = existing || {};
     var isAdmin = user.role === 'admin';
@@ -43,14 +43,20 @@
       '<div class="col-md-6"><label class="form-label" for="preferredContactTime">Preferred contact time</label><input class="form-control" id="preferredContactTime" name="preferredContactTime" type="text" maxlength="100" placeholder="e.g. Evenings or weekends" value="' + inputValue(l.preferredContactTime) + '"></div>' +
       '<div class="col-md-6"><label class="form-label" for="leadOutcome">Lead outcome</label><select class="form-select" id="leadOutcome" name="outcome"><option value=""></option>' + options(EQ.CONFIG.options.leadOutcomes, l.outcome || '') + '</select></div>' +
       '<div class="col-md-6"><label class="form-label" for="leadStatus">Pipeline stage</label><select class="form-select" id="leadStatus" name="status">' + options(EQ.CONFIG.options.statuses, l.status || 'New') + '</select></div>' +
+      '<div class="col-md-6" id="lostReasonWrap" hidden><label class="form-label" for="leadLostReason">Lost reason</label><select class="form-select" id="leadLostReason" name="lostReason">' + options(EQ.CONFIG.options.lostReasons, l.lostReason || '') + '</select></div>' +
       '</div></section>' +
       '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Notes for your team</h2><p class="section-subtitle">Record preferences, context or anything to remember before reaching out.</p></div></div><textarea class="form-control" id="leadNotes" name="notes" rows="4" placeholder="Client preferences, questions, next steps...">' + inputValue(l.notes) + '</textarea></section>' +
       '<section class="card-panel followup-plan-card"><div class="section-heading"><div><h2 class="section-title">Plan the next touchpoint</h2><p class="section-subtitle">A reminder makes sure every new lead gets a timely response.</p></div></div><div class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" role="switch" id="scheduleFirst"' + (id ? '' : ' checked') + '><label class="form-check-label" for="scheduleFirst">Schedule a follow-up after saving</label></div><div id="firstFollowupFields" class="row g-3"' + (id ? ' hidden' : '') + '><div class="col-md-5"><label class="form-label" for="firstFollowupType">Touchpoint</label><select class="form-select" id="firstFollowupType">' + options(EQ.CONFIG.options.followupTypes, 'Call') + '</select></div><div class="col-md-7"><label class="form-label" for="firstFollowupAt">Date and time</label><input class="form-control" type="datetime-local" id="firstFollowupAt" value="' + defaults() + '"></div><div class="col-12"><label class="form-label" for="firstFollowupNotes">Reminder note</label><input class="form-control" type="text" id="firstFollowupNotes" placeholder="e.g. Introduce yourself and confirm their preferred location"></div></div></section>' +
       '<div class="form-bottom-actions"><a class="btn btn-light" href="' + (id ? 'lead-detail.html?id=' + encodeURIComponent(id) : 'leads.html') + '">Cancel</a><button class="btn btn-primary" id="saveLeadButton" type="submit">' + EQ.icon('check-lg') + (id ? 'Save changes' : 'Save lead') + '</button></div>' +
-      '</div><aside class="stack-16 lead-form-aside"><section class="card-panel score-preview-card"><div class="section-heading"><div><h2 class="section-title">AI score preview</h2><p class="section-subtitle">Updates as you complete the lead profile.</p></div><span class="preview-live-dot" title="Live preview"></span></div><div id="scorePreview"></div><div class="preview-disclaimer"><span>' + EQ.icon('info-circle-fill') + '</span><p>' + (EQ.api.mode() === 'mock' ? 'Demo estimate only. The production score will come from the trained model through the backend API.' : 'Live prediction request through the configured ML API. Confirm the server model and its output before production use.') + '</p></div></section><section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Helpful reminders</h2><p class="section-subtitle">Better lead data means more useful prioritization.</p></div></div><ul class="form-tips"><li><span>1</span><p>Use a real phone or email so your team can follow up.</p></li><li><span>2</span><p>Set the budget ceiling, not just the starting price.</p></li><li><span>3</span><p>Pick the buyer’s actual timeline, even if it’s still tentative.</p></li></ul></section></aside></div></form>';
+      '</div><aside class="stack-16 lead-form-aside"><section class="card-panel score-preview-card"><div class="section-heading"><div><h2 class="section-title">Score preview</h2><p class="section-subtitle">Updates as you complete the lead profile.</p></div><span class="preview-live-dot" title="Live preview"></span></div><div id="scorePreview"></div><div class="preview-disclaimer"><span>' + EQ.icon('info-circle-fill') + '</span><p>' + (EQ.api.mode() === 'mock' ? 'Demo estimate only. The production score will come from the trained model through the backend API.' : 'Live prediction request through the configured ML API. Confirm the server model and its output before production use.') + '</p></div></section><section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Helpful reminders</h2><p class="section-subtitle">Better lead data means more useful prioritization.</p></div></div><ul class="form-tips"><li><span>1</span><p>Use a real phone or email so your team can follow up.</p></li><li><span>2</span><p>Set the budget ceiling, not just the starting price.</p></li><li><span>3</span><p>Pick the buyer’s actual timeline, even if it’s still tentative.</p></li></ul></section></aside></div></form>';
 
     var scheduleSwitch = document.getElementById('scheduleFirst');
     scheduleSwitch.addEventListener('change', function () { document.getElementById('firstFollowupFields').hidden = !this.checked; });
+    var statusSelect = document.getElementById('leadStatus');
+    var lostReasonWrap = document.getElementById('lostReasonWrap');
+    function syncLostReason() { lostReasonWrap.hidden = statusSelect.value !== 'Closed Lost'; }
+    statusSelect.addEventListener('change', syncLostReason);
+    syncLostReason();
     var form = document.getElementById('leadForm');
     form.addEventListener('input', U.debounce(updatePreview, 80));
     form.addEventListener('change', updatePreview);
@@ -63,7 +69,7 @@
     var container = document.getElementById('scorePreview');
     if (!container) return;
     var requestId = ++previewRequest;
-    container.innerHTML = '<div class="score-loading"><span class="spinner-border spinner-border-sm"></span> Updating AI score preview...</div>';
+    container.innerHTML = '<div class="score-loading"><span class="spinner-border spinner-border-sm"></span> Updating score preview...</div>';
     EQ.api.predictLead(lead).then(function (prediction) {
       if (requestId !== previewRequest || !document.getElementById('scorePreview')) return;
       paintPreview(prediction, '');
@@ -94,13 +100,23 @@
       budgetMin: budgetMin, budgetMax: budgetMax, purpose: field('purpose'), timeline: field('timeline'),
       status: field('status') || 'New', notes: field('notes'), requiredSize: field('requiredSize') || null,
       requiredBedrooms: field('requiredBedrooms') || null, financingReadiness: field('financingReadiness') || 'Unknown',
-      preferredContactTime: field('preferredContactTime'), outcome: field('outcome')
+      preferredContactTime: field('preferredContactTime'), outcome: field('outcome'),
+      lostReason: field('lostReason')
     };
     if (user.role === 'admin') payload.agentId = field('agentId');
     var button = document.getElementById('saveLeadButton');
     U.setLoading(button, true, id ? 'Saving changes...' : 'Saving lead...');
     var followupError = '';
-    var saving = id ? EQ.api.updateLead(id, payload) : EQ.api.saveLead(payload);
+    function doSave(allowDuplicate) {
+      var attempt = allowDuplicate ? Object.assign({}, payload, { allowDuplicate: true }) : payload;
+      return id ? EQ.api.updateLead(id, attempt) : EQ.api.saveLead(attempt);
+    }
+    var saving = doSave(false).catch(function (err) {
+      if (!/already exists/.test(err.message || '')) throw err;
+      var proceed = window.confirm(err.message + '\n\nCreate it anyway?');
+      if (!proceed) { U.setLoading(button, false); throw err; }
+      return doSave(true);
+    });
     saving.then(function (lead) {
       var isChecked = document.getElementById('scheduleFirst').checked;
       if (!isChecked) return lead;

@@ -3,42 +3,47 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#102944">
-  <meta name="description" content="Sign in to EstateIQ, your AI-powered real estate analytics and CRM dashboard.">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Sign in to EstateIQ, the real estate CRM for property teams.">
   <title>Sign in · EstateIQ</title>
   <link rel="icon" type="image/svg+xml" href="assets/img/favicon.svg">
   <link rel="stylesheet" href="assets/vendor/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="assets/css/app.css">
-  <link rel="stylesheet" href="assets/css/professional-polish.css">
+  
 </head>
 <body>
   <main class="auth-page">
     <section class="auth-visual" aria-label="EstateIQ product overview">
       <a class="brand-lockup" href="index.html"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg><span class="brand-mark-dot"></span></span><span class="brand-copy"><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></a>
       <div class="auth-visual-copy">
-        <span class="auth-visual-kicker"><span>✦</span> Smarter relationships. Better deals.</span>
-        <h1>Turn every lead into your <span>next success story.</span></h1>
-        <p>One clear view of your pipeline, follow-ups and performance — with AI-powered lead scoring to help your team focus on what matters most.</p>
-        <div class="auth-mini-stats"><div class="auth-mini-stat"><strong>360°</strong><small>CLIENT VISIBILITY</small></div><div class="auth-mini-stat"><strong>AI</strong><small>LEAD INTELLIGENCE</small></div><div class="auth-mini-stat"><strong>1</strong><small>CONNECTED WORKSPACE</small></div></div>
+        <span class="auth-visual-kicker">Pipeline · Follow-ups · Installments</span>
+        <h1>From first inquiry to <span>final installment.</span></h1>
+        <p>Lead scoring, reminders and payment tracking for property teams working Chakwal, Islamabad and Lahore.</p>
+        <div class="auth-mock" aria-hidden="true">
+          <div class="auth-mock-head">TODAY'S PIPELINE</div>
+          <div class="auth-mock-row"><span class="auth-mock-flag hot"></span><span class="auth-mock-name">10 Marla House · Chakwal Cantt</span><span class="auth-mock-meta">Negotiation · Rs 2.45 Cr</span></div>
+          <div class="auth-mock-row"><span class="auth-mock-flag warm"></span><span class="auth-mock-name">5 Marla Plot · Bahria Town</span><span class="auth-mock-meta">Site visit · Rs 78 lac</span></div>
+          <div class="auth-mock-row"><span class="auth-mock-flag cool"></span><span class="auth-mock-name">Commercial floor · GT Road</span><span class="auth-mock-meta">New · Rs 5.10 Cr</span></div>
+        </div>
       </div>
-      <div class="auth-visual-footer"><span>© 2026 EstateIQ Realty</span><span>Built for the way property teams work</span></div>
+      <div class="auth-visual-footer"><span>© 2026 EstateIQ Realty</span><span>Sample pipeline data</span></div>
     </section>
     <section class="auth-content">
       <div class="auth-form-wrap">
         <div class="auth-mobile-brand"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg></span><span><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></div>
-        <div class="auth-intro"><h2>Welcome back</h2><p>Sign in to your EstateIQ workspace and pick up where you left off.</p></div>
+        <div class="auth-intro"><h2>Sign in</h2><p>Use your work email and password to continue.</p></div>
         <div class="auth-alert" id="loginAlert" role="alert"></div>
         <form class="auth-form" id="loginForm" novalidate>
           <div class="mb-3"><label class="form-label" for="email">Work email</label><input class="form-control" id="email" name="email" type="email" placeholder="you@company.com" autocomplete="username" required></div>
-          <div class="mb-2"><div class="d-flex justify-content-between align-items-center"><label class="form-label" for="password">Password</label><a href="#demo-accounts" class="small text-decoration-none" style="font-size:9px">Forgot password?</a></div><div class="input-group"><input class="form-control" id="password" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required><button class="btn btn-light" id="togglePassword" type="button" aria-label="Show password"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8M1.173 8a13 13 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.242.354-.59.816-1.02 1.277C12.331 10.832 10.12 12 8 12s-3.88-1.168-5.168-2.457A13 13 0 0 1 1.172 8z"/><path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/></svg></button></div></div>
-          <div class="d-flex align-items-start gap-2 mt-3 mb-3"><input class="form-check-input mt-0" id="rememberMe" type="checkbox" checked><div><label class="form-check-label" for="rememberMe" style="font-size:9px;color:#7e8c9b">Keep me signed in on this device</label><div class="field-help">Checked: up to 7 days. Unchecked: this tab only, up to 12 hours.</div></div></div>
-          <button class="btn btn-primary w-100 btn-submit" id="loginSubmit" type="submit">Sign in to EstateIQ <svg class="bi ms-1" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793L9.146 3.354a.5.5 0 1 1 .708-.708l5 5a.5.5 0 0 1 0 .708l-5 5a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/></svg></button>
+          <div class="mb-2"><div class="d-flex justify-content-between align-items-center"><label class="form-label" for="password">Password</label><a href="forgot.html" class="small text-decoration-none">Forgot password?</a></div><div class="input-group"><input class="form-control" id="password" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required><button class="btn btn-light" id="togglePassword" type="button" aria-label="Show password"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8M1.173 8a13 13 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.242.354-.59.816-1.02 1.277C12.331 10.832 10.12 12 8 12s-3.88-1.168-5.168-2.457A13 13 0 0 1 1.172 8z"/><path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/></svg></button></div></div>
+          <div class="d-flex align-items-start gap-2 mt-3 mb-3"><input class="form-check-input mt-0" id="rememberMe" type="checkbox" checked><div><label class="form-check-label form-check-legal" for="rememberMe">Keep me signed in on this device</label><div class="field-help">Checked: up to 7 days. Unchecked: this tab only, up to 12 hours.</div></div></div>
+          <button class="btn btn-primary w-100 btn-submit" id="loginSubmit" type="submit">Sign in <svg class="bi ms-1" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793L9.146 3.354a.5.5 0 1 1 .708-.708l5 5a.5.5 0 0 1 0 .708l-5 5a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/></svg></button>
         </form>
         <div class="auth-or"><span>OR USE A DEMO ACCOUNT</span></div>
-        <div class="demo-accounts" id="demo-accounts"><div class="demo-accounts-head"><span>✦</span> Demo access <span class="ms-auto" style="font-weight:500;color:#a1acb7">Mock data</span></div><div class="demo-account-buttons"><button class="demo-account-btn" type="button" data-demo="admin"><span class="demo-account-avatar">B</span><span><strong>Admin workspace</strong><small>Manage the full pipeline</small></span></button><button class="demo-account-btn" type="button" data-demo="agent"><span class="demo-account-avatar" style="background:#e6f8f1;color:#188865">A</span><span><strong>Sales agent</strong><small>View your own leads</small></span></button></div></div>
+        <div class="demo-accounts" id="demo-accounts"><div class="demo-accounts-head">Demo access <span class="ms-auto demo-chip">Mock data</span></div><div class="demo-account-buttons"><button class="demo-account-btn" type="button" data-demo="admin"><span class="demo-account-avatar">B</span><span><strong>Admin workspace</strong><small>Manage the full pipeline</small></span></button><button class="demo-account-btn" type="button" data-demo="agent"><span class="demo-account-avatar agent">A</span><span><strong>Sales agent</strong><small>View your own leads</small></span></button></div></div>
         <p class="auth-foot"><a href="public-inquiry.html">Submit a customer inquiry</a></p>
         <p class="auth-foot">New to EstateIQ? <a href="register.html">Create a sales agent account</a></p>
-        <p class="auth-foot" style="margin-top:8px;font-size:8px">Frontend prototype · Seeded demo credentials are for local testing only.</p>
+        <p class="auth-foot auth-foot-note">Evaluation workspace · Seeded accounts are for local testing only.</p>
       </div>
     </section>
   </main>

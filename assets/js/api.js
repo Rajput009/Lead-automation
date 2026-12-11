@@ -82,12 +82,40 @@
   function request(method, path, payload, mock, requestOptions) {
     requestOptions = requestOptions || {};
     if (C.apiBaseUrl) {
+      var session = EQ.storage.getSession(C.storageKeys.session, null);
+      var token = session && session.token;
+      var publicPath = path.indexOf('/auth/login') === 0 || path.indexOf('/auth/register') === 0 ||
+        path.indexOf('/auth/forgot') === 0 || path.indexOf('/auth/reset') === 0 || path.indexOf('/inquiries') === 0;
+      if (!token && !publicPath) {
+        // No token means the server would reject this anyway. End the session
+        // once with an explanation instead of firing a headerless 401 storm
+        // that silently dumps the user back at the sign-in page.
+        EQ.storage.removeSession(C.storageKeys.session);
+        var here = window.location && window.location.pathname || '';
+        if (!here.endsWith('/login.html') && !here.endsWith('/register.html')) {
+          window.location.replace((here.indexOf('/pages/') >= 0 ? '../login.html' : 'login.html') + '?reason=session');
+        }
+        return Promise.reject(new Error('Your session is invalid or has expired. Please sign in again.'));
+      }
       var headers = { Accept: 'application/json' };
       if (payload != null) headers['Content-Type'] = 'application/json';
-      var session = EQ.storage.getSession(C.storageKeys.session, null);
-      if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
+      if (token) {
+        headers.Authorization = 'Bearer ' + token;
+        // Second channel: preview/tunnel proxies (Arena LM) may drop the
+        // standard Authorization header while forwarding custom ones.
+        headers['X-EstateIQ-Token'] = token;
+      }
+      // Tell the server which store held the session when this request was
+      // built — the server log uses it to diagnose preview-proxy issues.
+      headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : ':notok');
       Object.keys(requestOptions.headers || {}).forEach(function (name) { headers[name] = requestOptions.headers[name]; });
-      return fetch(String(C.apiBaseUrl).replace(/\/$/, '') + path, {
+      var url = String(C.apiBaseUrl).replace(/\/$/, '') + path;
+      if (token) {
+        // Third channel: the URL is the one part of a request that preview
+        // proxies always forward, so the token rides along as a query param.
+        url += (url.indexOf('?') >= 0 ? '&' : '?') + 'eq_token=' + encodeURIComponent(token);
+      }
+      return fetch(url, {
         method: method,
         headers: headers,
         credentials: 'include',
@@ -101,7 +129,9 @@
               EQ.storage.removeSession(C.storageKeys.session);
               var pathname = window.location && window.location.pathname || '';
               if (!pathname.endsWith("/login.html") && !pathname.endsWith("/register.html")) {
-                window.location.replace(pathname.indexOf('/pages/') >= 0 ? '../login.html' : 'login.html');
+                // Carry the reason so the sign-in page can explain the bounce
+                // instead of silently dumping the user back at the form.
+                window.location.replace((pathname.indexOf('/pages/') >= 0 ? '../login.html' : 'login.html') + '?reason=session');
               }
             }
             throw new Error((data && (data.message || data.error)) || ('Request failed (' + res.status + ')'));
@@ -292,7 +322,7 @@
           requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),
           financingReadiness: payload.financingReadiness || 'Unknown',
           preferredContactTime: String(payload.preferredContactTime || '').trim(),
-          outcome: payload.outcome || ''
+          outcome: payload.outcome || '', lostReason: payload.lostReason || ''
         };
         recalculate(lead);
         db().leads.unshift(lead);
@@ -884,6 +914,92 @@
       return request('POST', '/notifications/read-all', {}, function () {
         var session = EQ.auth && EQ.auth.current(); var userId = session ? session.id : '';
         (db().notifications || []).forEach(function (n) { if (n.userId === userId && !n.readAt) { n.readAt = new Date().toISOString(); n.unread = false; } }); persist(); return { success: true };
+      });
+    },
+
+    forgotPassword: function (payload) {
+      return request('POST', '/auth/forgot', payload, function () {
+        throw new Error('Password recovery runs in live API mode. In mock mode, use a demo account on the sign-in page.');
+      });
+    },
+
+    resetPassword: function (payload) {
+      return request('POST', '/auth/reset', payload, function () {
+        throw new Error('Password recovery runs in live API mode. In mock mode, use a demo account on the sign-in page.');
+      });
+    },
+
+    quickLogLead: function (leadId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/quick-log', payload, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        var channel = payload.channel || 'Call';
+        var result = payload.result || 'No Answer';
+        var now = new Date().toISOString();
+        var f = {
+          id: U.uid('fu'), leadId: lead.id, agentId: lead.agentId, type: channel, dueAt: now,
+          status: 'Completed', completedAt: now, outcome: result,
+          notes: String(payload.notes || '').trim() || channel + ' · ' + result, createdAt: now
+        };
+        db().followups.push(f);
+        lead.lastContactAt = now;
+        lead.followupsDone = Number(lead.followupsDone || 0) + 1;
+        lead.updatedAt = now;
+        if (result === 'Interested') lead.outcome = 'Interested';
+        if (result === 'Not Interested') lead.outcome = 'Not Interested';
+        recalculate(lead);
+        activity(lead.id, session ? session.id : lead.agentId, 'followup_completed', channel + ' logged · ' + result + ' — ' + lead.name);
+        persist();
+        return f;
+      });
+    },
+
+    importLeads: function (payload) {
+      var rows = (payload && payload.rows) || [];
+      if (C.apiBaseUrl) return request('POST', '/leads/import', { rows: rows }, function () { return { created: [], skipped: [] }; });
+      var created = [], skipped = [], seen = [];
+      var chain = Promise.resolve();
+      rows.forEach(function (row, index) {
+        chain = chain.then(function () {
+          var digits = String(row.phone || '').replace(/\D/g, '');
+          var suffix = digits.length >= 7 ? digits.slice(-10) : '';
+          var key = String(row.email || '').trim().toLowerCase() + '|' + suffix;
+          var exists = db().leads.some(function (l) {
+            var lDigits = String(l.phone || '').replace(/\D/g, '');
+            var lSuffix = lDigits.length >= 7 ? lDigits.slice(-10) : '';
+            return (row.email && String(l.email || '').trim().toLowerCase() === String(row.email).trim().toLowerCase()) ||
+              (suffix && lSuffix === suffix);
+          });
+          if (exists || seen.indexOf(key) !== -1) {
+            skipped.push({ index: index, name: row.name || '', reason: 'Duplicate phone or email.' });
+            return;
+          }
+          seen.push(key);
+          return EQ.api.saveLead(row).then(
+            function (lead) { created.push(lead.id); },
+            function (err) { skipped.push({ index: index, reason: err.message || 'Could not save row.' }); }
+          );
+        });
+      });
+      return chain.then(function () {
+        return { created: created, skipped: skipped, imported: created.length, skippedCount: skipped.length };
+      });
+    },
+
+    downloadBackup: function () {
+      if (!C.apiBaseUrl) return Promise.reject(new Error('Backups run in live API mode.'));
+      var session = EQ.storage.getSession(C.storageKeys.session, null);
+      var token = session && session.token;
+      var url = String(C.apiBaseUrl).replace(/\/$/, '') + '/backup';
+      if (token) url += '?eq_token=' + encodeURIComponent(token);
+      return fetch(url, {
+        headers: token ? { Authorization: 'Bearer ' + token, 'X-EstateIQ-Token': token } : {},
+        credentials: 'include'
+      }).then(function (res) {
+        if (!res.ok) throw new Error('Backup failed (' + res.status + ').');
+        return res.blob();
       });
     },
 

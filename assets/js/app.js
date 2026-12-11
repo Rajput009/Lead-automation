@@ -7,12 +7,12 @@
   var U = EQ.utils;
   var activeLinks = [
     { id: 'dashboard', label: 'Dashboard', icon: 'grid-fill', hrefAdmin: 'dashboard.html', hrefAgent: 'agent-dashboard.html', section: 'Workspace' },
+    { id: 'team', label: 'Team', icon: 'people-fill', href: 'team.html', section: 'Workspace', adminOnly: true },
     { id: 'leads', label: 'Lead management', icon: 'people', href: 'leads.html', section: 'CRM' },
     { id: 'properties', label: 'Properties', icon: 'house-door-fill', href: 'properties.html', section: 'CRM' },
     { id: 'followups', label: 'Follow-ups', icon: 'calendar-check-fill', href: 'followups.html', section: 'CRM', badge: true },
     { id: 'payments', label: 'Payments', icon: 'wallet2', href: 'payments.html', section: 'Operations' },
     { id: 'notifications', label: 'Notifications', icon: 'bell-fill', href: 'notifications.html', section: 'Operations' },
-    { id: 'team', label: 'Team', icon: 'people-fill', href: 'team.html', section: 'Workspace', adminOnly: true },
     { id: 'analytics', label: 'Analytics & reports', icon: 'bar-chart-fill', href: 'analytics.html', section: 'Insights' }
   ];
 
@@ -42,15 +42,10 @@
       '<aside class="sidebar" id="sidebar" aria-label="Primary navigation">' +
         '<a class="brand-lockup" href="' + dashHref + '">' +
           '<span class="brand-mark">' + EQ.icon('house-heart-fill') + '<span class="brand-mark-dot"></span></span>' +
-          '<span class="brand-copy"><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span>' +
+          '<span class="brand-copy"><strong>Estate<span>IQ</span></strong></span>' +
         '</a>' +
-        '<div class="workspace-switcher"><span class="workspace-avatar">E</span><span class="workspace-copy"><strong>EstateIQ Realty</strong><small>Chakwal · Pakistan</small></span>' + EQ.icon('chevron-down') + '</div>' +
-        '<nav class="sidebar-nav">' + sectionLinks(user, active) +
-          '<div class="sidebar-section-label sidebar-quick-label">Quick actions</div>' +
-          '<a class="sidebar-link sidebar-link-create" href="lead-form.html">' + EQ.icon('person-plus-fill') + '<span>Add a new lead</span></a>' +
-        '</nav>' +
+        '<nav class="sidebar-nav">' + sectionLinks(user, active) + '</nav>' +
         '<div class="sidebar-bottom">' +
-          '<div class="sidebar-ai-card"><div class="ai-card-icon">' + EQ.icon('stars') + '</div><div><strong>AI lead scoring</strong><p>Prioritize the leads most likely to convert.</p><a href="analytics.html">Explore insights ' + EQ.icon('arrow-right') + '</a></div></div>' +
           '<div class="sidebar-user"><span class="sidebar-user-avatar">' + U.avatar(user.name, user.id) + '</span><span class="sidebar-user-copy"><strong>' + U.esc(user.name) + '</strong><small>' + U.esc(roleLabel) + '</small></span>' +
             '<div class="dropdown"><button class="icon-button sidebar-user-menu" type="button" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Open account menu">' + EQ.icon('three-dots-vertical') + '</button>' +
               '<ul class="dropdown-menu dropdown-menu-end"><li><span class="dropdown-item-text"><b>' + U.esc(user.email) + '</b></span></li><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="../login.html" data-logout>' + EQ.icon('box-arrow-right') + ' Sign out</a></li></ul></div>' +
@@ -61,7 +56,6 @@
       '<div class="app-main">' +
         '<header class="topbar">' +
           '<button class="icon-button mobile-menu-button" id="mobileMenuButton" type="button" aria-label="Open navigation">' + EQ.icon('list-ul') + '</button>' +
-          '<div class="topbar-breadcrumb"><span>EstateIQ</span>' + EQ.icon('chevron-right') + '<strong>' + U.esc(title) + '</strong></div>' +
           '<form class="topbar-search" id="globalSearchForm" role="search"><span>' + EQ.icon('search') + '</span><input id="globalSearchInput" type="search" placeholder="Search leads, contacts..." aria-label="Search leads"><kbd>Enter</kbd></form>' +
           '<div class="topbar-actions"><span class="topbar-date" id="topbarDate"></span>' +
             '<a class="icon-button notification-button" href="notifications.html" aria-label="View notifications" title="Notifications">' + EQ.icon('bell-fill') + '<span class="notification-dot" id="notificationDot" hidden></span></a>' +
@@ -71,8 +65,7 @@
         '</header>' +
         '<main class="page-content" id="pageContent">' +
           '<div class="page-heading"><div class="page-heading-copy"><div class="eyebrow" id="pageEyebrow">' + U.esc(eyebrow || 'Workspace') + '</div><h1 id="pageTitle">' + U.esc(title) + '</h1><p id="pageSubtitle">' + U.esc(subtitle || '') + '</p></div><div class="page-heading-actions" id="pageActions"></div></div>' +
-          '<div id="pageView"></div>' +
-          '<footer class="page-footer"><span>EstateIQ <span class="footer-dot">·</span> AI-powered real estate CRM</span><span>Frontend + Flask prototype <span class="footer-dot">·</span> v' + U.esc(EQ.CONFIG.version) + '</span></footer>' +
+          '<div id="pageView"><div class="page-loading"><span class="spinner-border" role="status" aria-label="Loading"></span><span>Loading your workspace…</span></div></div>' +
         '</main>' +
       '</div>' +
     '</div>';
@@ -98,9 +91,17 @@
     if (dateEl) dateEl.textContent = today.toLocaleDateString(EQ.CONFIG.dateLocale, { weekday: 'short', day: 'numeric', month: 'short' });
 
     var shell = document.getElementById('appShell');
-    var closeSidebar = function () { shell.classList.remove('sidebar-open'); };
-    document.getElementById('mobileMenuButton').addEventListener('click', function () { shell.classList.toggle('sidebar-open'); });
-    document.getElementById('sidebarBackdrop').addEventListener('click', closeSidebar);
+    var menuButton = document.getElementById('mobileMenuButton');
+    var closeSidebar = function (returnFocus) {
+      var wasOpen = shell.classList.contains('sidebar-open');
+      shell.classList.remove('sidebar-open');
+      if (returnFocus && wasOpen && menuButton) menuButton.focus();
+    };
+    menuButton.addEventListener('click', function () { shell.classList.toggle('sidebar-open'); });
+    document.getElementById('sidebarBackdrop').addEventListener('click', function () { closeSidebar(true); });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && shell.classList.contains('sidebar-open')) closeSidebar(true);
+    });
     U.qsa('[data-logout]').forEach(function (el) { el.addEventListener('click', function (e) { e.preventDefault(); EQ.auth.logout(); }); });
 
     var searchForm = document.getElementById('globalSearchForm');

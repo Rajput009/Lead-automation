@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REAL_ROOT = fs.realpathSync(ROOT);
 const PUBLIC_ROOTS = ['assets', 'pages'].map((name) => fs.realpathSync(path.join(REAL_ROOT, name)));
-const PUBLIC_ROOT_FILES = new Set(['index.html', 'login.html', 'register.html', 'public-inquiry.html'].map((name) => path.join(REAL_ROOT, name)));
+const PUBLIC_ROOT_FILES = new Set(['index.html', 'login.html', 'register.html', 'forgot.html', 'public-inquiry.html'].map((name) => path.join(REAL_ROOT, name)));
 const PORT = Number(process.env.PORT || 8000);
 const HOST = process.env.HOST || '0.0.0.0';
 const API_TARGET = (process.env.ESTATEIQ_API_TARGET || '').replace(/\/$/, '');
@@ -56,6 +56,18 @@ function proxyApi(req, res, requestUrl) {
   Object.keys(req.headers).forEach((name) => {
     if (!HOP_BY_HOP.has(name.toLowerCase())) headers[name] = req.headers[name];
   });
+  const forwardedAuth = headers.authorization || headers.Authorization || '';
+  const authLabel = forwardedAuth
+    ? 'Bearer ' + String(forwardedAuth).replace(/^Bearer\s+/i, '').slice(0, 8) + '…'
+    : 'NONE';
+  const hasSessionCookie = String(headers.cookie || '').includes('estateiq_session=');
+  const xSession = String(headers['x-eq-session'] || '') || 'NONE';
+  const eqParam = requestUrl.searchParams.has('eq_token') ? 'token' : 'NONE';
+  const pathForLog =
+    requestUrl.pathname + requestUrl.search.replace(/eq_token=[^&]*/g, 'eq_token=…');
+  console.log(
+    `[proxy] ${req.method} ${pathForLog} auth=${authLabel} xsession=${xSession} cookie=${hasSessionCookie ? 'session' : 'NONE'} eq=${eqParam}`
+  );
   headers.host = target.host;
   const upstream = transport.request(target, { method: req.method, headers }, (apiRes) => {
     const responseHeaders = {};

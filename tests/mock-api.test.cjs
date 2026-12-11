@@ -113,7 +113,9 @@ test('remember-me stores sessions in tab or persistent storage and enforces clie
   assert.ok(Date.parse(persistent.expiresAt) - Date.now() <= 7 * 24 * 60 * 60 * 1000);
 
   persistent.expiresAt = new Date(Date.now() - 1000).toISOString();
-  localStorage.setItem(key, JSON.stringify(persistent));
+  // Rewrite the session through the storage API so every mirror (localStorage,
+  // window.name) carries the expired copy, exactly like a real lapse would.
+  EQ.storage.setSession(key, persistent, true);
   assert.equal(EQ.auth.current(), null, 'expired sessions must no longer authenticate');
   assert.equal(localStorage.getItem(key), null, 'expired session data must be removed');
 });
@@ -166,11 +168,18 @@ test('API lead pagination sends filters and parses the server page envelope', as
     requests.push({ url, options });
     return Promise.resolve({ ok: true, text: () => Promise.resolve(JSON.stringify(envelope)) });
   };
-  const { EQ } = createApp(fakeFetch);
+  const { EQ, sessionStorage } = createApp(fakeFetch);
   EQ.CONFIG.apiBaseUrl = '/api';
+  sessionStorage.setItem(EQ.CONFIG.storageKeys.session, JSON.stringify({
+    user: { id: 'u_qa', name: 'QA Tester', email: 'api@example.com', role: 'admin' },
+    token: 'qa-session-token',
+    signedInAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60000).toISOString()
+  }));
   const result = await EQ.api.getLeadsPage({ page: 2, pageSize: 8, temperature: 'Hot', q: 'Chakwal', sort: 'score' });
 
-  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score');
+  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score&eq_token=qa-session-token');
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
   assert.equal(result.pagination.totalItems, 21);
   assert.equal(result.items[0].id, 'lead_page_2');
   assert.equal(result.temperatureCounts.Hot, 5);
@@ -182,15 +191,22 @@ test('API-mode payment requests send the server idempotency key header', async (
     requests.push({ url, options });
     return Promise.resolve({ ok: true, text: () => Promise.resolve(JSON.stringify({ recorded: true })) });
   };
-  const { EQ } = createApp(fakeFetch);
+  const { EQ, sessionStorage } = createApp(fakeFetch);
   EQ.CONFIG.apiBaseUrl = '/api';
+  sessionStorage.setItem(EQ.CONFIG.storageKeys.session, JSON.stringify({
+    user: { id: 'u_qa', name: 'QA Tester', email: 'api@example.com', role: 'admin' },
+    token: 'qa-session-token',
+    signedInAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60000).toISOString()
+  }));
   const payload = { installmentId: 'installment_1', amount: 250000, method: 'Cash', reference: 'QA-RETRY' };
   const result = await EQ.api.recordPayment(payload, 'qa-idempotency-key-1');
 
   assert.deepEqual(result, { recorded: true });
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, '/api/payments');
+  assert.equal(requests[0].url, '/api/payments?eq_token=qa-session-token');
   assert.equal(requests[0].options.headers['Idempotency-Key'], 'qa-idempotency-key-1');
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
   assert.deepEqual(JSON.parse(requests[0].options.body), payload);
 });
 

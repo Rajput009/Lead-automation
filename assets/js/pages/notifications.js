@@ -6,7 +6,7 @@
   function render() {
     var unread = notifications.filter(function (n) { return !n.readAt; }).length;
     var shown = notifications.filter(function (n) { return filter === 'all' || (filter === 'unread' ? !n.readAt : n.type === filter); });
-    EQ.app.setHeading('Notifications', 'Follow-ups, payments, inquiries and deal updates.', 'Workspace · Reminders');
+    EQ.app.setHeading('Notifications', 'Follow-ups, payments, inquiries and deal updates.', 'Notifications');
     EQ.app.setActions('<button class="btn btn-light" type="button" id="markAllRead"' + (unread ? '' : ' disabled') + '>Mark all read</button>');
     host.innerHTML = '<section class="card-panel"><div class="segmented-tabs mb-3"><button class="seg-tab' + (filter === 'all' ? ' active' : '') + '" data-filter="all" type="button">All <span class="tab-count">' + notifications.length + '</span></button><button class="seg-tab' + (filter === 'unread' ? ' active' : '') + '" data-filter="unread" type="button">Unread <span class="tab-count">' + unread + '</span></button><button class="seg-tab' + (filter === 'followup' ? ' active' : '') + '" data-filter="followup" type="button">Follow-ups</button><button class="seg-tab' + (filter === 'payment' ? ' active' : '') + '" data-filter="payment" type="button">Payments</button><button class="seg-tab' + (filter === 'deal' ? ' active' : '') + '" data-filter="deal" type="button">Deals</button></div><div class="activity-list">' + (shown.length ? shown.map(function (n) {
       var leadLink = n.leadId ? '<a class="section-link" href="lead-detail.html?id=' + encodeURIComponent(n.leadId) + '">Open lead</a>' : '';

@@ -32,11 +32,36 @@ class EstateIQBackendTestCase(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         token = resp.get_json()["token"]
+        # Keep the cookie jar clean: later tests assert that requests without
+        # credentials are rejected, and this login's cookie must not satisfy them.
+        self.client.delete_cookie("estateiq_session", path="/")
         return {"Authorization": f"Bearer {token}"}
+
+    def test_session_cookie_authenticates_without_authorization_header(self) -> None:
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "admin@estateiq.com", "password": "Admin@123", "rememberMe": True},
+        )
+        self.assertEqual(login.status_code, 200, login.get_data(as_text=True))
+        self.assertIn("estateiq_session=", login.headers.get("Set-Cookie", ""))
+        # The test client now carries the HttpOnly cookie exactly like a
+        # browser would; this request sends no Authorization header at all.
+        resp = self.client.get("/api/leads")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        # The custom-header channel must authenticate on its own as well.
+        token = login.get_json()["token"]
+        resp2 = self.client.get("/api/leads", headers={"X-EstateIQ-Token": token})
+        self.assertEqual(resp2.status_code, 200, resp2.get_data(as_text=True))
+        # And so must the query-string channel (survives header-stripping proxies).
+        resp3 = self.client.get(f"/api/leads?eq_token={token}")
+        self.assertEqual(resp3.status_code, 200, resp3.get_data(as_text=True))
 
     def lead_payload(self, **overrides) -> dict:
         base = {
             "name": "QA Synthetic Lead",
+            # Tests intentionally create many identical-looking leads; the
+            # duplicate guard is exercised separately in test_improvements.
+            "allowDuplicate": True,
             "email": "qa.lead@example.com",
             "phone": "+92 300 9998877",
             "source": "Referral",

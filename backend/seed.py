@@ -12,6 +12,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from .scoring import MODEL_VERSION, features_from_lead, predict
+from .support.core import phone_lookup_key
 
 DEMO_USERS = [
     {"id": "u_admin", "name": "Bilal Ahmed", "email": "admin@estateiq.com", "password": "Admin@123", "role": "admin", "phone": "+92 300 1112233", "title": "Managing Director"},
@@ -183,10 +184,11 @@ def seed_demo_data(
         leads.append(lead)
         conn.execute(
             """INSERT INTO leads
-               (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
+               (id,name,email,phone,phone_key,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
                 temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (lead["id"], lead["name"], lead["email"], lead["phone"], lead["source"], lead["propertyType"], lead["propertyTitle"],
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (lead["id"], lead["name"], lead["email"], lead["phone"], phone_lookup_key(lead["phone"]),
+             lead["source"], lead["propertyType"], lead["propertyTitle"],
              lead["location"], lead["budgetMin"], lead["budgetMax"], lead["purpose"], lead["timeline"], lead["status"],
              lead["temperature"], lead["score"], lead["probability"], json.dumps(lead["factors"], ensure_ascii=False), lead["modelVersion"],
              lead["agentId"], lead["notes"], lead["createdAt"], lead["updatedAt"], lead["lastContactAt"], lead["followupsDone"]),

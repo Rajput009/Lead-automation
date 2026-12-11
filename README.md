@@ -1,6 +1,10 @@
-# EstateIQ — real-estate CRM prototype
+# EstateIQ — real-estate CRM
 
-EstateIQ is a responsive real-estate CRM and analytics dashboard. The project now includes both the **browser frontend** and a working **Flask + SQLite API**. The browser UI sends same-origin `/api/*` requests to Flask through the Node development server's server-side proxy.
+EstateIQ is a responsive real-estate CRM and analytics dashboard with a **browser frontend** and a **Flask + SQLite API**. The browser UI sends same-origin `/api/*` requests to Flask through the Node server's server-side proxy.
+
+The codebase is now **production-shaped**: a layered backend (routes → services → database → support), versioned transactional migrations, validated environment configuration, secure session options, structured logs, health probes, an operator CLI, a container image with TLS proxy configuration, and CI. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/PRODUCTION_READINESS.md`](docs/PRODUCTION_READINESS.md) for the review and remediation record, and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) to deploy.
+
+To run a real deployment, set `ESTATEIQ_ENV=production` and follow the deployment guide; the API refuses to start with demo credentials, a default secret, or non-secure cookies in that mode.
 
 > **Demo and model notice:** all seeded leads, contacts, activities and payments are fictional. `example.com` email addresses and synthetic phone numbers are test data. The API scores leads only with the bundled **Logistic Regression** model (`ml-ensemble-v1.0`, trained on synthetic data) loaded from `ml/artifacts/`, and serves held-out metrics from `ml/artifacts/model_metrics.json`. If the model is missing or cannot score, prediction requests fail with HTTP 503; there is no rules-based fallback. Mock frontend records are unscored.
 
@@ -13,7 +17,7 @@ The screenshots below were captured from the running application using only its 
 
 - Role-based admin and agent workspaces.
 - Remember-me session handling.
-- Public registration for sales agents in live API mode; published demo credentials are for local synthetic data only.
+- Account creation: administrators add staff via Team management or `backend.cli create-admin`. Open self-registration is **off by default** (`ESTATEIQ_ALLOW_SELF_REGISTRATION`) and refused in production.
 - **Public customer inquiry:** [`public-inquiry.html`](public-inquiry.html); separate from agent registration; consent + honeypot; requirements intake; assigned agent; `Pending Response`; no customer account is created.
 - **Team management (admin):** create/edit team members; admin/agent roles; contact details; active/inactive; admin-generated password reset; last-active-admin protection; session revocation on deactivation.
 - **In-app notifications:** due/overdue follow-ups; due/overdue payments; new inquiries; deal updates; unread counts; mark read / mark all read. External email/SMS/WhatsApp delivery is not included.
@@ -102,6 +106,30 @@ The screenshots below were captured from the running application using only its 
 - Agent-scoped reports for agents and full-team reports for admins.
 - CSV reports with spreadsheet-formula protection and a 5,000-row cap.
 
+## Project layout
+
+```text
+backend/app.py                  Application factory: config, handlers, routes, startup
+backend/config.py               Environment configuration and production validation
+backend/errors.py               ApiError + JSON error handlers with stable codes
+backend/observability.py        Request logging, security headers, health probes
+backend/routes/                 HTTP layer, one module per domain
+backend/services/               Business rules shared across routes (deals)
+backend/database/               Schema, versioned migrations, connection/transactions
+backend/support/                Constants, validation/auth/serialization, password policy
+backend/cli.py                  Operator CLI: status, migrate, create-admin, backup
+backend/wsgi.py                 Production WSGI entry point (gunicorn)
+backend/scoring.py              Trained-model-only lead scoring (fails closed)
+backend/matching.py             Property suitability scoring
+assets/, pages/, *.html         Dependency-free frontend (no build step)
+tools/dev-server.mjs            Static server + same-origin /api proxy + security headers
+tools/start.sh                  Container entrypoint (gunicorn + Node)
+Dockerfile, docker-compose.yml  Production image and stack (Caddy TLS)
+deploy/Caddyfile                TLS reverse proxy configuration
+docs/ci-workflow.example.yml    Lint, tests, coverage gate, container smoke test (copy to .github/workflows/ci.yml to enable)
+docs/                           Architecture, production readiness, deployment, API contract
+```
+
 ## Run the full app locally
 
 Requirements: Node.js 18+ and Python 3.10+.
@@ -184,35 +212,12 @@ Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enab
 ## Tests
 
 ```bash
-npm test                         # existing frontend/mock API + static proxy tests
-.venv/bin/python -m unittest backend.test_backend
-npm run test:all                 # runs both suites (activate the venv first)
+npm test                          # frontend, mock API, proxy and security-header tests (51)
+.venv/bin/python -m unittest discover   # backend suite: migrations, ops, bug-fix and performance tests (83)
+npm run verify                    # syntax checks + both suites (activate the venv first)
 ```
 
-The backend test suite uses temporary SQLite databases and covers auth/session expiry, rate limiting, pagination, ownership isolation and transfer, validation, scoring, follow-up lifecycle, installment schedules, payment idempotency, financial-history deletion protection, and protected demo reset.
-
-## Project layout
-
-```text
-assets/css/ and assets/js/       Responsive frontend and browser API adapter
-assets/js/config.js              API base URL (/api by default) and CRM options
-assets/js/api.js                 Shared mock/live API adapter
-backend/app.py                   Flask API routes, auth, validation and SQLite schema
-backend/seed.py                  Reproducible synthetic CRM seed data
-backend/scoring.py               Trained-model-only lead scoring
-backend/requirements.txt         Flask and timezone-data dependencies
-backend/test_backend.py          Backend API and authorization tests
-backend/instance/                Local SQLite file created on first backend start
-ml/data/leads_synthetic.csv      5,000 synthetic, non-PII example rows
-ml/generate_synthetic.py         Reproducible CSV generator
-pages/                           Authenticated CRM screens
-tools/dev-server.mjs             Static server and optional same-origin /api proxy
-tests/                            Frontend mock API and dev-server tests
-docs/API_CONTRACT.md             API contract and integration notes
-docs/BACKEND_REFERENCE.md        Database schema, relationships, functions and handlers
-docs/CODE_REVIEW.md              Code-review findings and remediations
-docs/QA_STATUS.md                Current browser and test verification
-```
+The backend suite uses temporary SQLite databases and covers auth/session expiry, rate limiting, pagination, ownership isolation and transfer, validation, scoring, follow-up lifecycle, installment schedules, payment idempotency, financial-history deletion protection, protected demo reset, password policy, production config guards, security headers, request ids, session revocation, consistent backups, and migration atomicity/concurrency. The frontend suite covers the mock API, pagination, CSV handling, the static proxy, and the content-security policy.
 
 Regenerate the synthetic ML exercise data with:
 
@@ -222,12 +227,23 @@ npm run data:synthetic
 
 The CSV is generated from a synthetic rule-based process and is suitable only for development/testing. It is not representative of a real property market and must not be used for business decisions or predictive-performance claims.
 
-## Deployment & HTTPS
+## Deployment
 
-This is an evaluation build. Flask's built-in server and the included Node static/proxy server are for local development, not public production deployment. Before any public deployment:
+`docs/DEPLOYMENT.md` is the operational guide. In short:
 
-- **Serve behind a production WSGI server** (gunicorn or uWSGI) with a TLS-terminating reverse proxy; terminate HTTPS there and mark session cookies `Secure`.
-- **Rotate secrets and limits:** set a unique `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET`, keep `ESTATEIQ_LOGIN/REGISTER_RATE_LIMIT_ATTEMPTS` at sensible values (the local preview raises them for convenience), and replace or remove the seeded demo accounts.
-- **Back up the database regularly:** admin users can download a consistent copy from Team management → *Download backup* (`GET /api/backup`), or copy `backend/instance/estateiq.sqlite3` while the app is stopped. Store copies off-host.
-- **Password recovery:** Reset codes are never returned by the API in normal operation. `devCode` is included only when `ESTATEIQ_DEMO_RESET=1` is explicitly enabled for a local/demo environment. Configure transactional email delivery before enabling password recovery for a production deployment.
-- **Model claims:** replace `backend/scoring.py` with the approved trained model and verified held-out metrics before presenting production AI claims.
+```bash
+cp .env.example .env            # set a unique secret, domain, and email
+docker compose up -d --build    # gunicorn API + Node frontend + Caddy TLS
+docker compose run --rm app python -m backend.cli create-admin \
+  --email ops@agency.com --name "Ops Lead"
+```
+
+The API refuses to start when `ESTATEIQ_ENV=production` is combined with demo seeding, the demo-reset switch, the default rate-limit secret, or a non-`Secure` cookie. Operational commands:
+
+```bash
+python -m backend.cli status              # schema version and record counts
+python -m backend.cli migrate             # apply pending migrations
+python -m backend.cli backup /path.sqlite3  # consistent snapshot (SQLite backup API)
+```
+
+Remaining external work — password-recovery email delivery, per-account lockout, off-host backup automation, load testing, and model governance — is tracked in [`docs/PRODUCTION_READINESS.md`](docs/PRODUCTION_READINESS.md#remaining-work-ordered-by-risk).

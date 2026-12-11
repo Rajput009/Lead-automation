@@ -125,5 +125,5 @@
     if (exported.truncated) U.toast('Export limited to the first ' + U.formatNumber(exported.exportedRows) + ' of ' + U.formatNumber(exported.totalRows) + ' leads. Select a shorter date range to export fewer rows.', 'warning');
     else U.toast('Analytics lead export downloaded (' + U.formatNumber(exported.exportedRows) + ' rows).', 'success');
   }
-  Promise.all([EQ.api.getLeads({}), EQ.api.getModelMetrics()]).then(function (result) { allLeads = result[0]; model = result[1]; render(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Analytics could not load', text: err.message }) + '</div>'; });
+  Promise.all([EQ.api.getAllLeads({}, { summary: true }), EQ.api.getModelMetrics()]).then(function (result) { allLeads = result[0]; model = result[1]; render(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Analytics could not load', text: err.message }) + '</div>'; });
 })();

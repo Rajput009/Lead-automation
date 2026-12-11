@@ -2,7 +2,7 @@
   "name": "estateiq-frontend",
   "version": "1.0.0",
   "private": true,
-  "description": "EstateIQ real-estate CRM frontend and Flask/SQLite API prototype.",
+  "description": "EstateIQ real-estate CRM: static frontend, Node server/proxy, and Flask + SQLite API.",
   "type": "module",
   "scripts": {
     "dev": "node tools/dev-server.mjs",
@@ -11,7 +11,13 @@
     "test": "node --test tests/*.test.cjs",
     "test:backend": "python3 -m unittest discover",
     "test:all": "npm test && npm run test:backend",
-    "data:synthetic": "python3 ml/generate_synthetic.py"
+    "data:synthetic": "python3 ml/generate_synthetic.py",
+    "start:prod": "node tools/dev-server.mjs",
+    "lint": "for f in assets/js/*.js assets/js/pages/*.js tools/*.mjs tests/*.cjs; do node --check \"$f\" || exit 1; done",
+    "test:prod": "ESTATEIQ_ENV=development node --test tests/*.test.cjs",
+    "migrate": ".venv/bin/python -m backend.cli migrate",
+    "status": ".venv/bin/python -m backend.cli status",
+    "verify": "npm run lint && npm test && .venv/bin/python -m unittest discover"
   },
   "engines": {
     "node": ">=18"

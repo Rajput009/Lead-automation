@@ -771,3 +771,43 @@ test('backup download keeps token out of URL', async () => {
   assert.equal(requests[0].url.includes('backup-secret'), false);
   assert.equal(requests[0].options.headers.Authorization, 'Bearer backup-secret');
 });
+
+test('aggregate pages fetch leads and follow-ups in bounded pages, not one unbounded array', async () => {
+  // A recorded total larger than one page proves the walker follows pagination.
+  const seen = [];
+  const fakeFetch = (url) => {
+    seen.push(String(url));
+    const page = Number(new URL(String(url), 'http://x').searchParams.get('page') || 1);
+    const pageSize = Number(new URL(String(url), 'http://x').searchParams.get('pageSize'));
+    const total = 250;
+    const start = (page - 1) * pageSize;
+    const items = Array.from({ length: Math.max(0, Math.min(pageSize, total - start)) }, (_, index) => ({
+      id: `lead_${start + index}`, name: `Lead ${start + index}`, agentId: 'u_agent', status: 'New', budgetMax: 1000
+    }));
+    return Promise.resolve({
+      ok: true,
+      text: () => Promise.resolve(JSON.stringify({
+        items,
+        pagination: { page, pageSize, totalItems: total, totalPages: Math.ceil(total / pageSize), hasNext: start + items.length < total }
+      }))
+    });
+  };
+  const { EQ, localStorage } = createApp(fakeFetch);
+  EQ.CONFIG.apiBaseUrl = '/api';
+  localStorage.setItem(EQ.CONFIG.storageKeys.session, JSON.stringify({
+    user: { id: 'u_admin', name: 'Admin', email: 'admin@example.com', role: 'admin' },
+    token: 'opaque-api-token', expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString()
+  }));
+
+  const leads = await EQ.api.getAllLeads({}, { summary: true, pageSize: 100 });
+  assert.equal(leads.length, 250, 'every lead is returned exactly once');
+  assert.equal(seen.filter((url) => url.includes('/leads')).length, 3, 'three bounded pages were requested');
+  assert.ok(seen.every((url) => /pageSize=\d+/.test(url)), 'no unbounded request is made');
+  assert.ok(seen.every((url) => url.includes('fields=summary')), 'summary projection is requested');
+
+  seen.length = 0;
+  const followups = await EQ.api.getAllFollowups({ status: 'Pending' }, { pageSize: 100 });
+  assert.equal(followups.length, 250);
+  assert.ok(followups.every((row) => row.id.startsWith('lead_')), 'follow-up rows come from the paged envelope');
+  assert.equal(seen.filter((url) => url.includes('/followups')).length, 3);
+});

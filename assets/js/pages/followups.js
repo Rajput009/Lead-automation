@@ -127,7 +127,7 @@
     }
   }
   function reload() {
-    Promise.all([EQ.api.getFollowups({}), EQ.api.getLeads({}), EQ.api.getUsers()]).then(function (result) { reminders = result[0]; leads = result[1]; users = result[2]; render(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Follow-ups could not load', text: err.message }) + '</div>'; });
+    Promise.all([EQ.api.getAllFollowups({}), EQ.api.getAllLeads({}, { summary: true }), EQ.api.getUsers()]).then(function (result) { reminders = result[0]; leads = result[1]; users = result[2]; render(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Follow-ups could not load', text: err.message }) + '</div>'; });
   }
   reload();
 })();

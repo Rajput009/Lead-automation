@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from flask import Flask
 
-from .app import ROOT, SCHEMA_VERSION, initialize_database
+from .app import ROOT
+from .database.migrations import SCHEMA_VERSION, initialize_database
 
 
 class MigrationTests(unittest.TestCase):
@@ -38,6 +39,17 @@ class MigrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def state_after(self, before: dict) -> dict:
+        state = dict(before)
+        state["versions"] = [row[:2] for row in before["versions"]]
+        return state
+
+    def state(self, db_path: Path) -> dict:
+        """Snapshot without migration timestamps, which legitimately change on re-run."""
+        snap = self.snapshot(db_path)
+        snap["versions"] = [row[:2] for row in snap["versions"]]
+        return snap
+
     def test_failed_migration_on_populated_db_is_atomic_and_retryable(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             db_path = Path(temp) / "migration.sqlite3"
@@ -52,21 +64,32 @@ class MigrationTests(unittest.TestCase):
             def reject_column(conn, table, column, definition):  # noqa: ANN001
                 raise RuntimeError("injected migration failure")
 
-            with patch("backend.app.ensure_column", side_effect=reject_column):
+            # A database that already records this version is not re-migrated.
+            initialize_database(app)
+            self.assertEqual(self.state(db_path), self.state_after(before))
+
+            # Simulate an older on-disk database that still needs migration, then
+            # inject a failure: the whole upgrade must roll back atomically.
+            conn = sqlite3.connect(db_path)
+            conn.execute("DELETE FROM schema_migrations")
+            conn.commit()
+            conn.close()
+            unmigrated = self.state(db_path)
+            with patch("backend.database.migrations.ensure_column", side_effect=reject_column):
                 with self.assertRaisesRegex(RuntimeError, "injected migration failure"):
                     initialize_database(app)
-            self.assertEqual(self.snapshot(db_path), before)
-            self.assertEqual([row[0] for row in before["versions"]], [SCHEMA_VERSION])
+            self.assertEqual(self.state(db_path), unmigrated)
+            self.assertEqual(before["versions"][-1][0], SCHEMA_VERSION)
             self.assertEqual(before["lead_count"], 60)
 
             initialize_database(app)
-            self.assertEqual(self.snapshot(db_path), before)
+            self.assertEqual(self.state(db_path), self.state_after(before))
 
     def test_failed_new_migration_rolls_back_all_created_schema(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             db_path = Path(temp) / "empty.sqlite3"
             app = self.make_app(db_path)
-            with patch("backend.app.iso_datetime", side_effect=RuntimeError("injected version failure")):
+            with patch("backend.database.migrations._iso_now", side_effect=RuntimeError("injected version failure")):
                 with self.assertRaisesRegex(RuntimeError, "injected version failure"):
                     initialize_database(app)
             conn = sqlite3.connect(db_path)
@@ -94,7 +117,7 @@ class MigrationTests(unittest.TestCase):
                 second.result(timeout=60)
             conn = sqlite3.connect(db_path)
             try:
-                self.assertEqual(conn.execute("SELECT version FROM schema_migrations").fetchall(), [(SCHEMA_VERSION,)])
+                self.assertEqual(conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone(), (SCHEMA_VERSION,))
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], 5)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0], 60)
             finally:

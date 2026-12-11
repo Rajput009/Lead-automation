@@ -212,8 +212,8 @@ Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enab
 ## Tests
 
 ```bash
-npm test                          # frontend, mock API, proxy and security-header tests (50)
-.venv/bin/python -m unittest discover   # backend suite, includes migrations, ops and bug-fix tests (74)
+npm test                          # frontend, mock API, proxy and security-header tests (51)
+.venv/bin/python -m unittest discover   # backend suite: migrations, ops, bug-fix and performance tests (83)
 npm run verify                    # syntax checks + both suites (activate the venv first)
 ```
 

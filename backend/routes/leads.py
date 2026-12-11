@@ -1,10 +1,11 @@
 """Lead pipeline: search, create, import, detail, update, delete, and quick contact logging."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
-from flask import Flask, jsonify, request
+from flask import Flask, current_app, jsonify, request
 
 from ..scoring import ModelUnavailableError
 from ..services.deals import DEAL_STAGES, apply_deal_stage
@@ -27,11 +28,17 @@ from ..support.core import (
     normalize_phone_digits,
     parse_json_object,
     parse_pagination,
+    phone_lookup_key,
+    phone_search_key,
+    pagination_envelope,
     record_activity,
     require_auth,
     save_prediction,
+    save_predictions,
     serialize_followup,
     serialize_lead,
+    serialize_lead_summary,
+    LEAD_SUMMARY_COLUMNS,
 )
 
 # Fields a client may send when creating or updating a lead (plus allowDuplicate).
@@ -84,9 +91,25 @@ def register_lead_routes(app: Flask) -> None:
                 args.append(val)
         search = request.args.get("q", request.args.get("search", "")).strip()
         if search:
-            pattern = f"%{search}%"
-            clauses.append("(name LIKE ? OR email LIKE ? OR phone LIKE ? OR location LIKE ? OR property_title LIKE ? OR source LIKE ?)")
-            args.extend([pattern] * 6)
+            # Branch on what the user typed instead of OR-ing every probe.
+            # Contact lookups (phone / email) are exact and index-backed; only
+            # free text needs the unanchored scan over description fields.
+            typed_phone = phone_search_key(search)
+            if typed_phone:
+                clauses.append("(phone_key=?)")
+                args.append(typed_phone)
+            elif re.match(r"^[^@\s]+@[^@\s]*$", search):
+                clauses.append("(email LIKE ? COLLATE NOCASE)")
+                args.append(f"{search}%")
+            else:
+                clauses.extend(
+                    [
+                        "(name LIKE ? COLLATE NOCASE OR location LIKE ? COLLATE NOCASE"
+                        " OR property_title LIKE ? COLLATE NOCASE OR source LIKE ? COLLATE NOCASE"
+                        " OR email LIKE ? COLLATE NOCASE)"
+                    ]
+                )
+                args.extend([f"%{search}%"] * 5)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         sort_key = request.args.get("sort", "newest").strip()
         sort_sql = {
@@ -110,13 +133,17 @@ def register_lead_routes(app: Flask) -> None:
         ).fetchall()
         temperature_counts = {"All": sum(int(row["count"]) for row in temperature_rows)}
         temperature_counts.update({row["temperature"]: int(row["count"]) for row in temperature_rows})
-        return list_response(
+        summary = request.args.get("fields", "").strip().lower() == "summary"
+        return pagination_envelope(
             conn,
             select_sql,
             f"SELECT COUNT(*) FROM leads{where}",
             args,
-            serialize_lead,
+            serialize_lead_summary if summary else serialize_lead,
             parse_pagination(default_page_size=25),
+            transform=serialize_lead_summary if summary else None,
+            columns=",".join(LEAD_SUMMARY_COLUMNS) if summary else None,
+            max_rows=int(current_app.config["MAX_UNBOUNDED_ROWS"]),
             extra={"temperatureCounts": temperature_counts},
         )
 
@@ -160,6 +187,12 @@ def register_lead_routes(app: Flask) -> None:
     @app.post("/api/leads/import")
     @require_auth
     def import_leads():
+        """Bulk-create leads from a pasted/CSV batch (max 500 rows).
+
+        Per-row work is dominated by two things that can be batched: model
+        scoring (one call for the whole batch) and the duplicate/agent lookups
+        (resolved once per batch instead of once per row).
+        """
         data = parse_json_object()
         rows = data.get("rows")
         if not isinstance(rows, list) or not rows:
@@ -171,6 +204,15 @@ def register_lead_routes(app: Flask) -> None:
         created: list[str] = []
         skipped: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
+        owner_scope = None if user["role"] == "admin" else user["id"]
+
+        # Resolve validity of every agent id referenced by the batch in one query.
+        active_agents = {
+            row["id"]
+            for row in conn.execute("SELECT id FROM users WHERE role='agent' AND active=1").fetchall()
+        }
+        default_agent: str | None = None
+
         for index, raw in enumerate(rows):
             if not isinstance(raw, dict):
                 skipped.append({"index": index, "reason": "Row is not an object."})
@@ -181,27 +223,32 @@ def register_lead_routes(app: Flask) -> None:
                 skipped.append({"index": index, "reason": str(err)})
                 continue
             batch_key = f"{values['email']}|{normalize_phone_digits(values['phone'])[-10:]}"
-            duplicate = find_duplicate_lead(conn, values)
-            if duplicate or batch_key in seen_keys:
+            if batch_key in seen_keys:
+                skipped.append({"index": index, "name": values["name"], "reason": "Duplicate phone or email."})
+                continue
+            duplicate = find_duplicate_lead(conn, values, owner_id=owner_scope)
+            if duplicate:
                 skipped.append({"index": index, "name": values["name"], "reason": "Duplicate phone or email."})
                 continue
             if user["role"] == "admin":
                 assigned = values["agent_id"]
+                if assigned and assigned not in active_agents:
+                    skipped.append({"index": index, "reason": "Choose an active sales agent."})
+                    continue
                 if not assigned:
-                    row = conn.execute("SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY name LIMIT 1").fetchone()
-                    assigned = row["id"] if row else None
+                    if default_agent is None:
+                        row = conn.execute(
+                            "SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY name LIMIT 1"
+                        ).fetchone()
+                        default_agent = row["id"] if row else ""
+                    assigned = default_agent
                 if not assigned:
                     skipped.append({"index": index, "reason": "No active sales agent is available."})
-                    continue
-                try:
-                    active_agent(conn, assigned)
-                except ApiError as err:
-                    skipped.append({"index": index, "reason": str(err)})
                     continue
             else:
                 assigned = user["id"]
             try:
-                saved = insert_lead_record(conn, values, assigned)
+                saved = insert_lead_record(conn, values, assigned, score=False)
             except ModelUnavailableError:
                 conn.rollback()
                 raise
@@ -210,6 +257,9 @@ def register_lead_routes(app: Flask) -> None:
                 continue
             created.append(saved["id"])
             seen_keys.add(batch_key)
+
+        # One vectorised scoring pass for the whole batch (was ~6 ms per row).
+        save_predictions(conn, created)
         conn.commit()
         return jsonify(
             {
@@ -260,10 +310,11 @@ def register_lead_routes(app: Flask) -> None:
             existing_deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
             status_changed = values["status"] != existing["status"]
             conn.execute(
-                """UPDATE leads SET name=?,email=?,phone=?,source=?,property_type=?,property_title=?,location=?,budget_min=?,budget_max=?,
+                """UPDATE leads SET name=?,email=?,phone=?,phone_key=?,source=?,property_type=?,property_title=?,location=?,budget_min=?,budget_max=?,
                    purpose=?,timeline=?,status=?,agent_id=?,notes=?,updated_at=?,
                    required_size=?,required_bedrooms=?,financing_readiness=?,preferred_contact_time=?,outcome=?,lost_reason=? WHERE id=?""",
-                (values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
+                (values["name"], values["email"], values["phone"], phone_lookup_key(values["phone"]),
+                 values["source"], values["property_type"], values["property_title"],
                  values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"], assigned, values["notes"], now,
                  values["required_size"], values["required_bedrooms"], values["financing_readiness"], values["preferred_contact_time"],
                  values["outcome"], values["lost_reason"], lead_id),

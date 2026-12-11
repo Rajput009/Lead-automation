@@ -8,6 +8,8 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -50,6 +52,36 @@ const SECURITY_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Content-Security-Policy': CONTENT_SECURITY_POLICY
 };
+
+// Compressible payloads. JSON API responses at CRM scale are ~90% redundant,
+// and clients are usually on the far side of a network, so this is the single
+// largest user-visible latency win.
+const COMPRESSIBLE_TYPES = /^(?:application\/json|text\/|image\/svg\+xml|application\/javascript)/i;
+const SQUASH_DEFAULT_MIN_BYTES = 1024;
+const COMPRESSIBLE_EXTENSIONS = /\.(?:js|mjs|css|json|svg|html|csv|txt|md)$/i;
+
+function prefersGzip(req) {
+  return /\bgzip\b/i.test(req.headers['accept-encoding'] || '');
+}
+
+/** Stream-compress a buffer or upstream response when the client accepts gzip. */
+function squash(req, res, headers, statusCode, source, minBytes) {
+  const threshold = minBytes === undefined ? SQUASH_DEFAULT_MIN_BYTES : minBytes;
+  const type = headers['content-type'] || headers['Content-Type'] || '';
+  if (!prefersGzip(req) || !COMPRESSIBLE_TYPES.test(type)) return false;
+  if (source === null && Number(headers['content-length'] || 0) < threshold) return false;
+  const output = { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' };
+  delete output['content-length'];
+  delete output['Content-Length'];
+  res.writeHead(statusCode, output);
+  const gzip = zlib.createGzip({ level: zlib.constants.Z_BEST_SPEED });
+  if (source === null) {
+    res.end();
+    return true;
+  }
+  pipeline(source, gzip, res, () => {});
+  return true;
+}
 
 function send(res, status, type, body) {
   res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-store' });
@@ -100,6 +132,7 @@ function proxyApi(req, res, requestUrl) {
       if (!HOP_BY_HOP.has(name.toLowerCase())) responseHeaders[name] = apiRes.headers[name];
     });
     Object.entries(SECURITY_HEADERS).forEach(([name, value]) => { responseHeaders[name] = value; });
+    if (squash(req, res, responseHeaders, apiRes.statusCode || 502, apiRes)) return;
     res.writeHead(apiRes.statusCode || 502, responseHeaders);
     apiRes.pipe(res);
   });
@@ -145,14 +178,25 @@ function serveStatic(req, res, requestUrl) {
     const finalStat = fs.statSync(filePath);
     if (!finalStat.isFile()) throw new Error('Not a file');
     const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-    res.writeHead(200, {
+    const headers = {
       ...SECURITY_HEADERS,
       'Content-Type': type,
-      'Content-Length': finalStat.size,
       'Cache-Control': /\.(?:html|js|mjs|css)$/.test(filePath) ? 'no-cache' : 'public, max-age=3600'
-    });
-    if (req.method === 'HEAD') res.end();
-    else fs.createReadStream(filePath).pipe(res);
+    };
+    if (req.method === 'HEAD') {
+      headers['Content-Length'] = finalStat.size;
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    // Compress text assets in flight; binary assets stream unchanged.
+    if (COMPRESSIBLE_EXTENSIONS.test(filePath) && prefersGzip(req) && finalStat.size >= SQUASH_DEFAULT_MIN_BYTES) {
+      squash(req, res, headers, 200, fs.createReadStream(filePath), 0);
+      return;
+    }
+    headers['Content-Length'] = finalStat.size;
+    res.writeHead(200, headers);
+    fs.createReadStream(filePath).pipe(res);
   } catch (error) {
     send(res, 404, 'text/plain; charset=utf-8', 'Not Found');
   }

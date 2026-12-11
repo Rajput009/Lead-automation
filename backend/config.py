@@ -36,6 +36,9 @@ def default_settings() -> dict[str, object]:
         "DATABASE": os.environ.get("ESTATEIQ_DATABASE", str(DEFAULT_DB_PATH)),
         "SYNTHETIC_CSV": os.environ.get("ESTATEIQ_SYNTHETIC_CSV", str(DEFAULT_SYNTHETIC_CSV)),
         "PASSWORD_ITERATIONS": _env_int("ESTATEIQ_PASSWORD_ITERATIONS", 260_000),
+        # Ceiling for legacy array responses (clients that do not paginate). The
+        # UI always fetches bounded pages; this only guards the old shape.
+        "MAX_UNBOUNDED_ROWS": _env_int("ESTATEIQ_MAX_UNBOUNDED_ROWS", 10_000),
         "PASSWORD_MIN_LENGTH": _env_int("ESTATEIQ_PASSWORD_MIN_LENGTH", 8),
         "PASSWORD_DENYLIST_ENABLED": _env_bool("ESTATEIQ_PASSWORD_DENYLIST", True),
         "TOKEN_TTL_SECONDS": _env_int("ESTATEIQ_TOKEN_TTL_SECONDS", 7 * 24 * 60 * 60),

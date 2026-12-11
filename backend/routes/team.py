@@ -171,7 +171,6 @@ def register_notification_routes(app: Flask) -> None:
                     f"{item['type']} due", f"{item['lead_name']} · {item['notes'] or 'Follow-up scheduled'}", now,
                 ),
             )
-        active_followup_notifications = {f"followup_due_{item['id']}" for item in followups}
 
         if is_admin:
             payments = conn.execute(
@@ -200,17 +199,19 @@ def register_notification_routes(app: Flask) -> None:
                     f"{item['lead_name']} · {item['property_title']} · PKR {outstanding:,}", now,
                 ),
             )
-        active_payment_notifications = {f"payment_due_{item['id']}" for item in payments}
-        active_notification_ids = active_followup_notifications | active_payment_notifications
-
-        stale = conn.execute(
+        # Retire due-date notifications that no longer apply. Reading the small
+        # set of unread due notifications and issuing one executemany beats both
+        # per-row UPDATEs and a NOT IN list sized by the user's workload.
+        active_ids = {f"followup_due_{item['id']}" for item in followups}
+        active_ids.update(f"payment_due_{item['id']}" for item in payments)
+        candidates = conn.execute(
             """SELECT id FROM notifications WHERE user_id=? AND read_at IS NULL
                AND (id LIKE 'followup_due_%' OR id LIKE 'payment_due_%')""",
             (user_id,),
         ).fetchall()
-        for item in stale:
-            if item["id"] not in active_notification_ids:
-                conn.execute("UPDATE notifications SET read_at=? WHERE id=?", (now, item["id"]))
+        stale = [(now, row["id"]) for row in candidates if row["id"] not in active_ids]
+        if stale:
+            conn.executemany("UPDATE notifications SET read_at=? WHERE id=?", stale)
         conn.commit()
 
     @app.get("/api/notifications")

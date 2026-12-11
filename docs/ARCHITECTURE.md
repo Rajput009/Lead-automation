@@ -84,7 +84,11 @@ Clients branch on `code`; `message` stays human-readable and may change wording.
 - **Schema as code** (`backend/database/schema.py`): every check constraint, foreign key, index, and the delete-protection trigger live in one readable script.
 - **Versioned migrations** (`backend/database/migrations.py`): each migration runs once, inside `BEGIN IMMEDIATE`, and records its version with a description and timestamp. A failure rolls back the whole step and leaves the previous version intact and retryable.
 - **Legacy baseline**: a database created before this change (tables but no `schema_migrations` rows) is normalised and stamped at the current version instead of being re-created, so existing installs upgrade in place without data loss.
-- **Concurrency**: SQLite in WAL mode with `busy_timeout`; write paths take `BEGIN IMMEDIATE` first. Multiple gunicorn worker processes are safe. If write volume grows past SQLite's single-writer ceiling, the connection factory and repositories are the only places that need to change for Postgres.
+- **Indexed hot paths**: migrations 3–4 add indexes for the read and write paths that scale with data — lead filters (agent/status/temperature/source), indexed `q` search (email prefix, `phone_key` equality), pending-first follow-ups, the notification sweep, and payment lists. `leads.phone_key` (last ten digits, written on insert and update) exists so duplicate detection is an index probe instead of a function-on-column scan.
+- **Bounded collections**: list endpoints return a `{items, pagination}` envelope when paginated and a legacy array otherwise; the legacy shape is capped by `MAX_UNBOUNDED_ROWS` and advertises truncation via `X-EQ-Result-Truncated`. Aggregate screens use `?fields=summary` and walk bounded pages (`EQ.api.getAllLeads`).
+- **Batched scoring**: `scoring.predict_many()` scores a whole import in one `predict_proba` call; single-record paths keep `predict()`. Both share `predict()`'s thresholds and output shape.
+- **Compression**: the Node proxy gzips JSON and text assets. The Flask API does not compress (the proxy is the only client-facing hop in the shipped topology).
+- **Concurrency**: SQLite in WAL mode with `busy_timeout`; write paths take `BEGIN IMMEDIATE` first. Multiple gunicorn worker processes are safe, and `start.sh` uses the `gthread` worker so `--threads` is effective. If write volume grows past SQLite's single-writer ceiling, the connection factory and repositories are the only places that need to change for Postgres.
 
 ## Frontend
 

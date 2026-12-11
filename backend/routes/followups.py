@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from flask import Flask, jsonify, request
+from flask import Flask, current_app, jsonify, request
 
 from ..scoring import ModelUnavailableError
 from ..support.constants import FOLLOWUP_RESPONSE_TO_LEAD_OUTCOME, FOLLOWUP_RESPONSES, FOLLOWUP_TYPES
@@ -77,7 +77,11 @@ def register_followup_routes(app: Flask) -> None:
         elif bucket and bucket not in {"all"}:
             raise ApiError("bucket must be overdue, today, upcoming, completed or all.")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        select_sql = f"SELECT f.* FROM followups f{where} ORDER BY CASE f.status WHEN 'Completed' THEN 1 ELSE 0 END,f.due_at,f.id"
+        # 'Pending' sorts above 'Completed' lexicographically, so ordering by the
+        # bare column keeps the pending-first promise while staying sargable:
+        # SQLite can walk idx_followups_status_due and stop at the page limit
+        # instead of sorting every follow-up in the table.
+        select_sql = f"SELECT f.* FROM followups f{where} ORDER BY f.status DESC,f.due_at,f.id"
         return list_response(
             conn,
             select_sql,
@@ -85,6 +89,7 @@ def register_followup_routes(app: Flask) -> None:
             args,
             serialize_followup,
             parse_pagination(default_page_size=50),
+            max_rows=int(current_app.config["MAX_UNBOUNDED_ROWS"]),
         )
 
     @app.post("/api/followups")

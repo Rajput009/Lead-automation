@@ -128,3 +128,23 @@ number of proxy hops.
   configured. Do not expose `/api/auth/forgot` as self-service before that.
 - Off-host backup shipping and certificate monitoring belong to your platform;
   the app provides the primitives (CLI backup, health endpoint, structured logs).
+
+## Performance checks
+
+`tools/benchmark.py` seeds a scratch database and reports p50/p95 for the hot
+endpoints plus a 200-row import, so a change can be compared before and after:
+
+```bash
+.venv/bin/python -m tools.benchmark --leads 20000 --iterations 10
+```
+
+Use it after schema or query changes and before raising traffic expectations.
+Two knobs control the ceilings it exercises:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ESTATEIQ_MAX_UNBOUNDED_ROWS` | 10000 | Cap for legacy array responses; sets `X-EQ-Result-Truncated` when hit |
+| `WORKERS` / threads | 3 workers, 4 threads | gunicorn concurrency (uses the `gthread` worker class) |
+
+Remember that SQLite allows one writer at a time: import throughput is bounded by
+write serialisation, not by worker count.

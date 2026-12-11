@@ -203,6 +203,105 @@ endpoints (all return 4xx with a code; none produce a 500 or an unhandled except
 
 ---
 
+## Round 3 — performance work (measured at 20,000 leads)
+
+The plumbing was correct but slow in four distinct ways. Each was profiled with
+`cProfile`, fixed, and re-measured with `tools/benchmark.py` (synthetic database,
+`--leads 20000 --iterations 10`, p50 / p95). Tests and the security fixes from
+Rounds 1–2 are unchanged and still green.
+
+| Path | Before | After | Change |
+|---|---|---|---|
+| `POST /api/leads/import` (200 rows) | 5,979 ms | 57 ms | **105×** |
+| `GET /api/leads/q=<phone or email>` | 26 ms | 3 ms | **8.7×** |
+| `GET /api/leads` (legacy unbounded array) | 573 ms | 287 ms | 2.0× (and capped) |
+| `GET /api/leads?fields=summary` (all rows) | 573 ms | 295 ms | 1.9×, 40% smaller payload |
+| `GET /api/leads` (page 1) | 12.7 ms | 3.5 ms | 3.6× |
+| `GET /api/followups?status=Pending` | 78 ms | 76 ms | unchanged, now bounded |
+| `GET /api/notifications` | 12.6 ms | 6.2 ms | 2.0× |
+| Wire size, `/api/leads` page 1 | 19.6 KB | 3.4 KB | 5.8× (gzip) |
+| Wire size, every lead (dashboard/analytics) | 13.7 MB | 0.9 MB | **15×** |
+
+### P1 — Scoring ran once per row, inside import
+
+`predict()` costs ~6 ms per call regardless of input size, and the import loop
+called it once per row: 200 rows spent 1.2 s in the model and the rest in
+per-call pandas/sklearn overhead. `scoring.predict_many()` performs a single
+`predict_proba` over a DataFrame; `save_predictions()` applies the results in one
+pass after the batch is inserted (`insert_lead_record(..., score=False)`).
+200 rows of scoring: **1,180 ms → 6.8 ms**, with byte-identical predictions
+(asserted in `test_predict_many_matches_repeated_single_predictions`).
+
+### P2 — Duplicate detection normalised the column instead of the value
+
+`find_duplicate_lead()` matched phones with
+`replace(replace(…phone…)) LIKE '%391234567%'`. A function on the column
+disqualifies every index, so each imported row rescanned the lead table — this,
+not the model, was the real import cost. Migration 4 adds `leads.phone_key`
+(the last ten digits, written on every insert and update) with an index; the
+lookup is now an equality probe. Formatting variants (`+92 300…`, `0300-…`,
+`0300555…`) all resolve to the same key.
+
+The security property from Round 2 is preserved: agent-scoped duplicate checks
+still filter by `agent_id`, so an agent cannot confirm that another agent owns a
+number.
+
+### P3 — Every list was unbounded, and the UI relied on it
+
+Dashboard, analytics, payments and follow-ups each fetched the entire lead *and*
+follow-up collections, then filtered in JavaScript. At 20,000 leads that is a
+13.7 MB response per dashboard load. Now:
+
+* `GET /api/leads?fields=summary` returns a projection (no notes, factors or
+  probability) — the fields those screens actually read.
+* `EQ.api.getAllLeads()` / `getAllFollowups()` walk bounded 1,000-row pages
+  instead of requesting everything, capping at 5,000 rows for aggregates.
+* The legacy array shape is capped by `MAX_UNBOUNDED_ROWS` (default 10,000) and
+  reports `X-EQ-Result-Truncated: true`, so one request cannot exhaust a worker.
+  `MAX_UNBOUNDED_ROWS` is an `ESTATEIQ_*` environment variable.
+
+### P4 — The proxy sent 13 MB of JSON uncompressed
+
+`tools/dev-server.mjs` now gzips proxied API responses and text assets. JSON at
+CRM scale is ~9–12× redundant; a dashboard payload drops from 13.7 MB to 0.9 MB.
+Compression is skipped for binary assets and for clients that do not send
+`Accept-Encoding: gzip`.
+
+### P5 — Smaller wins
+
+* **Search** now branches on input: a phone number is an indexed `phone_key`
+  equality, an email is an indexed prefix, and only free text scans
+  (case-insensitive) across name/location/title/source/email.
+* **Indexes** (migration 3): agent+status, status, temperature, source, email,
+  phone, follow-up status/due, agent workload, payments, installments, properties.
+* **Notifications**: the per-request sweep replaced N `UPDATE`s with one
+  `executemany`, and the pending-first ordering is now sargable, so the planner
+  can stop at the page limit instead of sorting every follow-up.
+* **Concurrency**: `start.sh` passed `--threads 4` without `--worker-class
+  gthread`; the default `sync` worker ignores threads, so one slow import blocked
+  every request on that worker. Fixed.
+
+Regression coverage: `backend/test_performance.py` (9 tests — batch scoring
+equivalence, phone-key normalisation and write-path consistency, formatting-
+insensitive duplicate detection, self-edit, import batching and in-batch
+duplicates, summary projection, response ceiling, index presence) and
+`tests/mock-api.test.cjs` (bounded page walking for leads and follow-ups).
+`tools/benchmark.py` is the repeatable before/after harness.
+
+### Still open on performance
+
+1. **Offset pagination.** `LIMIT ? OFFSET ?` degrades on deep pages (page 40 is
+   fine; page 4,000 is not). Keyset pagination on `(created_at, id)` is the fix.
+2. **`COUNT(*)` per list request.** Cheap now, but a materialised counter or a
+   cached total is the next step for large tenants.
+3. **Server-side aggregates.** Dashboard/analytics still compute totals in the
+   browser; a `/api/reports/summary` endpoint would make the 5,000-row cap
+   unnecessary.
+4. **Free-text search** is a table scan by nature. Full-text search
+   (SQLite FTS5, or Postgres `tsvector`) is required for large datasets.
+
+---
+
 ## Architecture decisions
 
 | Decision | Rationale | Trade-off |
@@ -223,7 +322,7 @@ These are *not* done and are called out so nobody assumes they are.
 2. **Password recovery delivery.** The API issues a token but does not send email. Wire a transactional provider before enabling `/api/auth/forgot` for real users.
 3. **Off-host backup automation and restore drills.** The primitives exist (CLI backup, consistent snapshot); scheduling, retention, encryption, and a rehearsed restore are platform work.
 4. **Rate-limit store.** Counters live in SQLite, which is fine for one node. A multi-node deployment needs Redis or an edge limiter.
-5. **Load and soak testing.** Validate p95 latency and SQLite write contention at the agency's expected concurrency before launch; `gunicorn --workers 3 --threads 4` is a starting point, not a measured result.
+5. **Load and soak testing.** Validate p95 latency and SQLite write contention at the agency's expected concurrency before launch. `tools/benchmark.py` now measures single-user latency at 20,000 leads; concurrent-load and multi-hour soak runs are still required.
 6. **Model governance.** The scoring artifact is trained on synthetic data. Retraining on real outcomes, monitoring drift, and versioning the deployed model are prerequisites for relying on scores commercially.
 7. **Accessibility and cross-browser audit.** Reasonable markup is in place; a WCAG 2.2 AA audit and physical-device pass are still required.
 8. **Audit export and data retention.** Activities are an audit trail in the database but there is no signed export or retention policy for financial records.
@@ -235,8 +334,8 @@ These are *not* done and are called out so nobody assumes they are.
 
 ```bash
 .venv/bin/python -m pyflakes backend ml        # clean
-.venv/bin/python -m unittest discover          # 74 tests, OK
-npm test                                       # 50 tests, pass 50
+.venv/bin/python -m unittest discover          # 83 tests, OK
+npm test                                       # 51 tests, pass 51
 ```
 
 Additionally, the assembled system was started (Flask API + Node proxy) and

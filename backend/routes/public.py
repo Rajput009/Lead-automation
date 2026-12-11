@@ -19,6 +19,7 @@ from ..support.core import (
     make_id,
     parse_integer,
     parse_json_object,
+    phone_lookup_key,
     record_activity,
     save_prediction,
 )
@@ -116,15 +117,15 @@ def register_public_inquiry_routes(app: Flask) -> None:
                 """INSERT INTO leads
                    (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
                     temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
-                    required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome,phone_key)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     lead_id, lead_values["name"], lead_values["email"], lead_values["phone"], lead_values["source"],
                     lead_values["property_type"], lead_values["property_title"], lead_values["location"], lead_values["budget_min"],
                     lead_values["budget_max"], lead_values["purpose"], lead_values["timeline"], lead_values["status"],
                     "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned_row["id"], lead_values["notes"], now, now, None, 0, lead_values["required_size"],
                     lead_values["required_bedrooms"], lead_values["financing_readiness"], lead_values["preferred_contact_time"],
-                    lead_values["outcome"],
+                    lead_values["outcome"], phone_lookup_key(lead_values["phone"]),
                 ),
             )
             save_prediction(conn, lead_id)

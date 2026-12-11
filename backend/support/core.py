@@ -25,7 +25,7 @@ from .passwords import DEFAULT_ITERATIONS  # single application error type, re-e
 from ..database.db import close_db, get_db, transaction  # noqa: F401  (re-exported for routes)
 from ..database.migrations import initialize_database  # noqa: F401  (re-exported for app factory)
 from ..matching import match_properties
-from ..scoring import MODEL_VERSION, features_from_lead, predict
+from ..scoring import MODEL_VERSION, features_from_lead, predict, predict_many
 from .constants import (
     EMAIL_PATTERN,
     FINANCING_READINESS,
@@ -167,20 +167,40 @@ def pagination_envelope(
     *,
     transform: Callable[[sqlite3.Row], dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
+    columns: str | None = None,
+    max_rows: int | None = None,
 ):
     """Paginate a collection.
 
     ``transform`` lets a route project a row to a narrower shape (for example,
     hiding email addresses from non-administrators) while keeping counts and
-    pagination metadata identical.
+    pagination metadata identical. ``columns`` narrows the SELECT itself, which
+    matters most on the unbounded (legacy array) path where the whole collection
+    is streamed to the client.
     """
+    if columns:
+        prefix = select_sql.split(" FROM ", 1)
+        if len(prefix) == 2:
+            select_sql = f"{prefix[0].split('SELECT ', 1)[0]}SELECT {columns} FROM {prefix[1]}"
 
     def render(row: sqlite3.Row) -> dict[str, Any]:
         return transform(row) if transform is not None else serializer(row)
 
     if pagination is None:
-        rows = conn.execute(select_sql, args).fetchall()
-        return jsonify([render(row) for row in rows])
+        # Legacy array shape, still capped so one request cannot stream an
+        # entire multi-year book of business into memory.
+        truncated = False
+        if max_rows is not None and max_rows > 0:
+            rows = conn.execute(f"{select_sql} LIMIT {int(max_rows) + 1}", args).fetchall()
+            truncated = len(rows) > max_rows
+            rows = rows[:max_rows]
+        else:
+            rows = conn.execute(select_sql, args).fetchall()
+        response = jsonify([render(row) for row in rows])
+        if truncated:
+            response.headers["X-EQ-Result-Truncated"] = "true"
+            response.headers["X-EQ-Result-Limit"] = str(max_rows)
+        return response
 
     total = int(conn.execute(count_sql, args).fetchone()[0])
     page_size = pagination["pageSize"]
@@ -213,11 +233,24 @@ def list_response(
     pagination: dict[str, int] | None,
     *,
     extra: dict[str, Any] | None = None,
+    max_rows: int | None = None,
 ):
     """Return the legacy array or a bounded page envelope for a collection route."""
     if pagination is None:
-        rows = conn.execute(select_sql, args).fetchall()
-        return jsonify([serializer(row) for row in rows])
+        # Legacy array shape: still bounded, so a single unbounded request can
+        # never stream an entire multi-year book of business into memory.
+        truncated = False
+        if max_rows is not None and max_rows > 0:
+            rows = conn.execute(f"{select_sql} LIMIT {int(max_rows) + 1}", args).fetchall()
+            truncated = len(rows) > max_rows
+            rows = rows[:max_rows]
+        else:
+            rows = conn.execute(select_sql, args).fetchall()
+        response = jsonify([serializer(row) for row in rows])
+        if truncated:
+            response.headers["X-EQ-Result-Truncated"] = "true"
+            response.headers["X-EQ-Result-Limit"] = str(max_rows)
+        return response
 
     total = int(conn.execute(count_sql, args).fetchone()[0])
     page_size = pagination["pageSize"]
@@ -391,9 +424,13 @@ def serialize_user(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_lead(row: sqlite3.Row) -> dict[str, Any]:
-    try:
-        factors = json.loads(row["factors_json"] or "[]")
-    except (TypeError, json.JSONDecodeError):
+    raw_factors = row["factors_json"]
+    if raw_factors and raw_factors not in ("[]", "", "null"):
+        try:
+            factors = json.loads(raw_factors)
+        except (TypeError, json.JSONDecodeError):
+            factors = []
+    else:
         factors = []
     return {
         "id": row["id"], "name": row["name"], "email": row["email"], "phone": row["phone"],
@@ -410,6 +447,32 @@ def serialize_lead(row: sqlite3.Row) -> dict[str, Any]:
         "preferredContactTime": row["preferred_contact_time"] if "preferred_contact_time" in row.keys() else "",
         "outcome": row["outcome"] if "outcome" in row.keys() else "",
         "lostReason": row["lost_reason"] if "lost_reason" in row.keys() else "",
+    }
+
+
+# Columns read by the summary projection; the SELECT and serializer must agree.
+LEAD_SUMMARY_COLUMNS = (
+    "id", "name", "email", "phone", "source", "property_type", "property_title", "location",
+    "budget_min", "budget_max", "purpose", "timeline", "status", "temperature", "score",
+    "agent_id", "created_at", "lost_reason",
+)
+
+
+def serialize_lead_summary(row: sqlite3.Row) -> dict[str, Any]:
+    """Compact lead shape for dashboards, analytics and pickers.
+
+    Omits notes, scoring factors and other detail fields that these screens never
+    read, which roughly halves the payload of full-collection fetches.
+    """
+    keys = row.keys()
+    return {
+        "id": row["id"], "name": row["name"], "email": row["email"], "phone": row["phone"],
+        "source": row["source"], "propertyType": row["property_type"], "propertyTitle": row["property_title"],
+        "location": row["location"], "budgetMin": row["budget_min"], "budgetMax": row["budget_max"],
+        "purpose": row["purpose"], "timeline": row["timeline"], "status": row["status"],
+        "temperature": row["temperature"], "score": row["score"], "agentId": row["agent_id"],
+        "createdAt": row["created_at"],
+        "lostReason": row["lost_reason"] if "lost_reason" in keys else "",
     }
 
 
@@ -711,23 +774,75 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
     }
 
 
-def save_prediction(conn: sqlite3.Connection, lead_id: str, *, now: datetime | None = None) -> sqlite3.Row:
-    row = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
-    lead = serialize_lead(row)
-    prediction = predict(
-        features_from_lead(lead, now=now),
-        hot_threshold=current_app.config["HOT_SCORE_THRESHOLD"],
-        warm_threshold=current_app.config["WARM_SCORE_THRESHOLD"],
+def scoring_thresholds() -> tuple[int, int]:
+    return (
+        int(current_app.config["HOT_SCORE_THRESHOLD"]),
+        int(current_app.config["WARM_SCORE_THRESHOLD"]),
     )
+
+
+def apply_prediction(conn: sqlite3.Connection, lead_id: str, prediction: dict[str, Any]) -> None:
     conn.execute(
         "UPDATE leads SET temperature=?,score=?,probability=?,factors_json=?,model_version=? WHERE id=?",
-        (prediction["temperature"], prediction["score"], prediction["probability"], json.dumps(prediction["factors"], ensure_ascii=False), prediction["modelVersion"], lead_id),
+        (
+            prediction["temperature"],
+            prediction["score"],
+            prediction["probability"],
+            json.dumps(prediction["factors"], ensure_ascii=False),
+            prediction["modelVersion"],
+            lead_id,
+        ),
     )
+
+
+def save_prediction(conn: sqlite3.Connection, lead_id: str, *, now: datetime | None = None) -> sqlite3.Row:
+    """Score and persist one lead (single-item paths: create, update, complete)."""
+    row = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+    hot, warm = scoring_thresholds()
+    prediction = predict(features_from_lead(serialize_lead(row), now=now), hot_threshold=hot, warm_threshold=warm)
+    apply_prediction(conn, lead_id, prediction)
     return conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+
+
+def save_predictions(conn: sqlite3.Connection, lead_ids: list[str], *, now: datetime | None = None) -> None:
+    """Score and persist many leads with one model call (bulk paths such as import)."""
+    if not lead_ids:
+        return
+    rows = conn.execute(
+        f"SELECT * FROM leads WHERE id IN ({','.join('?' for _ in lead_ids)})", lead_ids
+    ).fetchall()
+    features = [features_from_lead(serialize_lead(row), now=now) for row in rows]
+    hot, warm = scoring_thresholds()
+    predictions = predict_many(features, hot_threshold=hot, warm_threshold=warm)
+    for row, prediction in zip(rows, predictions):
+        apply_prediction(conn, row["id"], prediction)
 
 
 def normalize_phone_digits(value: str) -> str:
     return re.sub(r"\D", "", value or "")
+
+
+def phone_search_key(text: str) -> str:
+    """Normalise user-typed digits the same way ``phone_key`` is stored.
+
+    Supports local (``0300 5551037``), national (``+92 300 5551037``) and bare
+    subscriber forms so a phone lookup is an indexed equality probe.
+    """
+    digits = normalize_phone_digits(text)
+    digits = digits.lstrip("0")
+    if digits.startswith("92"):
+        digits = digits[2:]
+    return digits[-10:] if len(digits) >= 7 else ""
+
+
+def phone_lookup_key(phone: str) -> str:
+    """Last ten digits of a phone number, stored in ``leads.phone_key``.
+
+    The column is written on every insert/update so duplicate detection is a
+    single indexed equality probe rather than a full-table scan.
+    """
+    digits = normalize_phone_digits(phone)
+    return digits[-10:] if len(digits) >= 7 else ""
 
 
 def find_duplicate_lead(
@@ -737,8 +852,10 @@ def find_duplicate_lead(
     exclude_id: str | None = None,
     owner_id: str | None = None,
 ) -> sqlite3.Row | None:
-    """Find an existing lead sharing this email or the last 10 phone digits.
+    """Find an existing lead sharing this email or phone number.
 
+    Both probes are index-backed (``idx_leads_email``, ``idx_leads_phone_key``),
+    so a bulk import costs one lookup per row instead of a table scan.
     ``owner_id`` restricts the search to leads the caller owns, so an agent can
     never learn that another agent holds a lead with the same contact details.
     """
@@ -747,14 +864,10 @@ def find_duplicate_lead(
     if values.get("email"):
         clauses.append("email=? COLLATE NOCASE")
         args.append(values["email"])
-    digits = normalize_phone_digits(values.get("phone", ""))
-    suffix = digits[-10:] if len(digits) >= 7 else ""
-    if suffix:
-        normalized_phone = (
-            "replace(replace(replace(replace(replace(phone,' ',''),'-',''),'+',''),'(',''),')','')"
-        )
-        clauses.append(f"{normalized_phone} LIKE '%' || ?")
-        args.append(suffix)
+    key = phone_lookup_key(values.get("phone", ""))
+    if key:
+        clauses.append("phone_key=?")
+        args.append(key)
     if not clauses:
         return None
     sql = f"SELECT id,name,created_at FROM leads WHERE ({' OR '.join(clauses)})"
@@ -768,22 +881,29 @@ def find_duplicate_lead(
     return conn.execute(sql, args).fetchone()
 
 
-def insert_lead_record(conn: sqlite3.Connection, values: dict[str, Any], assigned: str) -> sqlite3.Row:
+def insert_lead_record(
+    conn: sqlite3.Connection, values: dict[str, Any], assigned: str, *, score: bool = True
+) -> sqlite3.Row:
+    """Insert a lead and record its creation activity.
+
+    ``score=False`` leaves the initial Cold/0 placeholder in place so a bulk
+    caller can score the whole batch with a single model call afterwards.
+    """
     now = iso_datetime()
     lead_id = make_id("lead")
     conn.execute(
         """INSERT INTO leads
            (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
             temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
-            required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome,lost_reason)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome,lost_reason,phone_key)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (lead_id, values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
          values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"],
          "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned, values["notes"], now, now, None, 0,
          values["required_size"], values["required_bedrooms"], values["financing_readiness"],
-         values["preferred_contact_time"], values["outcome"], values["lost_reason"]),
+         values["preferred_contact_time"], values["outcome"], values["lost_reason"], phone_lookup_key(values["phone"])),
     )
-    saved = save_prediction(conn, lead_id)
+    saved = save_prediction(conn, lead_id) if score else conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
     agent = conn.execute("SELECT name FROM users WHERE id=?", (assigned,)).fetchone()
     record_activity(
         conn, lead_id, assigned, "lead_created",

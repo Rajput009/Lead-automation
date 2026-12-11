@@ -12,8 +12,12 @@ create_app()  # applies pending migrations, validates production configuration
 print("database ready")
 PY
 
+# --worker-class gthread is required for --threads to take effect: the default
+# sync worker serves one request at a time per process, so a single slow import
+# or export would block every other user on that worker.
 gunicorn \
   --bind "127.0.0.1:5000" \
+  --worker-class gthread \
   --workers "$WORKERS" \
   --threads 4 \
   --timeout "$GUNICORN_TIMEOUT" \

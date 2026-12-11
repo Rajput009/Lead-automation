@@ -74,11 +74,60 @@ def _session_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id)")
 
 
+def _hot_path_indexes(conn: sqlite3.Connection) -> None:
+    """Version 3: cover the search, filter, notification and payment list paths.
+
+    Leads are filtered by agent + status/temperature/source and searched by
+    contact prefix; follow-ups and payments are listed newest-first; the
+    notification sync sweeps pending follow-ups and overdue installments.
+    """
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS idx_leads_agent_status ON leads(agent_id, status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_temperature ON leads(temperature)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_source ON leads(source)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_email ON leads(email COLLATE NOCASE)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at DESC)",
+        # Prefix search on the raw phone column (the digit-normalising scan stays a fallback).
+        "CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone)",
+        # DESC so "pending first" listing can read the index in order and stop at
+        # the page limit instead of building a temp B-tree for every request.
+        "CREATE INDEX IF NOT EXISTS idx_followups_status_due ON followups(status DESC, due_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_followups_agent_status_due ON followups(agent_id, status, due_at)",
+        "CREATE INDEX IF NOT EXISTS idx_followups_lead_due ON followups(lead_id, due_at)",
+        "CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_installments_status_due ON installments(status, due_date)",
+        "CREATE INDEX IF NOT EXISTS idx_properties_status ON properties(status, title)",
+    ):
+        conn.execute(statement)
+
+
+def _normalized_phone_index(conn: sqlite3.Connection) -> None:
+    """Version 4: index duplicate detection instead of scanning on every write.
+
+    ``phones_match`` stores the last ten digits of a phone number. Duplicate
+    checks previously normalised the ``phone`` column inside the WHERE clause,
+    which disqualified every index and made each import row rescan the table.
+    """
+    ensure_column(conn, "leads", "phone_key", "TEXT NOT NULL DEFAULT ''")
+    rows = conn.execute("SELECT id,phone FROM leads").fetchall()
+    updates = []
+    for row in rows:
+        digits = "".join(ch for ch in (row["phone"] or "") if ch.isdigit())
+        if len(digits) >= 7:
+            updates.append((digits[-10:], row["id"]))
+    if updates:
+        conn.executemany("UPDATE leads SET phone_key=? WHERE id=?", updates)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_phone_key ON leads(phone_key)")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # Version 1 bootstraps a new database, or baselines an existing prototype
     # database (all its statements are CREATE/ALTER ... IF-not-exists style).
     Migration(1, "initial schema and additive columns", _optional_columns, creates_schema=True),
     Migration(2, "session and password-reset indexes", _session_indexes),
+    Migration(3, "indexes for search, filters, notifications and payment lists", _hot_path_indexes),
+    Migration(4, "indexed normalised phone key for duplicate detection", _normalized_phone_index),
 )
 
 SCHEMA_VERSION = max(migration.version for migration in MIGRATIONS)

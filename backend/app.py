@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -560,16 +561,52 @@ def session_ttl_seconds(remember_me: bool) -> int:
     return min(remembered, tab_ttl)
 
 
-def enforce_auth_rate_limit(scope: str) -> None:
-    """Apply a persistent, per-client fixed-window limit to public auth routes."""
-    window_seconds = max(1, int(current_app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"]))
-    max_attempts = max(1, int(current_app.config[f"{scope.upper()}_RATE_LIMIT_ATTEMPTS"]))
-    client_address = request.remote_addr or "unknown"
+def client_ip_address() -> str:
+    """Resolve a client address only through explicitly trusted proxies.
+
+    Proxies must replace (not append untrusted client values to) the forwarded
+    header. ``TRUSTED_PROXY_COUNT`` controls how many rightmost proxy hops are
+    trusted; with the default zero, forwarded headers are ignored.
+    """
+    remote = request.remote_addr or "unknown"
+    trusted_count = max(0, int(current_app.config.get("TRUSTED_PROXY_COUNT", 0)))
+    if trusted_count <= 0:
+        return remote
+    raw_forwarded = request.headers.get("X-Forwarded-For", "")
+    forwarded: list[str] = []
+    for item in raw_forwarded.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        try:
+            forwarded.append(str(ipaddress.ip_address(candidate)))
+        except ValueError:
+            continue
+    if not forwarded:
+        return remote
+    chain = forwarded + [remote]
+    client_index = max(0, len(chain) - trusted_count - 1)
+    return chain[client_index]
+
+
+def _auth_rate_limit_key(scope: str) -> str:
+    client_address = client_ip_address()
     secret = current_app.config["AUTH_RATE_LIMIT_HASH_SECRET"]
     if isinstance(secret, str):
         secret = secret.encode("utf-8")
     key_material = f"{scope}\0{client_address}".encode("utf-8")
-    key_hash = hmac.new(secret, key_material, hashlib.sha256).hexdigest()
+    return hmac.new(secret, key_material, hashlib.sha256).hexdigest()
+
+
+def enforce_auth_rate_limit(scope: str, *, check_only: bool = False) -> None:
+    """Apply a persistent per-client fixed-window limit.
+
+    Public registration/recovery requests count on every attempt. Login calls
+    this in check-only mode before auth, then records only failed credentials.
+    """
+    window_seconds = max(1, int(current_app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"]))
+    max_attempts = max(1, int(current_app.config[f"{scope.upper()}_RATE_LIMIT_ATTEMPTS"]))
+    key_hash = _auth_rate_limit_key(scope)
     now = int(utc_now().timestamp())
     conn = get_db()
     try:
@@ -578,26 +615,28 @@ def enforce_auth_rate_limit(scope: str) -> None:
             "SELECT window_started,request_count FROM auth_rate_limits WHERE key_hash=?",
             (key_hash,),
         ).fetchone()
-        if row is None or now >= int(row["window_started"]) + window_seconds:
-            conn.execute(
-                """INSERT INTO auth_rate_limits (key_hash,window_started,request_count) VALUES (?,?,1)
-                   ON CONFLICT(key_hash) DO UPDATE SET window_started=excluded.window_started,request_count=1""",
-                (key_hash, now),
-            )
-        elif int(row["request_count"]) >= max_attempts:
+        expired = row is None or now >= int(row["window_started"]) + window_seconds
+        if not expired and int(row["request_count"]) >= max_attempts:
             retry_after = max(1, int(row["window_started"]) + window_seconds - now)
             conn.commit()
-            label = "sign-in" if scope == "login" else "registration"
+            label = {"login": "sign-in", "register": "registration", "forgot": "password reset", "reset": "password reset"}.get(scope, "request")
             raise ApiError(
                 f"Too many {label} attempts. Try again in {retry_after} seconds.",
                 429,
                 {"Retry-After": str(retry_after)},
             )
-        else:
-            conn.execute(
-                "UPDATE auth_rate_limits SET request_count=request_count+1 WHERE key_hash=?",
-                (key_hash,),
-            )
+        if not check_only:
+            if expired:
+                conn.execute(
+                    """INSERT INTO auth_rate_limits (key_hash,window_started,request_count) VALUES (?,?,1)
+                       ON CONFLICT(key_hash) DO UPDATE SET window_started=excluded.window_started,request_count=1""",
+                    (key_hash, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE auth_rate_limits SET request_count=request_count+1 WHERE key_hash=?",
+                    (key_hash,),
+                )
         conn.execute("DELETE FROM auth_rate_limits WHERE window_started<?", (now - 2 * window_seconds,))
         conn.commit()
     except ApiError:
@@ -608,6 +647,13 @@ def enforce_auth_rate_limit(scope: str) -> None:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+
+def clear_auth_rate_limit(scope: str) -> None:
+    key_hash = _auth_rate_limit_key(scope)
+    conn = get_db()
+    conn.execute("DELETE FROM auth_rate_limits WHERE key_hash=?", (key_hash,))
+    conn.commit()
 
 
 def parse_date(value: Any, field: str) -> str:
@@ -805,7 +851,7 @@ SESSION_COOKIE_NAME = "estateiq_session"
 
 
 def require_auth(fn: Callable) -> Callable:
-    """Accept ``Authorization: Bearer`` first, then the session cookie."""
+    """Accept bearer/custom token headers first, then the HttpOnly session cookie."""
 
     @wraps(fn)
     def wrapped(*args: Any, **kwargs: Any):
@@ -820,15 +866,12 @@ def require_auth(fn: Callable) -> Callable:
         cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
         if cookie_token:
             candidates.append(("cookie", cookie_token))
-        query_token = (request.args.get("eq_token") or "").strip()
-        if query_token:
-            candidates.append(("query", query_token))
         if not candidates:
             current_app.logger.info("Auth rejected (no bearer): %s %s", request.method, request.path)
             raise ApiError("Authentication required. Sign in and retry.", 401)
         conn = get_db()
         now = iso_datetime()
-        for token_source, token in candidates:
+        for _, token in candidates:
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             row = conn.execute(
                 """SELECT users.* FROM sessions
@@ -843,12 +886,7 @@ def require_auth(fn: Callable) -> Callable:
             # an expired/revoked leftover, then try the next candidate.
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
             conn.commit()
-        current_app.logger.info(
-            "Auth rejected (unknown/expired token; tried %s): %s %s",
-            ", ".join(f"{src}:{tok[:8]}" for src, tok in candidates),
-            request.method,
-            request.path,
-        )
+        current_app.logger.info("Auth rejected (unknown/expired token): %s %s", request.method, request.path)
         raise ApiError("Your session is invalid or has expired. Please sign in again.", 401)
     return wrapped
 
@@ -967,6 +1005,8 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
     preferred_contact_time = clean_text(merged.get("preferredContactTime"), "Preferred contact time", max_length=100)
     outcome = enum_value(merged.get("outcome", ""), "Lead outcome", LEAD_OUTCOMES, default="")
     lost_reason = enum_value(merged.get("lostReason", ""), "Lost reason", LEAD_LOST_REASONS, default="")
+    if status != "Closed Lost":
+        lost_reason = ""
     return {
         "name": name, "email": email, "phone": phone, "source": source, "property_type": property_type,
         "property_title": property_title, "location": location, "budget_min": budget_min, "budget_max": budget_max,
@@ -1061,7 +1101,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         REGISTER_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS", "5")),
         INQUIRY_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS", "10")),
         FORGOT_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS", "10")),
+        RESET_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS", "10")),
         AUTH_RATE_LIMIT_HASH_SECRET=os.environ.get("ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET", "estateiq-auth-rate-limit-v1"),
+        TRUSTED_PROXY_COUNT=max(0, int(os.environ.get("ESTATEIQ_TRUSTED_PROXY_COUNT", "0"))),
         HOT_SCORE_THRESHOLD=70,
         WARM_SCORE_THRESHOLD=40,
         DEMO_RESET_ENABLED=os.environ.get("ESTATEIQ_DEMO_RESET", "0").lower() in {"1", "true", "yes"},
@@ -1107,7 +1149,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     @app.post("/api/auth/login")
     def login():
-        enforce_auth_rate_limit("login")
+        enforce_auth_rate_limit("login", check_only=True)
         data = parse_json_object()
         email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
         password = str(data.get("password") or "")
@@ -1115,10 +1157,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         if not isinstance(remember_me, bool):
             raise ApiError("rememberMe must be true or false.")
         if len(password) > 1024:
+            enforce_auth_rate_limit("login")
             raise ApiError("Email or password is incorrect.", 401)
         conn = get_db()
         user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
         if user_row is None or not user_row["active"] or not verify_password(password, user_row["password_hash"]):
+            enforce_auth_rate_limit("login")
             raise ApiError("Email or password is incorrect.", 401)
         token = secrets.token_urlsafe(36)
         now = utc_now()
@@ -1130,7 +1174,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             (hashlib.sha256(token.encode("utf-8")).hexdigest(), user_row["id"], iso_datetime(now), expires_at),
         )
         conn.commit()
-        current_app.logger.info("Login issued token prefix=%s email=%s", token[:8], email)
+        clear_auth_rate_limit("login")
+        current_app.logger.info("Login issued session for user_id=%s", user_row["id"])
         resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
         resp.set_cookie(
             SESSION_COOKIE_NAME,
@@ -1201,9 +1246,6 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
         if cookie_token:
             tokens.add(cookie_token)
-        query_token = (request.args.get("eq_token") or "").strip()
-        if query_token:
-            tokens.add(query_token)
         for token in tokens:
             get_db().execute(
                 "DELETE FROM sessions WHERE token_hash=?",
@@ -1216,8 +1258,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     @app.post("/api/auth/forgot")
     def forgot_password():
-        """Issue a password-reset code. No mailer is configured in this
-        environment, so the code is returned for local/demo use."""
+        """Issue a reset token; expose it only when local demo delivery is enabled."""
         enforce_auth_rate_limit("forgot")
         data = parse_json_object()
         email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
@@ -1242,18 +1283,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 ),
             )
             conn.commit()
-            dev_code = token
-            current_app.logger.info("Password reset code issued email=%s prefix=%s", email, token[:8])
-        return jsonify(
-            {
-                "ok": True,
-                "message": "If that email exists in this workspace, a reset code has been issued.",
-                "devCode": dev_code,
-            }
-        )
+            if current_app.config["DEMO_RESET_ENABLED"]:
+                dev_code = token
+        response = {
+            "ok": True,
+            "message": "If that email exists in this workspace and email delivery is configured, reset instructions will be sent.",
+        }
+        if current_app.config["DEMO_RESET_ENABLED"]:
+            response["devCode"] = dev_code
+        return jsonify(response)
 
     @app.post("/api/auth/reset")
     def reset_password():
+        enforce_auth_rate_limit("reset")
         data = parse_json_object()
         email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
         code = str(data.get("code") or "").strip()
@@ -1548,6 +1590,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             if conn.execute("SELECT 1 FROM installment_plans WHERE lead_id=?", (lead_id,)).fetchone():
                 raise ApiError("A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.", 409)
             deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
+            if deal is not None:
+                property_row = conn.execute("SELECT status FROM properties WHERE id=?", (deal["property_id"],)).fetchone()
+                if deal["stage"] == "Closed Won" or (property_row is not None and property_row["status"] == "Sold"):
+                    raise ApiError("A lead with a completed sale cannot be deleted; its sales history must be preserved.", 409)
             if deal is not None:
                 # Remove a Deal-only Booking atomically and release inventory when no other deal owns it.
                 conn.execute("DELETE FROM deals WHERE id=?", (deal["id"],))

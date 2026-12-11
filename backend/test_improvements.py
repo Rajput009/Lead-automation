@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .app import create_app
+from .app import client_ip_address, create_app
 
 
 class ImprovementTests(unittest.TestCase):
@@ -99,6 +99,31 @@ class ImprovementTests(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 400)
 
+    def test_reset_token_is_not_exposed_outside_explicit_demo_mode(self) -> None:
+        self.app.config["DEMO_RESET_ENABLED"] = False
+        response = self.client.post("/api/auth/forgot", json={"email": "admin@estateiq.com"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertNotIn("devCode", response.get_json())
+
+    def test_auth_rate_limit_counts_failures_and_uses_trusted_proxy_chain(self) -> None:
+        self.app.config["LOGIN_RATE_LIMIT_ATTEMPTS"] = 2
+        first = self.client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "bad"})
+        second = self.client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "bad"})
+        limited = self.client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "bad"})
+        self.assertEqual(first.status_code, 401)
+        self.assertEqual(second.status_code, 401)
+        self.assertEqual(limited.status_code, 429)
+        self.assertGreaterEqual(int(limited.headers["Retry-After"]), 1)
+
+        self.app.config["TRUSTED_PROXY_COUNT"] = 0
+        with self.app.test_request_context("/", headers={"X-Forwarded-For": "198.51.100.20"}, environ_base={"REMOTE_ADDR": "10.0.0.8"}):
+            untrusted_header_ignored = client_ip_address()
+        self.assertEqual(untrusted_header_ignored, "10.0.0.8")
+        self.app.config["TRUSTED_PROXY_COUNT"] = 1
+        with self.app.test_request_context("/", headers={"X-Forwarded-For": "198.51.100.20"}, environ_base={"REMOTE_ADDR": "10.0.0.8"}):
+            trusted_forwarded_address = client_ip_address()
+        self.assertEqual(trusted_forwarded_address, "198.51.100.20")
+
     def test_password_forgot_and_reset_flow(self) -> None:
         forgot = self.client.post("/api/auth/forgot", json={"email": "admin@estateiq.com"})
         self.assertEqual(forgot.status_code, 200, forgot.get_data(as_text=True))
@@ -163,6 +188,10 @@ class ImprovementTests(unittest.TestCase):
         )
         self.assertEqual(updated.status_code, 200, updated.get_data(as_text=True))
         self.assertEqual(updated.get_json()["lostReason"], "Budget")
+
+        reopened = self.client.patch(f"/api/leads/{lead_id}", json={"status": "New"}, headers=self.admin)
+        self.assertEqual(reopened.status_code, 200, reopened.get_data(as_text=True))
+        self.assertEqual(reopened.get_json()["lostReason"], "")
 
         bad = self.client.patch(
             f"/api/leads/{lead_id}",

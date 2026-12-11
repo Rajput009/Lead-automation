@@ -52,9 +52,10 @@ class EstateIQBackendTestCase(unittest.TestCase):
         token = login.get_json()["token"]
         resp2 = self.client.get("/api/leads", headers={"X-EstateIQ-Token": token})
         self.assertEqual(resp2.status_code, 200, resp2.get_data(as_text=True))
-        # And so must the query-string channel (survives header-stripping proxies).
+        # Session tokens must never authenticate through a URL query string.
+        self.client.delete_cookie("estateiq_session", path="/")
         resp3 = self.client.get(f"/api/leads?eq_token={token}")
-        self.assertEqual(resp3.status_code, 200, resp3.get_data(as_text=True))
+        self.assertEqual(resp3.status_code, 401, resp3.get_data(as_text=True))
 
     def lead_payload(self, **overrides) -> dict:
         base = {

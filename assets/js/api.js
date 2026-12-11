@@ -110,11 +110,6 @@
       headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : ':notok');
       Object.keys(requestOptions.headers || {}).forEach(function (name) { headers[name] = requestOptions.headers[name]; });
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + path;
-      if (token) {
-        // Third channel: the URL is the one part of a request that preview
-        // proxies always forward, so the token rides along as a query param.
-        url += (url.indexOf('?') >= 0 ? '&' : '?') + 'eq_token=' + encodeURIComponent(token);
-      }
       return fetch(url, {
         method: method,
         headers: headers,
@@ -364,6 +359,7 @@
           if (payload[key] !== undefined && ['id', 'createdAt', 'score', 'temperature', 'probability', 'factors', 'modelVersion'].indexOf(key) === -1) lead[key] = payload[key];
         });
         if (session && session.role !== 'admin') lead.agentId = session.id;
+        if (lead.status !== 'Closed Lost') lead.lostReason = '';
         lead.budgetMin = Number(lead.budgetMin) || 0;
         lead.budgetMax = Number(lead.budgetMax) || 0;
         lead.updatedAt = new Date().toISOString();
@@ -406,6 +402,10 @@
         }
         var deal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
         if (deal) {
+          var linkedProperty = db().properties.find(function (x) { return x.id === deal.propertyId; });
+          if (deal.stage === 'Closed Won' || (linkedProperty && linkedProperty.status === 'Sold')) {
+            throw new Error('A lead with a completed sale cannot be deleted; its sales history must be preserved.');
+          }
           db().deals = db().deals.filter(function (x) { return x.id !== deal.id; });
           var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && CONFLICTING_PROPERTY_DEAL_STAGES.indexOf(x.stage || 'Booking') !== -1; });
           var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
@@ -1010,7 +1010,6 @@
       var session = EQ.storage.getSession(C.storageKeys.session, null);
       var token = session && session.token;
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + '/backup';
-      if (token) url += '?eq_token=' + encodeURIComponent(token);
       return fetch(url, {
         headers: token ? { Authorization: 'Bearer ' + token, 'X-EstateIQ-Token': token } : {},
         credentials: 'include'

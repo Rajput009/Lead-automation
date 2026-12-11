@@ -293,7 +293,7 @@ The `prevent_lead_delete_with_installment_plan` trigger protects the payment led
 ## 5. Important data and transaction rules
 
 - Every request connection enables `PRAGMA foreign_keys = ON`; file databases use WAL mode.
-- Public login and registration calls use a SQLite-backed fixed-window throttle keyed by an HMAC of route scope and `request.remote_addr`; over-limit requests return `429` with `Retry-After`. The client address hash is pseudonymous, not an authentication secret.
+- Login, registration, and password-reset calls use SQLite-backed fixed-window throttles keyed by an HMAC of route scope and the resolved client address; only failed login credentials consume attempts. The client address hash is pseudonymous, not an authentication secret. Forwarded addresses are ignored unless `ESTATEIQ_TRUSTED_PROXY_COUNT` explicitly configures trusted proxy hops.
 - Remembered sessions last at most seven days; unchecked “remember me” sessions last at most 12 hours. Configured TTLs may shorten, not exceed, those caps.
 - Paginated list routes take 1-based `page` and `pageSize` query parameters (maximum page size 5,000) and return `{items, pagination}` metadata. Omitting both parameters preserves the legacy array response; `GET /api/activities` retains its legacy `limit` option.
 - Lead reassignment uses `BEGIN IMMEDIATE` and updates the lead, linked follow-up owner IDs, linked plan owner IDs, and reassignment activity atomically. Startup repairs stale child-owner IDs from older database versions. Historical `activities.agent_id` values are not changed.
@@ -392,7 +392,7 @@ The route code is inside `create_app()` so each Flask app instance (including th
 
 Collection routes accept `page` (1-based) and `pageSize` (1–5,000). When either is supplied, the response contains `items` and `pagination` (`page`, `pageSize`, `totalItems`, `totalPages`, `hasNext`, `hasPrevious`); `/api/leads` also returns `temperatureCounts`. When both are omitted, the routes preserve their legacy array response. `/api/activities` keeps its prior `limit` parameter (1–1,000) for non-paginated calls.
 
-Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5). Over-limit requests return `429` and a `Retry-After` header. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms; behind a reverse proxy, only trusted proxy configuration should determine `request.remote_addr`.
+Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS` (default 10), and `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS` (default 10). Login only counts failed credentials; the other public auth operations count each request. Over-limit requests return `429` and a `Retry-After` header. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms. Forwarded client addresses are ignored by default; set `ESTATEIQ_TRUSTED_PROXY_COUNT` only when that exact number of trusted reverse proxies replace `X-Forwarded-For` before forwarding.
 
 ## 8. Scoring functions in `backend/scoring.py`
 

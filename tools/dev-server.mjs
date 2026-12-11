@@ -54,19 +54,15 @@ function proxyApi(req, res, requestUrl) {
   }
   const headers = {};
   Object.keys(req.headers).forEach((name) => {
-    if (!HOP_BY_HOP.has(name.toLowerCase())) headers[name] = req.headers[name];
+    if (!HOP_BY_HOP.has(name.toLowerCase()) && name.toLowerCase() !== 'x-forwarded-for') headers[name] = req.headers[name];
   });
-  const forwardedAuth = headers.authorization || headers.Authorization || '';
-  const authLabel = forwardedAuth
-    ? 'Bearer ' + String(forwardedAuth).replace(/^Bearer\s+/i, '').slice(0, 8) + '…'
-    : 'NONE';
+  // This proxy is the trusted hop for the local API. Replace any client-supplied
+  // X-Forwarded-For value instead of trusting/concatenating it.
+  headers['x-forwarded-for'] = req.socket.remoteAddress || '';
+  const hasAuthorization = Boolean(headers.authorization || headers.Authorization);
   const hasSessionCookie = String(headers.cookie || '').includes('estateiq_session=');
-  const xSession = String(headers['x-eq-session'] || '') || 'NONE';
-  const eqParam = requestUrl.searchParams.has('eq_token') ? 'token' : 'NONE';
-  const pathForLog =
-    requestUrl.pathname + requestUrl.search.replace(/eq_token=[^&]*/g, 'eq_token=…');
   console.log(
-    `[proxy] ${req.method} ${pathForLog} auth=${authLabel} xsession=${xSession} cookie=${hasSessionCookie ? 'session' : 'NONE'} eq=${eqParam}`
+    `[proxy] ${req.method} ${requestUrl.pathname} auth=${hasAuthorization ? 'present' : 'NONE'} cookie=${hasSessionCookie ? 'session' : 'NONE'}`
   );
   headers.host = target.host;
   const upstream = transport.request(target, { method: req.method, headers }, (apiRes) => {

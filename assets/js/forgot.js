@@ -36,7 +36,7 @@
     email.readOnly = step !== 'request';
     submit.textContent = step === 'request' ? 'Send reset code' : 'Set new password';
     stepText.textContent = step === 'request'
-      ? "Enter your work email and we'll issue a reset code."
+      ? "Enter your work email to request password-reset instructions."
       : 'Enter the reset code and choose a new password.';
   }
 

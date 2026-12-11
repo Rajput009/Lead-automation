@@ -177,7 +177,7 @@ test('API lead pagination sends filters and parses the server page envelope', as
   }));
   const result = await EQ.api.getLeadsPage({ page: 2, pageSize: 8, temperature: 'Hot', q: 'Chakwal', sort: 'score' });
 
-  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score&eq_token=qa-session-token');
+  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score');
   assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
   assert.equal(result.pagination.totalItems, 21);
   assert.equal(result.items[0].id, 'lead_page_2');
@@ -203,7 +203,7 @@ test('API-mode payment requests send the server idempotency key header', async (
 
   assert.deepEqual(result, { recorded: true });
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, '/api/payments?eq_token=qa-session-token');
+  assert.equal(requests[0].url, '/api/payments');
   assert.equal(requests[0].options.headers['Idempotency-Key'], 'qa-idempotency-key-1');
   assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
   assert.deepEqual(JSON.parse(requests[0].options.body), payload);
@@ -221,7 +221,7 @@ test('live lead predictions are requested from the backend model', async () => {
   }, false);
   const prediction = await EQ.api.predictLead(leadPayload({ propertyType: 'Flat' }));
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, '/api/ml/predict?eq_token=test-token');
+  assert.equal(calls[0].url, '/api/ml/predict');
   assert.equal(JSON.parse(calls[0].options.body).source, 'Referral');
   assert.equal(JSON.parse(calls[0].options.body).propertyType, 'Apartment');
   assert.equal(prediction.modelVersion, 'trained-test');
@@ -527,6 +527,9 @@ test('mock Deal/Lead/property synchronization, conflicts, rollback and Deal-only
   const updated = await EQ.api.updateLead(lead.id, { status: 'Closed Won' });
   assert.equal(updated.status, 'Closed Won');
   assert.equal(EQ.db.get().deals.find(x => x.id === deal.id).stage, 'Closed Won');
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+  await assert.rejects(EQ.api.deleteLead(lead.id), /completed sale/i);
+  assert.equal((await EQ.api.getLead(lead.id)).id, lead.id);
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
   await assert.rejects(EQ.api.updateLead(lead.id, { name: 'must not persist', status: 'Contacted' }));
   assert.equal((await EQ.api.getLead(lead.id)).name, lead.name); assert.equal((await EQ.api.getLead(lead.id)).status, 'Closed Won');

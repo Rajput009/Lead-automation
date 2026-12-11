@@ -61,7 +61,7 @@ Response:
 
 A remembered session is capped at seven days. With `rememberMe: false`, the token is capped at 12 hours; the frontend stores that session in tab-scoped storage and also enforces the expiry. `POST /auth/register` creates a remembered session.
 
-Login and registration use configurable per-client fixed-window limits. Defaults are five attempts per 15 minutes for each route; a blocked request returns `429` and `Retry-After`. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` to adjust them. The limiter uses `request.remote_addr`; configure trusted proxy handling before deploying behind a reverse proxy.
+Login attempts are limited to five failed credentials per 15 minutes; successful login clears that client’s failed-attempt bucket. Registration attempts (five), password-reset requests (ten), and password-reset confirmations (ten) per 15 minutes are also limited. Blocked requests return `429` and `Retry-After`. Configure the corresponding `ESTATEIQ_*_RATE_LIMIT_ATTEMPTS` values and `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` to adjust limits. By default, the limiter uses only the direct peer address and ignores forwarded headers. Set `ESTATEIQ_TRUSTED_PROXY_COUNT` only when the API is behind the specified number of trusted proxies that replace `X-Forwarded-For`; never trust a client-supplied forwarding header directly. Session tokens are accepted only in authorization/custom headers or the HttpOnly session cookie, never in a URL query string. `devCode` is omitted unless `ESTATEIQ_DEMO_RESET=1` is explicitly enabled for local/demo use.
 
 ### `POST /auth/register`
 

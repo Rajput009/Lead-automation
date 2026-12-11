@@ -1,0 +1,167 @@
+# Production-readiness review and remediation
+
+**Date:** 11 December 2026
+**Scope:** the whole repository — Flask/SQLite API, browser frontend, Node static/proxy server, ML scoring, tests, packaging, and documentation.
+**Starting point:** a well-tested local prototype (49 frontend + 45 backend tests) whose own review document concluded it was *"a local/FYP prototype, not a production system."*
+
+This document records what stopped it being production-ready, what was changed, and what remains.
+
+---
+
+## Executive summary
+
+The prototype's *behaviour* was carefully built and tested: authorization, payment idempotency, ownership transfer, and destructive-action guards were all enforced server-side with regression coverage. The problems were **structural and operational**, not a lack of features:
+
+| Area | Before | After |
+|---|---|---|
+| Backend structure | one 2,260-line `app.py` with inside-function cross-imports | layered package: routes → services → database → support |
+| Schema changes | `CREATE IF NOT EXISTS` + ad-hoc `ALTER` on every start | versioned, transactional migrations with a legacy baseline |
+| Errors | `{ message }` only | `{ message, code }` with stable codes |
+| Config | scattered `os.environ` reads inside the factory | one validated `config.py`; production refuses unsafe defaults |
+| Production bootstrap | always seeded the **published demo admin/passwords** | seeding off by default in production; explicit `create-admin` CLI |
+| Password policy | length 8–1024 only | configurable length, common-password list, no email/name, cost upgrade on login |
+| Sessions | cookie never `Secure`; token stored in JS storage | `Secure` flag supported; `httpOnlySessions` mode removes the token from JS |
+| Security headers | only `nosniff` on some responses | CSP, frame, referrer, permissions, HSTS (behind HTTPS), request ids |
+| Observability | ad-hoc log lines, no health detail | structured JSON request logs, liveness + readiness with schema status |
+| Backups | copied a live WAL file (risk of a torn snapshot) | SQLite backup API (consistent snapshot) in API and CLI |
+| Deployment | README "use gunicorn" | Dockerfile, compose + Caddy TLS, `.env.example`, CI pipeline, operator CLI |
+| Tests | 94 | **114** (64 backend, 50 frontend) |
+
+---
+
+## Findings, by risk
+
+Each finding lists the risk, the change, and how it is verified.
+
+### F1 — Critical · Deployment would have booted with published administrator credentials
+
+An empty database was always seeded with `admin@estateiq.com / Admin@123` and four more accounts.
+**Change:** seeding is now controlled by `ESTATEIQ_SEED_DEMO_DATA` (default on for local use, required `0` in production). `ESTATEIQ_ENV=production` aborts startup if demo seeding, demo reset, a default rate-limit secret, or a non-`Secure` cookie are configured. `python -m backend.cli create-admin` bootstraps the first real administrator against the same database.
+**Verified:** `ProductionConfigTests` (refuses demo defaults; starts with zero users; clean 401/503 with no users).
+
+### F2 — Critical · Configuration was implicit and unvalidated
+
+43 `os.environ.get` calls were spread through the factory and helper functions; a typo silently fell back to a default.
+**Change:** `backend/config.py` reads every tunable once, fails fast on non-integer values, and exposes `is_production()`. Startup validation (`_validate_production_config`) refuses unsafe production settings with an explicit list.
+**Verified:** `ProductionConfigTests.test_production_refuses_insecure_cookies`, `...refuses_demo_defaults`.
+
+### F3 — High · Session token readable by JavaScript; cookie never `Secure`
+
+The bearer token was persisted in `localStorage`/`sessionStorage`/`window.name`, and the HttpOnly mirror cookie lacked `Secure`, so it would travel over plain HTTP.
+**Change:** the cookie is `Secure` when `SESSION_COOKIE_SECURE` is set (also added to HSTS responses). A new `httpOnlySessions` frontend mode keeps the token **out of JavaScript entirely** — the browser then authenticates with the HttpOnly cookie via `credentials: 'include'`, so an XSS payload has nothing to steal. Password changes now revoke all sessions for that account, and login transparently re-hashes under-cost hashes.
+**Verified:** `HardeningTests.test_secure_cookie_flag_follows_configuration`, `test_password_change_revokes_existing_sessions`, `test_login_upgrades_a_cheap_stored_hash`.
+
+### F4 — High · No content-security policy; XSS impact amplified by token storage
+
+No CSP was sent for the HTML or the API responses.
+**Change:** a strict policy (`default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'self'`) is sent by both the Flask API and the Node static server. The UI already ships no inline scripts or inline handlers, so the policy needed no HTML rewrites. `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` accompany it.
+**Verified:** backend `test_security_headers_are_present`; frontend `tests/security-headers.test.cjs` asserts the header **and** that the HTML contains no inline `<script>`.
+
+### F5 — High · 2,260-line module with circular, function-local imports
+
+`backend/app.py` held the schema, helpers, every route, and the factory. Sibling modules (`property_routes`, `team_routes`, `public_routes`) imported *from it inside functions* to dodge a cycle, which also caused a subtle bug (two copies of `ApiError`).
+**Change:** a layered package with one-directional imports:
+
+```
+routes/  →  services/  →  database/  →  support/
+                 ↘ scoring / matching
+```
+
+- `backend/routes/*` — 9 domain modules, each a `register_*_routes(app)` function; no route imports another route.
+- `backend/services/deals.py` — the lead/property/deal state machine that `leads.py` and `properties.py` both needed.
+- `backend/database/*` — schema, migrations, connection + `transaction()`.
+- `backend/support/*` — constants, validation/auth/serialization, password policy.
+- `backend/app.py` — 148-line factory.
+- Compatibility shims (`backend/property_routes.py`, etc.) keep external imports working.
+
+**Verified:** the full pre-existing suite passes unchanged in behaviour; `pyflakes` is clean for the package.
+
+### F6 — High · "Migrations" were not migrations
+
+The schema was re-declared with `CREATE TABLE IF NOT EXISTS` on every start, with additive `ALTER`s applied unconditionally and a single hard-coded `SCHEMA_VERSION = 1`.
+**Change:** `backend/database/migrations.py` runs ordered, versioned migrations, each inside `BEGIN IMMEDIATE`, recording `(version, description, applied_at)`. Version 1 bootstraps (or baselines a legacy database) and version 2 adds session indexes in one atomic script. Concurrency is handled by re-checking under the write lock, and failures roll back to the previous version.
+**Verified:** `test_migration.py` (atomic rollback on a populated database, rollback of a brand-new schema, serialized concurrent initialization) plus `schema_status` surfaced on `/api/health`.
+
+### F7 — Medium · Not deployable as shipped
+
+The only documented path was two terminal commands with the Flask development server; no WSGI entry point, container, proxy config, env template, or CI.
+**Change:** `backend/wsgi.py`, a multi-stage `Dockerfile` (non-root user, healthcheck, tini), `docker-compose.yml` + `deploy/Caddyfile` for automatic TLS, `tools/start.sh`, `.env.example`, and `.github/workflows/ci.yml` (lint, tests, coverage gate, image build + health smoke test).
+**Verified:** `docker-compose.yml` and the workflow parse as YAML; `start.sh` passes `sh -n`; the live app was started and exercised through the proxy in this environment.
+
+### F8 — Medium · Backups could be inconsistent
+
+`GET /api/backup` streamed the live `.sqlite3` file, which with WAL enabled can be a torn snapshot.
+**Change:** both the API and `backend.cli backup` use the SQLite backup API, then checkpoint to a single file.
+
+**Verified:** `test_backup_is_a_consistent_snapshot` restores the downloaded bytes and runs `PRAGMA integrity_check`.
+
+### F9 — Medium · Error responses were not machine-readable
+
+Every failure returned only `{ message }`, so clients had to parse prose.
+**Change:** `backend/errors.py` centralises handlers and attaches stable `code` slugs. Unknown-route 404s and 405s now return JSON too (never an HTML page).
+
+**Verified:** `test_errors_include_machine_readable_codes`.
+
+### F10 — Medium · No production observability
+
+Logs were unstructured and un-correlated; `/api/health` returned no schema or version detail.
+**Change:** a request-id-aware `estateiq.request` logger emits one JSON line per API call with duration and acting user; `/api/health/live` and `/api/health` (database + schema + model version) support orchestrator probes; `X-Request-Id` is echoed to clients.
+
+**Verified:** `test_request_id_is_returned_and_honoured`, `test_health_reports_schema_version_and_liveness`.
+
+### F11 — Medium · Password policy and recovery gaps
+
+Only a length check existed; recovery tokens had no delivery mechanism and admins had no supported way to bootstrap an account.
+**Change:** `backend/support/passwords.py` adds a configurable minimum length, a common-password denylist, rejection of the account's email or name inside the password, and rehash-on-login. The remaining email-delivery gap is documented and deliberately not exposed as self-service.
+
+**Verified:** `PasswordPolicyTests` and `HardeningTests.test_registration_enforces_password_policy`.
+
+### F12 — Low · Housekeeping
+
+Unused imports (`sys`, `time`, `hmac` in places), duplicate constants (`DEAL_STAGES` defined in two modules), dead compatibility aliasing for `__main__`, and a test that depended on `backend.app.secrets`.
+**Change:** cleaned up; `pyflakes` clean; the compatibility surface (`ensure_column`, `iso_datetime`, shims) is explicit and documented rather than accidental.
+
+---
+
+## Architecture decisions
+
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| Keep SQLite, isolate it behind `database/` | Zero operational footprint for a single-agency CRM; WAL + `BEGIN IMMEDIATE` is correct for moderate write rates. | Single writer. Moving to Postgres means rewriting `db.py` and the repositories, not the routes. |
+| No ORM | The schema is small, the constraints are valuable, and explicit SQL keeps authorization predicates visible in code review. | More boilerplate; manual migration authoring (now versioned). |
+| `ApiError` as the single expected failure type | One handler, one response shape, tests assert on status + code. | Non-`ApiError` exceptions must be trusted to be genuine bugs (they 500 and log). |
+| Two-process deployment behind one proxy | Reuses the existing same-origin proxy that the prototype already depended on; avoids CORS entirely. | A reverse proxy is part of the deployment; documented in `DEPLOYMENT.md`. |
+| Frontend stays dependency-free ES5 | No build step, tiny attack surface, CSP-friendly. | No module system; `config.js` is the contract. |
+
+---
+
+## Remaining work, ordered by risk
+
+These are *not* done and are called out so nobody assumes they are.
+
+1. **Authentication abuse beyond IP fixed-windows.** Current limits are per client IP per endpoint. Add per-account lockout with exponential backoff and alerting on distributed attempts; consider a WAF in front.
+2. **Password recovery delivery.** The API issues a token but does not send email. Wire a transactional provider before enabling `/api/auth/forgot` for real users.
+3. **Off-host backup automation and restore drills.** The primitives exist (CLI backup, consistent snapshot); scheduling, retention, encryption, and a rehearsed restore are platform work.
+4. **Rate-limit store.** Counters live in SQLite, which is fine for one node. A multi-node deployment needs Redis or an edge limiter.
+5. **Load and soak testing.** Validate p95 latency and SQLite write contention at the agency's expected concurrency before launch; `gunicorn --workers 3 --threads 4` is a starting point, not a measured result.
+6. **Model governance.** The scoring artifact is trained on synthetic data. Retraining on real outcomes, monitoring drift, and versioning the deployed model are prerequisites for relying on scores commercially.
+7. **Accessibility and cross-browser audit.** Reasonable markup is in place; a WCAG 2.2 AA audit and physical-device pass are still required.
+8. **Audit export and data retention.** Activities are an audit trail in the database but there is no signed export or retention policy for financial records.
+9. **Real email/SMS/WhatsApp notifications.** In-app notifications only; external delivery needs provider integration and consent handling.
+
+---
+
+## Verification performed
+
+```bash
+.venv/bin/python -m pyflakes backend ml        # clean
+.venv/bin/python -m unittest discover          # 64 tests, OK
+npm test                                       # 50 tests, pass 50
+```
+
+Additionally, the assembled system was started (Flask API + Node proxy) and
+exercised: `/api/health` reported schema 2/2, login issued a session, an
+authenticated paginated `/api/leads` request succeeded through the proxy, static
+pages returned the CSP and hardening headers, and the operator CLI created an
+administrator against an empty production-style database, rejected a weak
+password, and wrote a consistent backup.

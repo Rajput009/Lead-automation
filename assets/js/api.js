@@ -135,7 +135,8 @@
       var token = session && session.token;
       var publicPath = path.indexOf('/auth/login') === 0 || path.indexOf('/auth/register') === 0 ||
         path.indexOf('/auth/forgot') === 0 || path.indexOf('/auth/reset') === 0 || path.indexOf('/inquiries') === 0;
-      if (!token && !publicPath) {
+      var httpOnly = !!C.httpOnlySessions;
+      if (!token && !httpOnly && !publicPath) {
         // No token means the server would reject this anyway. End the session
         // once with an explanation instead of firing a headerless 401 storm
         // that silently dumps the user back at the sign-in page.
@@ -156,7 +157,7 @@
       }
       // Tell the server which store held the session when this request was
       // built — the server log uses it to diagnose preview-proxy issues.
-      headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : ':notok');
+      headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : (httpOnly ? ':cookie' : ':notok'));
       Object.keys(requestOptions.headers || {}).forEach(function (name) { headers[name] = requestOptions.headers[name]; });
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + path;
       // Keep credentials out of URLs and server/proxy request logs. Session

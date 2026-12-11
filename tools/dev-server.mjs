@@ -26,8 +26,33 @@ const MIME = {
 };
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
 
+// Defence in depth for the browser surface. The UI ships no inline scripts and
+// no third-party origins, so a strict policy is affordable; 'unsafe-inline' is
+// allowed for styles only because Bootstrap components set inline style rules.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'"
+].join('; ');
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Content-Security-Policy': CONTENT_SECURITY_POLICY
+};
+
 function send(res, status, type, body) {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-store' });
   res.end(body);
 }
 
@@ -74,7 +99,7 @@ function proxyApi(req, res, requestUrl) {
     Object.keys(apiRes.headers).forEach((name) => {
       if (!HOP_BY_HOP.has(name.toLowerCase())) responseHeaders[name] = apiRes.headers[name];
     });
-    responseHeaders['X-Content-Type-Options'] = 'nosniff';
+    Object.entries(SECURITY_HEADERS).forEach(([name, value]) => { responseHeaders[name] = value; });
     res.writeHead(apiRes.statusCode || 502, responseHeaders);
     apiRes.pipe(res);
   });
@@ -121,10 +146,10 @@ function serveStatic(req, res, requestUrl) {
     if (!finalStat.isFile()) throw new Error('Not a file');
     const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': type,
       'Content-Length': finalStat.size,
-      'Cache-Control': /\.(?:html|js|mjs|css)$/.test(filePath) ? 'no-cache' : 'public, max-age=3600',
-      'X-Content-Type-Options': 'nosniff'
+      'Cache-Control': /\.(?:html|js|mjs|css)$/.test(filePath) ? 'no-cache' : 'public, max-age=3600'
     });
     if (req.method === 'HEAD') res.end();
     else fs.createReadStream(filePath).pipe(res);

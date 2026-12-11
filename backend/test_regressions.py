@@ -41,7 +41,7 @@ class ReportedBugRegressionTests(unittest.TestCase):
     def test_password_reset_code_is_not_disclosed_or_redeemable_by_default(self) -> None:
         app = self.make_app()
         client = app.test_client()
-        with patch("backend.app.secrets.token_urlsafe", return_value="known-synthetic-reset-code"):
+        with patch("backend.routes.auth.secrets.token_urlsafe", return_value="known-synthetic-reset-code"):
             issued = client.post("/api/auth/forgot", json={"email": "admin@estateiq.com"})
         self.assertEqual(issued.status_code, 200)
         self.assertNotIn("devCode", issued.get_json())

@@ -4,3 +4,21 @@ __pycache__/
 *.py[cod]
 backend/instance/
 .env
+
+# Local data and secrets
+backend/instance/*.sqlite3
+backend/instance/*.sqlite3-wal
+backend/instance/*.sqlite3-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env.local
+.env.*.local
+!backend/instance/.gitkeep
+
+# Coverage and tooling output
+.coverage
+htmlcov/
+coverage.xml
+.ruff_cache/
+.venv/

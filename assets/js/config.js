@@ -19,6 +19,12 @@
     // Artificial delay (ms) for mock requests, so the UI behaves like a real app.
     mockDelayMs: 60,
 
+    // Production: keep the session token out of browser JavaScript entirely.
+    // The server sets an HttpOnly cookie and the browser sends it automatically
+    // (fetch uses credentials: 'include'). Leave false for the local demo so the
+    // tab-scoped "stay signed in" choice keeps working without HTTPS.
+    httpOnlySessions: false,
+
     currency: 'PKR',
     dateLocale: 'en-GB',
 

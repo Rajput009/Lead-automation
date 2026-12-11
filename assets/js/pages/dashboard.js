@@ -133,15 +133,16 @@
   function optionalResource(name, promise) {
     return promise.catch(function (err) { dataLoadErrors.push(name + ': ' + (err.message || 'could not be loaded')); return []; });
   }
+  var leadsRequest = EQ.api.getLeads({});
+  var matchingRequest = leadsRequest.then(function (leads) { return matchingCountsFor(leads); });
   Promise.all([
-    EQ.api.getLeads({}), EQ.api.getFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
+    leadsRequest, EQ.api.getFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
     optionalResource('Properties', EQ.api.getProperties({})), optionalResource('Deals', EQ.api.getDeals()),
-    optionalResource('Payments', EQ.api.getPayments()), optionalResource('Installments', EQ.api.getInstallments())
+    optionalResource('Payments', EQ.api.getPayments()), optionalResource('Installments', EQ.api.getInstallments()),
+    matchingRequest
   ]).then(function (results) {
-    return matchingCountsFor(results[0]).then(function (matchingCounts) {
-      render(results[0], results[1], results[2], results[3], {
-        matchingCounts: matchingCounts, properties: results[4], deals: results[5], payments: results[6], installments: results[7], errors: dataLoadErrors
-      });
+    render(results[0], results[1], results[2], results[3], {
+      matchingCounts: results[8], properties: results[4], deals: results[5], payments: results[6], installments: results[7], errors: dataLoadErrors
     });
   }).catch(function (err) {
     host.innerHTML = '<div class="card-panel">' + U.emptyState({ icon: 'exclamation-triangle-fill', title: 'Dashboard could not load', text: err.message || 'Please refresh and try again.' }) + '</div>';

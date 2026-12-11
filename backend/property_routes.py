@@ -205,7 +205,7 @@ def register_property_routes(app: Flask) -> None:
         try:
             conn.execute("BEGIN IMMEDIATE")
             lead_rows = conn.execute(
-                f"SELECT * FROM leads{scope} ORDER BY created_at DESC,id DESC LIMIT 50",
+                f"SELECT * FROM leads{scope} ORDER BY created_at DESC,id LIMIT 50",
                 scope_args,
             ).fetchall()
             if not lead_rows:

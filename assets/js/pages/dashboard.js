@@ -31,7 +31,7 @@
     var months = [], now = new Date();
     for (var i = count - 1; i >= 0; i--) {
       var date = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      months.push({ key: date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0'), label: date.toLocaleDateString('en-GB', { month: 'short' }) });
+      months.push({ key: U.localMonthKey(date), label: date.toLocaleDateString('en-GB', { month: 'short' }) });
     }
     return months;
   }
@@ -80,7 +80,7 @@
     var stageCounts = stages.map(function (s) { return visible.filter(function (l) { return l.status === s; }).length; });
     var maxStage = Math.max(1, Math.max.apply(null, stageCounts));
     var months = getMonthKeys(6);
-    var trendData = months.map(function (m) { return visible.filter(function (l) { return String(l.createdAt).slice(0, 7) === m.key; }).length; });
+    var trendData = months.map(function (m) { return visible.filter(function (l) { return U.localMonthKey(l.createdAt) === m.key; }).length; });
     var todayLabel = new Date().toLocaleDateString(EQ.CONFIG.dateLocale, { weekday: 'long', day: 'numeric', month: 'long' });
     var matchingCounts = extra.matchingCounts || { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
     var dataLoadErrors = extra.errors || [];

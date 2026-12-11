@@ -44,7 +44,7 @@
     }
     return {
       labels: bins.map(function (b) { return b.label; }),
-      data: bins.map(function (b) { return leads.filter(function (l) { return U.toISODate(l.createdAt).slice(0, 7) === b.key; }).length; }),
+      data: bins.map(function (b) { return leads.filter(function (l) { return U.localMonthKey(l.createdAt) === b.key; }).length; }),
       title: range ? 'New leads · monthly' : 'New leads · all time'
     };
   }

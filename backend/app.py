@@ -23,6 +23,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from flask import Flask, current_app, g, jsonify, request
+from werkzeug.serving import WSGIRequestHandler
 from werkzeug.exceptions import HTTPException
 
 from .matching import match_properties
@@ -560,16 +561,34 @@ def session_ttl_seconds(remember_me: bool) -> int:
     return min(remembered, tab_ttl)
 
 
-def enforce_auth_rate_limit(scope: str) -> None:
-    """Apply a persistent, per-client fixed-window limit to public auth routes."""
-    window_seconds = max(1, int(current_app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"]))
-    max_attempts = max(1, int(current_app.config[f"{scope.upper()}_RATE_LIMIT_ATTEMPTS"]))
-    client_address = request.remote_addr or "unknown"
+def request_client_address() -> str:
+    """Return the caller address, trusting forwarded headers only behind a trusted proxy."""
+    remote_address = request.remote_addr or "unknown"
+    if not current_app.config.get("TRUST_PROXY", False):
+        return remote_address
+
+    forwarded_for = request.headers.get("X-Forwarded-For", "")
+    if forwarded_for:
+        first_address = forwarded_for.split(",", 1)[0].strip()
+        if first_address:
+            return first_address
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    return real_ip or remote_address
+
+
+def rate_limit_key(scope: str) -> str:
     secret = current_app.config["AUTH_RATE_LIMIT_HASH_SECRET"]
     if isinstance(secret, str):
         secret = secret.encode("utf-8")
-    key_material = f"{scope}\0{client_address}".encode("utf-8")
-    key_hash = hmac.new(secret, key_material, hashlib.sha256).hexdigest()
+    key_material = f"{scope}\0{request_client_address()}".encode("utf-8")
+    return hmac.new(secret, key_material, hashlib.sha256).hexdigest()
+
+
+def enforce_auth_rate_limit(scope: str) -> int:
+    """Apply a persistent, per-client fixed-window limit; return window start."""
+    window_seconds = max(1, int(current_app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"]))
+    max_attempts = max(1, int(current_app.config[f"{scope.upper()}_RATE_LIMIT_ATTEMPTS"]))
+    key_hash = rate_limit_key(scope)
     now = int(utc_now().timestamp())
     conn = get_db()
     try:
@@ -579,27 +598,38 @@ def enforce_auth_rate_limit(scope: str) -> None:
             (key_hash,),
         ).fetchone()
         if row is None or now >= int(row["window_started"]) + window_seconds:
+            window_started = now
             conn.execute(
                 """INSERT INTO auth_rate_limits (key_hash,window_started,request_count) VALUES (?,?,1)
                    ON CONFLICT(key_hash) DO UPDATE SET window_started=excluded.window_started,request_count=1""",
                 (key_hash, now),
             )
         elif int(row["request_count"]) >= max_attempts:
-            retry_after = max(1, int(row["window_started"]) + window_seconds - now)
+            window_started = int(row["window_started"])
+            retry_after = max(1, window_started + window_seconds - now)
             conn.commit()
-            label = "sign-in" if scope == "login" else "registration"
+            labels = {
+                "login": "sign-in",
+                "register": "registration",
+                "forgot": "password-reset request",
+                "reset": "password-reset attempt",
+                "inquiry": "public inquiry",
+            }
+            label = labels.get(scope, scope.replace("_", " "))
             raise ApiError(
                 f"Too many {label} attempts. Try again in {retry_after} seconds.",
                 429,
                 {"Retry-After": str(retry_after)},
             )
         else:
+            window_started = int(row["window_started"])
             conn.execute(
                 "UPDATE auth_rate_limits SET request_count=request_count+1 WHERE key_hash=?",
                 (key_hash,),
             )
         conn.execute("DELETE FROM auth_rate_limits WHERE window_started<?", (now - 2 * window_seconds,))
         conn.commit()
+        return window_started
     except ApiError:
         if conn.in_transaction:
             conn.rollback()
@@ -608,6 +638,24 @@ def enforce_auth_rate_limit(scope: str) -> None:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+
+def release_auth_rate_limit_attempt(scope: str, window_started: int) -> None:
+    """Release a reserved attempt after successful login; failed attempts remain counted."""
+    conn = get_db()
+    key_hash = rate_limit_key(scope)
+    window_started = int(window_started)
+    conn.execute(
+        """UPDATE auth_rate_limits SET request_count=request_count-1
+           WHERE key_hash=? AND window_started=? AND request_count>1""",
+        (key_hash, window_started),
+    )
+    conn.execute(
+        """DELETE FROM auth_rate_limits
+           WHERE key_hash=? AND window_started=? AND request_count=1""",
+        (key_hash, window_started),
+    )
+    conn.commit()
 
 
 def parse_date(value: Any, field: str) -> str:
@@ -845,7 +893,7 @@ def require_auth(fn: Callable) -> Callable:
             conn.commit()
         current_app.logger.info(
             "Auth rejected (unknown/expired token; tried %s): %s %s",
-            ", ".join(f"{src}:{tok[:8]}" for src, tok in candidates),
+            ", ".join(src for src, _token in candidates),
             request.method,
             request.path,
         )
@@ -967,6 +1015,8 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
     preferred_contact_time = clean_text(merged.get("preferredContactTime"), "Preferred contact time", max_length=100)
     outcome = enum_value(merged.get("outcome", ""), "Lead outcome", LEAD_OUTCOMES, default="")
     lost_reason = enum_value(merged.get("lostReason", ""), "Lost reason", LEAD_LOST_REASONS, default="")
+    if status != "Closed Lost":
+        lost_reason = ""
     return {
         "name": name, "email": email, "phone": phone, "source": source, "property_type": property_type,
         "property_title": property_title, "location": location, "budget_min": budget_min, "budget_max": budget_max,
@@ -1061,6 +1111,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         REGISTER_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS", "5")),
         INQUIRY_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS", "10")),
         FORGOT_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS", "10")),
+        RESET_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS", "10")),
+        TRUST_PROXY=os.environ.get("ESTATEIQ_TRUST_PROXY", "0").lower() in {"1", "true", "yes"},
         AUTH_RATE_LIMIT_HASH_SECRET=os.environ.get("ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET", "estateiq-auth-rate-limit-v1"),
         HOT_SCORE_THRESHOLD=70,
         WARM_SCORE_THRESHOLD=40,
@@ -1103,7 +1155,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     @app.post("/api/auth/login")
     def login():
-        enforce_auth_rate_limit("login")
+        login_window_started = enforce_auth_rate_limit("login")
         data = parse_json_object()
         email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
         password = str(data.get("password") or "")
@@ -1126,7 +1178,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             (hashlib.sha256(token.encode("utf-8")).hexdigest(), user_row["id"], iso_datetime(now), expires_at),
         )
         conn.commit()
-        current_app.logger.info("Login issued token prefix=%s email=%s", token[:8], email)
+        release_auth_rate_limit_attempt("login", login_window_started)
+        current_app.logger.info("Login issued")
         resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
         resp.set_cookie(
             SESSION_COOKIE_NAME,
@@ -1183,6 +1236,11 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         )
         return resp, 201
 
+    @app.get("/api/auth/me")
+    @require_auth
+    def current_session_user():
+        return jsonify(serialize_user(current_user()))
+
     @app.post("/api/auth/logout")
     @require_auth
     def logout():
@@ -1238,18 +1296,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 ),
             )
             conn.commit()
-            dev_code = token
-            current_app.logger.info("Password reset code issued email=%s prefix=%s", email, token[:8])
-        return jsonify(
-            {
-                "ok": True,
-                "message": "If that email exists in this workspace, a reset code has been issued.",
-                "devCode": dev_code,
-            }
-        )
+            if current_app.config.get("DEMO_RESET_ENABLED", False):
+                dev_code = token
+        response = {
+            "ok": True,
+            "message": "If that email exists in this workspace, a reset code has been issued.",
+        }
+        if current_app.config.get("DEMO_RESET_ENABLED", False):
+            response["devCode"] = dev_code
+        return jsonify(response)
 
     @app.post("/api/auth/reset")
     def reset_password():
+        enforce_auth_rate_limit("reset")
         data = parse_json_object()
         email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
         code = str(data.get("code") or "").strip()
@@ -1545,15 +1604,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 raise ApiError("A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.", 409)
             deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
             if deal is not None:
-                # Remove a Deal-only Booking atomically and release inventory when no other deal owns it.
+                # Remove a Deal-only Booking atomically. Never un-sell a property won by this deal.
                 conn.execute("DELETE FROM deals WHERE id=?", (deal["id"],))
-                other_active = conn.execute(
-                    """SELECT 1 FROM deals WHERE property_id=? AND id<>?
-                       AND stage IN ('Negotiation','Booking','Closed Won')""",
-                    (deal["property_id"], deal["id"]),
-                ).fetchone()
-                if not other_active:
-                    conn.execute("UPDATE properties SET status='Available',updated_at=? WHERE id=?", (iso_datetime(), deal["property_id"]))
+                if deal["stage"] != "Closed Won":
+                    other_active = conn.execute(
+                        """SELECT 1 FROM deals WHERE property_id=? AND id<>?
+                           AND stage IN ('Negotiation','Booking','Closed Won')""",
+                        (deal["property_id"], deal["id"]),
+                    ).fetchone()
+                    if not other_active:
+                        conn.execute(
+                            """UPDATE properties SET status='Available',updated_at=?
+                               WHERE id=? AND status='Reserved'""",
+                            (iso_datetime(), deal["property_id"]),
+                        )
             conn.execute("DELETE FROM leads WHERE id=?", (lead_id,))
             conn.commit()
         except ApiError:
@@ -1744,13 +1808,27 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             if row["status"] == "Completed":
                 raise ApiError("A completed follow-up cannot be rescheduled.", 409)
             data = parse_json_object()
+            requested_lead_id = clean_text(
+                data.get("leadId", row["lead_id"]), "Lead", required=True, max_length=100
+            )
+            destination_lead = get_visible_lead(conn, requested_lead_id)
             touch_type = enum_value(data.get("type", row["type"]), "Touchpoint type", FOLLOWUP_TYPES)
             due_at = parse_timestamp(data["dueAt"], "Due date") if "dueAt" in data else row["due_at"]
             notes = clean_text(data.get("notes", row["notes"]), "Notes", max_length=2000)
             now = iso_datetime()
-            conn.execute("UPDATE followups SET type=?,due_at=?,notes=? WHERE id=?", (touch_type, due_at, notes, followup_id))
-            lead = conn.execute("SELECT name FROM leads WHERE id=?", (row["lead_id"],)).fetchone()
-            record_activity(conn, row["lead_id"], current_user()["id"], "followup_scheduled", f"Updated the {touch_type} follow-up reminder for {lead['name'] if lead else 'lead'}", at=now)
+            conn.execute(
+                "UPDATE followups SET lead_id=?,agent_id=?,type=?,due_at=?,notes=? WHERE id=?",
+                (requested_lead_id, destination_lead["agent_id"], touch_type, due_at, notes, followup_id),
+            )
+            lead = conn.execute("SELECT name FROM leads WHERE id=?", (requested_lead_id,)).fetchone()
+            record_activity(
+                conn,
+                requested_lead_id,
+                current_user()["id"],
+                "followup_scheduled",
+                f"Updated the {touch_type} follow-up reminder for {lead['name'] if lead else 'lead'}",
+                at=now,
+            )
             saved = conn.execute("SELECT * FROM followups WHERE id=?", (followup_id,)).fetchone()
             conn.commit()
         except ApiError:
@@ -2127,12 +2205,45 @@ def add_months(value: date, months: int) -> date:
     return date(year, month, day)
 
 
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)((?<![A-Za-z0-9_])(?:eq_token|token|access_token|reset|code|password|newPassword)=)[^&\s]+"
+)
+
+
+def scrub_log_path(value: str) -> str:
+    return _SENSITIVE_QUERY_RE.sub(r"\1[REDACTED]", value or "")
+
+
+class RedactingWSGIRequestHandler(WSGIRequestHandler):
+    """Keep credentials in query strings out of local request logs."""
+
+    def log_request(self, code: str = "-", size: str = "-") -> None:
+        original_path = getattr(self, "path", "")
+        original_requestline = getattr(self, "requestline", "")
+        try:
+            self.path = scrub_log_path(original_path)
+            self.requestline = scrub_log_path(original_requestline)
+            super().log_request(code, size)
+        finally:
+            self.path = original_path
+            self.requestline = original_requestline
+
+
 def main() -> None:
     app = create_app()
     host = os.environ.get("ESTATEIQ_API_HOST", "127.0.0.1")
     port = int(os.environ.get("ESTATEIQ_API_PORT", "5000"))
     debug = os.environ.get("ESTATEIQ_FLASK_DEBUG", "0").lower() in {"1", "true", "yes"}
-    app.run(host=host, port=port, debug=debug, use_reloader=False)
+    local_proxy_default = host in {"127.0.0.1", "localhost", "::1"}
+    trust_proxy_setting = os.environ.get("ESTATEIQ_TRUST_PROXY", "1" if local_proxy_default else "0")
+    app.config["TRUST_PROXY"] = trust_proxy_setting.lower() in {"1", "true", "yes"}
+    app.run(
+        host=host,
+        port=port,
+        debug=debug,
+        use_reloader=False,
+        request_handler=RedactingWSGIRequestHandler,
+    )
 
 
 if __name__ == "__main__":

@@ -61,13 +61,29 @@ Response:
 
 A remembered session is capped at seven days. With `rememberMe: false`, the token is capped at 12 hours; the frontend stores that session in tab-scoped storage and also enforces the expiry. `POST /auth/register` creates a remembered session.
 
-Login and registration use configurable per-client fixed-window limits. Defaults are five attempts per 15 minutes for each route; a blocked request returns `429` and `Retry-After`. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` to adjust them. The limiter uses `request.remote_addr`; configure trusted proxy handling before deploying behind a reverse proxy.
+Authentication uses `Authorization: Bearer`, `X-EstateIQ-Token`, or HttpOnly session cookie. `X-EQ-Session` diagnostics are not a token. The bundled frontend does not append session tokens to URLs. A legacy `eq_token` query credential is still accepted server-side for compatibility, but query credentials are scrubbed from proxy and Flask request logs and should not be used.
+
+Login, registration, password recovery, and public inquiries use configurable per-client fixed-window limits. Defaults are five login/registration attempts per 15 minutes, plus separately configurable forgot/reset/inquiry limits; a blocked request returns `429` and `Retry-After`. **Successful logins are not counted**; failed login attempts are. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` to adjust them.
+
+The limiter keys on client address. Set `ESTATEIQ_TRUST_PROXY=1` **only** behind a trusted reverse proxy that overwrites `X-Forwarded-For` / `X-Real-IP`; don't trust client-supplied forwarding headers. The bundled local dev proxy passes the actual peer address. Without trusted proxy configuration, `request.remote_addr` is used.
 
 ### `POST /auth/register`
 
 Request: `{ "name": "Ayesha Khan", "email": "ayesha@example.com", "phone": "+92 300 0000000", "password": "..." }`.
 
 Public registration should create a restricted `agent` account only. Admin creation/role assignment must be a separate protected operation if needed.
+
+### `GET /auth/me`
+
+Authenticated current-user response with safe serialized fields. Frontend uses it to refresh cached `role`, `name`, `email`, and profile information; backend authorization always re-reads current server-side user data.
+
+### `POST /auth/forgot`
+
+Request `{ "email": "user@example.com" }`. Rate-limited reset-code issuance. No real email delivery is configured in this prototype. Response includes `ok` + `message`. `devCode`, containing the reset secret, is included **only when `ESTATEIQ_DEMO_RESET=1` explicitly enables synthetic local/demo mode**; it is omitted by default. Production recovery requires secure out-of-band delivery, not returning the code to the caller.
+
+### `POST /auth/reset`
+
+Request `{ "email": "user@example.com", "code": "...", "newPassword": "..." }`. Rate-limited verification; codes are single-use, time-limited, hashed at rest; successful reset revokes sessions. `code` is not returned unless explicitly enabled for local/demo mode above.
 
 ### `GET /users`
 

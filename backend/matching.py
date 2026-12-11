@@ -147,7 +147,8 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
         else:
             unmet.append("Required size or bedrooms are not satisfied")
 
-    match_score = round((100 * earned / total_weight)) if total_weight else 0
+    # JavaScript Math.round uses half-up; Python round uses banker's rounding.
+    match_score = math.floor((100 * earned / total_weight) + 0.5) if total_weight else 0
     match_score = max(0, min(100, match_score))
     return {
         "propertyId": prop.get("id"),

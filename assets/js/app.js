@@ -76,6 +76,9 @@
     if (!root || !EQ.auth) return;
     var user = EQ.auth.requireAuth();
     if (!user) return;
+    var originalRole = user.role;
+    var originalName = user.name;
+    var originalEmail = user.email;
     if (EQ.api.mode() === 'mock') EQ.db.init();
 
     var body = document.body;
@@ -126,6 +129,13 @@
     }).catch(function () {});
 
     if (window.matchMedia && window.matchMedia('(max-width: 980px)').matches) closeSidebar();
+
+    EQ.auth.refresh().then(function (refreshed) {
+      if (!refreshed) return;
+      if (refreshed.role !== originalRole || refreshed.name !== originalName || refreshed.email !== originalEmail) {
+        if (window.location.reload) window.location.reload();
+      }
+    }).catch(function () { /* rendered cache remains; backend still enforces current permissions */ });
   }
 
   EQ.app = {

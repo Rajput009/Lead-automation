@@ -392,7 +392,9 @@ The route code is inside `create_app()` so each Flask app instance (including th
 
 Collection routes accept `page` (1-based) and `pageSize` (1–5,000). When either is supplied, the response contains `items` and `pagination` (`page`, `pageSize`, `totalItems`, `totalPages`, `hasNext`, `hasPrevious`); `/api/leads` also returns `temperatureCounts`. When both are omitted, the routes preserve their legacy array response. `/api/activities` keeps its prior `limit` parameter (1–1,000) for non-paginated calls.
 
-Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), and `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5). Over-limit requests return `429` and a `Retry-After` header. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms; behind a reverse proxy, only trusted proxy configuration should determine `request.remote_addr`.
+Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS` (default 10), `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS` (default 10), and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` (default 10). Over-limit requests return `429` and a `Retry-After` header. Successful logins aren't counted; failed login attempts are. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms.
+
+Client addresses come from `request.remote_addr`. Set `ESTATEIQ_TRUST_PROXY=1` only when a trusted reverse proxy sanitizes forwarded client IP; then `X-Forwarded-For` / `X-Real-IP` can supply client address. Never trust arbitrary client forwarding headers. The bundled local Node proxy overwrites `X-Forwarded-For` + `X-Real-IP` with `req.socket.remoteAddress`; local `main()` enables trusted proxy handling only for loopback unless `ESTATEIQ_TRUST_PROXY` explicitly overrides it.
 
 ## 8. Scoring functions in `backend/scoring.py`
 

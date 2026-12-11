@@ -13,6 +13,10 @@
     return { id: user.id, name: user.name, email: user.email, role: user.role, phone: user.phone || '', title: user.title || '', token: user.token || null };
   }
 
+  function sessionRemembered() {
+    return EQ.storage.sessionChannel(KEY) === 'ls';
+  }
+
   function sessionExpiry(result, remember) {
     var maxDuration = remember ? MAX_REMEMBERED_MS : MAX_TAB_SESSION_MS;
     var cap = Date.now() + maxDuration;
@@ -55,6 +59,21 @@
         });
       }
       return value.user;
+    },
+
+    refresh: function () {
+      if (EQ.api.mode() !== 'api') return Promise.resolve(EQ.auth.current());
+      var session = EQ.storage.getSession(KEY, null);
+      if (!session || !session.user) return Promise.resolve(null);
+      return EQ.api.getCurrentUser().then(function (result) {
+        var raw = result.user || result;
+        var updated = safeUser(raw);
+        if (!updated || !updated.id) return null;
+        var current = EQ.storage.getSession(KEY, null) || session;
+        updated.token = current.token || session.token || null;
+        EQ.storage.setSession(KEY, Object.assign({}, current, { user: updated }), sessionRemembered());
+        return updated;
+      });
     },
 
     login: function (email, password, rememberMe) {

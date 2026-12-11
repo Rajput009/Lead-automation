@@ -57,17 +57,23 @@ function proxyApi(req, res, requestUrl) {
     if (!HOP_BY_HOP.has(name.toLowerCase())) headers[name] = req.headers[name];
   });
   const forwardedAuth = headers.authorization || headers.Authorization || '';
-  const authLabel = forwardedAuth
-    ? 'Bearer ' + String(forwardedAuth).replace(/^Bearer\s+/i, '').slice(0, 8) + '…'
-    : 'NONE';
+  const authLabel = forwardedAuth ? 'present' : 'NONE';
   const hasSessionCookie = String(headers.cookie || '').includes('estateiq_session=');
-  const xSession = String(headers['x-eq-session'] || '') || 'NONE';
+  const hasXSession = Boolean(String(headers['x-eq-session'] || '').trim());
   const eqParam = requestUrl.searchParams.has('eq_token') ? 'token' : 'NONE';
-  const pathForLog =
-    requestUrl.pathname + requestUrl.search.replace(/eq_token=[^&]*/g, 'eq_token=…');
+  const sensitiveQuery = /((?:eq_token|token|access_token|reset|code|password|newPassword)=)[^&]*/gi;
+  const pathForLog = requestUrl.pathname + requestUrl.search.replace(sensitiveQuery, '$1…');
   console.log(
-    `[proxy] ${req.method} ${pathForLog} auth=${authLabel} xsession=${xSession} cookie=${hasSessionCookie ? 'session' : 'NONE'} eq=${eqParam}`
+    `[proxy] ${req.method} ${pathForLog} auth=${authLabel} xsession=${hasXSession ? 'session' : 'NONE'} cookie=${hasSessionCookie ? 'session' : 'NONE'} eq=${eqParam}`
   );
+
+  // Pass the real peer address; overwrite any client-supplied forwarding value.
+  const remoteAddress = req.socket.remoteAddress || '';
+  if (remoteAddress) {
+    headers['X-Forwarded-For'] = remoteAddress;
+    headers['X-Real-IP'] = remoteAddress;
+  }
+
   headers.host = target.host;
   const upstream = transport.request(target, { method: req.method, headers }, (apiRes) => {
     const responseHeaders = {};

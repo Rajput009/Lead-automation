@@ -51,7 +51,7 @@
   function save(event) {
     event.preventDefault(); var id = val('memberId'); var data = payload(); var password = val('memberPassword'); if (password) data[id ? 'newPassword' : 'password'] = password;
     var operation = id ? EQ.api.updateTeamMember(id, data) : EQ.api.saveTeamMember(data);
-    operation.then(function () { editing = null; U.toast('Team member saved.', 'success'); return reload(); }).catch(function (err) { U.toast(err.message, 'danger'); });
+    operation.then(function () { editing = null; U.toast('Team member saved.', 'success'); return EQ.auth.refresh().then(reload); }).catch(function (err) { U.toast(err.message, 'danger'); });
   }
   function update(id, patch) { EQ.api.updateTeamMember(id, patch).then(reload).catch(function (err) { U.toast(err.message, 'danger'); }); }
   function reload() { return EQ.api.getTeam().then(function (rows) { members = rows; render(); }); }

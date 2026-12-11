@@ -61,6 +61,11 @@
     return d ? d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) : '';
   };
 
+  U.localMonthKey = function (v) {
+    var isoDate = U.toISODate(v);
+    return isoDate ? isoDate.slice(0, 7) : '';
+  };
+
   U.toDateTimeLocal = function (v) {
     var d = U.parseDate(v);
     return d ? U.toISODate(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()) : '';

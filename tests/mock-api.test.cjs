@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const SCRIPTS = [
@@ -32,7 +33,7 @@ function createApp(fetchImplementation, options = {}) {
     removeItem(key) { sessionEntries.delete(String(key)); },
     clear() { sessionEntries.clear(); }
   };
-  const window = { localStorage, sessionStorage: options.disableSessionStorage ? null : sessionStorage, setTimeout, clearTimeout, location: { href: '', replace() {} } };
+  const window = { localStorage, sessionStorage: options.disableSessionStorage ? null : sessionStorage, setTimeout, clearTimeout, location: { href: '', replace() {} }, crypto: webcrypto, TextEncoder };
   window.window = window;
   const context = vm.createContext({
     window,
@@ -46,6 +47,7 @@ function createApp(fetchImplementation, options = {}) {
     Math,
     JSON,
     Promise,
+    TextEncoder,
     Array,
     Number,
     String,
@@ -178,8 +180,10 @@ test('API lead pagination sends filters and parses the server page envelope', as
   }));
   const result = await EQ.api.getLeadsPage({ page: 2, pageSize: 8, temperature: 'Hot', q: 'Chakwal', sort: 'score' });
 
-  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score&eq_token=qa-session-token');
+  assert.equal(requests[0].url, '/api/leads?page=2&pageSize=8&temperature=Hot&q=Chakwal&sort=score');
   assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
+  assert.equal(requests[0].options.headers['X-EstateIQ-Token'], 'qa-session-token');
+  assert.equal(requests[0].url.includes('qa-session-token'), false);
   assert.equal(result.pagination.totalItems, 21);
   assert.equal(result.items[0].id, 'lead_page_2');
   assert.equal(result.temperatureCounts.Hot, 5);
@@ -204,7 +208,7 @@ test('API-mode payment requests send the server idempotency key header', async (
 
   assert.deepEqual(result, { recorded: true });
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, '/api/payments?eq_token=qa-session-token');
+  assert.equal(requests[0].url, '/api/payments');
   assert.equal(requests[0].options.headers['Idempotency-Key'], 'qa-idempotency-key-1');
   assert.equal(requests[0].options.headers.Authorization, 'Bearer qa-session-token');
   assert.deepEqual(JSON.parse(requests[0].options.body), payload);
@@ -626,4 +630,114 @@ test('mock agent scope restricts leads, matches, follow-ups, plans, installments
   const payments = await EQ.api.getPayments(); assert.ok(payments.every(x => planMap[x.planId].agentId === 'u_ayesha'));
   assert.ok((await EQ.api.getActivities({})).every(x => !x.leadId || leads.some(l => l.id === x.leadId) || x.agentId === 'u_ayesha'));
   await EQ.api.getMatches(ownLead.id);
+});
+
+test('shared month keys use browser-local calendar months', () => {
+  const { EQ } = createApp();
+  // Construct a UTC timestamp whose local rendering differs at a month boundary
+  // according to the runtime timezone; compare both pages through one helper.
+  const value = '2026-01-01T00:15:00.000Z';
+  assert.equal(EQ.utils.localMonthKey(value), EQ.utils.toISODate(value).slice(0, 7));
+  assert.equal(EQ.utils.localMonthKey(value).length, 7);
+  assert.equal(EQ.utils.localMonthKey('not-a-date'), '');
+});
+
+test('matching uses half-up rounding shared with live matching', () => {
+  const { EQ } = createApp();
+  const lead = { location: 'Lahore', propertyType: 'Flat', budgetMin: 1, budgetMax: 2 };
+  const prop = { id: 'p1', location: 'Lahore', propertyType: 'Flat', price: 3, status: 'Available' };
+  const match = EQ.matching.scoreProperty(lead, prop);
+  assert.equal(match.matchScore, 63); // raw score 62.5
+});
+
+test('registered mock passwords persist as synthetic hashes across reload', async () => {
+  const original = createApp();
+  const password = 'SyntheticPassword123';
+  const email = 'persisted.reset@example.com';
+  await original.EQ.api.register({ name: 'Persisted Mock User', email, phone: '', password });
+
+  const dbKey = original.EQ.CONFIG.storageKeys.db;
+  const passwordKey = 'estateiq.mock.password-hashes';
+  const persistedPasswords = original.localStorage.getItem(passwordKey);
+  const persistedDb = original.localStorage.getItem(dbKey);
+  assert.ok(persistedPasswords, 'password verifier should persist');
+  assert.equal(persistedPasswords.includes(password), false, 'plaintext password must not persist');
+  assert.ok(persistedDb);
+
+  const reloaded = createApp();
+  reloaded.localStorage.setItem(passwordKey, persistedPasswords);
+  reloaded.localStorage.setItem(dbKey, persistedDb);
+  reloaded.EQ.db.init();
+  const session = await reloaded.EQ.api.login({ email, password });
+  assert.equal(session.user.email, email);
+});
+
+test('mock forgot/reset recovery replaces persisted password and revokes session', async () => {
+  const { EQ } = createApp();
+  const email = 'mock.reset@example.com';
+  const password = 'SyntheticPassword123';
+  await EQ.api.register({ name: 'Mock Reset User', email, phone: '', password });
+  await EQ.auth.login(email, password);
+  const issued = await EQ.api.forgotPassword({ email });
+  assert.ok(issued.devCode);
+  await EQ.api.resetPassword({ email, code: issued.devCode, newPassword: 'ReplacementPassword123' });
+  await assert.rejects(EQ.api.login({ email, password }), /incorrect/i);
+  const loggedIn = await EQ.api.login({ email, password: 'ReplacementPassword123' });
+  assert.equal(loggedIn.user.email, email);
+});
+
+test('mock reschedule sends and applies destination lead + owner', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
+  const first = await EQ.api.saveLead(leadPayload({ name: 'First lead', email: 'first@example.com', phone: '+92 300 1111111' }));
+  const second = await EQ.api.saveLead(leadPayload({ name: 'Second lead', email: 'second@example.com', phone: '+92 300 2222222' }));
+  const reminder = await EQ.api.createFollowup({ leadId: first.id, type: 'Call', dueAt: '2027-01-01T10:00:00Z' });
+  const updated = await EQ.api.updateFollowup(reminder.id, { leadId: second.id, type: 'Meeting', dueAt: '2027-01-02T10:00:00Z', notes: 'Move' });
+  assert.equal(updated.leadId, second.id);
+  assert.equal(updated.agentId, second.agentId);
+  assert.equal(updated.type, 'Meeting');
+});
+
+test('mock Closed Won deletion preserves sold property', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const prop = await EQ.api.saveProperty({ propertyTitle: 'Won flat', location: 'Chakwal City', propertyType: 'Flat', price: 10_000_000, status: 'Available' });
+  const lead = await EQ.api.saveLead(leadPayload({ propertyType: 'Flat', budgetMax: 10_000_000 }));
+  await EQ.api.createDeal({ leadId: lead.id, propertyId: prop.id, agreedPrice: 10_000_000 });
+  await EQ.api.updateLead(lead.id, { status: 'Closed Won' });
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+  await EQ.api.deleteLead(lead.id);
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+});
+
+test('cached admin role is refreshed from current server role', async () => {
+  const requests = [];
+  const fakeFetch = (url, options) => {
+    requests.push({ url, options });
+    return Promise.resolve({
+      ok: true,
+      text: () => Promise.resolve(JSON.stringify({ id: 'u_admin', name: 'Former Admin', email: 'admin@estateiq.com', role: 'agent', phone: '', title: 'Sales Agent' }))
+    });
+  };
+  const { EQ } = createApp(fakeFetch); EQ.CONFIG.apiBaseUrl = '/api';
+  const key = EQ.CONFIG.storageKeys.session;
+  EQ.storage.setSession(key, {
+    user: { id: 'u_admin', name: 'Former Admin', email: 'admin@estateiq.com', role: 'admin', phone: '', title: 'Managing Director' },
+    token: 'role-refresh-token', signedInAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString()
+  }, false);
+  const refreshed = await EQ.auth.refresh();
+  assert.equal(refreshed.role, 'agent');
+  assert.equal(EQ.auth.current().role, 'agent');
+  assert.equal(EQ.storage.getSession(key, null).token, 'role-refresh-token');
+  assert.ok(requests[0].url.endsWith('/api/auth/me'));
+  assert.equal(requests[0].url.includes('role-refresh-token'), false);
+});
+
+test('backup download keeps token out of URL', async () => {
+  const requests = [];
+  const fakeFetch = (url, options) => { requests.push({ url, options }); return Promise.resolve({ ok: true, blob: () => Promise.resolve(new Blob()) }); };
+  const { EQ } = createApp(fakeFetch); EQ.CONFIG.apiBaseUrl = '/api';
+  EQ.storage.setSession(EQ.CONFIG.storageKeys.session, { user: { id: 'u_admin' }, token: 'backup-secret', expiresAt: new Date(Date.now() + 60000).toISOString() }, false);
+  await EQ.api.downloadBackup();
+  assert.equal(requests[0].url, '/api/backup');
+  assert.equal(requests[0].url.includes('backup-secret'), false);
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer backup-secret');
 });

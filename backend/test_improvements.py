@@ -134,6 +134,7 @@ class ImprovementTests(unittest.TestCase):
         admin_backup = self.client.get("/api/backup", headers=self.admin)
         self.assertEqual(admin_backup.status_code, 200)
         self.assertIn("estateiq-backup-", admin_backup.headers.get("Content-Disposition", ""))
+        admin_backup.close()
 
     def test_csv_import_creates_and_skips_duplicates(self) -> None:
         rows = [

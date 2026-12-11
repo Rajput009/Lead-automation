@@ -3,6 +3,7 @@
   'use strict';
   var EQ = window.EQ, U = EQ.utils, host = EQ.app.content(), user = EQ.app.user();
   var page = 1, pageSize = EQ.CONFIG.pageSize;
+  var leadRequestSequence = 0;
   var allLeads = [], users = [];
   var pageResult = { items: [], pagination: { page: 1, pageSize: pageSize, totalItems: 0, totalPages: 1 }, temperatureCounts: { All: 0, Hot: 0, Warm: 0, Cold: 0 } };
   var state = {
@@ -54,13 +55,16 @@
     };
   }
   function loadLeads() {
+    var requestId = ++leadRequestSequence;
     return EQ.api.getLeadsPage(filtersFor(page, pageSize)).then(function (result) {
+      if (requestId !== leadRequestSequence) return result;
       pageResult = result;
       page = result.pagination.page;
       allLeads = result.items;
       render();
       return result;
     }).catch(function (err) {
+      if (requestId !== leadRequestSequence) return null;
       host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Leads could not load', text: err.message }) + '</div>';
       return null;
     });

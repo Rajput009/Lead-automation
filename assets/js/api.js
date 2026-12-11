@@ -25,6 +25,7 @@
   var MOCK_PASSWORDS = {
     u_admin: 'Admin@123', u_ayesha: 'Agent@123', u_hamza: 'Agent@123', u_sara: 'Agent@123', u_usman: 'Agent@123'
   };
+  var MOCK_PASSWORD_RESETS = {};
 
   function publicUser(user) {
     if (!user) return user;
@@ -34,6 +35,54 @@
   function validMockPassword(password, required) {
     if (password == null || password === '') { if (required) throw new Error('Password is required.'); return; }
     if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('Password must be at least 8 characters and no more than 1024 characters.');
+  }
+
+  var MOCK_PASSWORD_STORE_KEY = 'estateiq.mock.password-hashes';
+
+  function readMockPasswordRecords() {
+    try {
+      var raw = window.localStorage.getItem(MOCK_PASSWORD_STORE_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (err) { return {}; }
+  }
+  function writeMockPasswordRecords(records) {
+    try { window.localStorage.setItem(MOCK_PASSWORD_STORE_KEY, JSON.stringify(records)); } catch (err) { /* memory still works */ }
+  }
+  function randomMockSalt() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    return Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+  async function digestMockPassword(salt, password) {
+    var Encoder = window.TextEncoder || (typeof TextEncoder !== 'undefined' ? TextEncoder : null);
+    var text = salt + '\n' + password;
+    if (!window.crypto || !window.crypto.subtle || !Encoder) {
+      // Mock-only fallback. This is persistence, not a production security check.
+      var fnv = 2166136261;
+      for (var i = 0; i < text.length; i++) { fnv ^= text.charCodeAt(i); fnv = Math.imul(fnv, 16777619); }
+      return 'fnv1a-32:' + ('00000000' + (fnv >>> 0).toString(16)).slice(-8);
+    }
+    var bytes = new Encoder().encode(text);
+    var digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    return Array.prototype.map.call(new Uint8Array(digest), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+  async function setMockPassword(userId, password) {
+    MOCK_PASSWORDS[userId] = password;
+    var salt = randomMockSalt();
+    var hash = await digestMockPassword(salt, password);
+    if (!hash) return;
+    var records = readMockPasswordRecords();
+    records[userId] = { salt: salt, hash: hash };
+    writeMockPasswordRecords(records);
+  }
+  async function verifyMockPassword(userId, password) {
+    if (MOCK_PASSWORDS[userId] === password) return true;
+    var record = readMockPasswordRecords()[userId];
+    if (!record || !record.salt || !record.hash) return false;
+    var hash = await digestMockPassword(record.salt, String(password || ''));
+    return !!hash && hash === record.hash;
   }
   function revokeMockUserSessions(userId) {
     var session = EQ.storage.getSession(C.storageKeys.session, null);
@@ -110,11 +159,8 @@
       headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : ':notok');
       Object.keys(requestOptions.headers || {}).forEach(function (name) { headers[name] = requestOptions.headers[name]; });
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + path;
-      if (token) {
-        // Third channel: the URL is the one part of a request that preview
-        // proxies always forward, so the token rides along as a query param.
-        url += (url.indexOf('?') >= 0 ? '&' : '?') + 'eq_token=' + encodeURIComponent(token);
-      }
+      // Keep credentials out of URLs and server/proxy request logs. Session
+      // authentication uses Authorization, X-EstateIQ-Token, and HttpOnly cookie.
       return fetch(url, {
         method: method,
         headers: headers,
@@ -142,7 +188,7 @@
     }
     return new Promise(function (resolve, reject) {
       window.setTimeout(function () {
-        try { resolve(clone(mock())); } catch (err) { reject(err); }
+        Promise.resolve().then(mock).then(function (value) { resolve(clone(value)); }, reject);
       }, Number(C.mockDelayMs) || 0);
     });
   }
@@ -236,17 +282,27 @@
       return request('POST', '/auth/logout', {}, function () { return { success: true }; });
     },
 
+    getCurrentUser: function () {
+      return request('GET', '/auth/me', null, function () {
+        var session = EQ.storage.getSession(C.storageKeys.session, null);
+        var userId = session && session.user && session.user.id;
+        var user = db().users.find(function (x) { return x.id === userId; });
+        if (!user || user.active === false) throw new Error('Your session is invalid or has expired. Please sign in again.');
+        return publicUser(user);
+      });
+    },
+
     login: function (credentials) {
-      return request('POST', '/auth/login', credentials, function () {
+      return request('POST', '/auth/login', credentials, async function () {
         var email = String(credentials.email || '').trim().toLowerCase();
         var user = db().users.find(function (x) { return String(x.email || '').toLowerCase() === email && x.active !== false; });
-        if (!user || MOCK_PASSWORDS[user.id] !== credentials.password) throw new Error('Email or password is incorrect. Try one of the demo accounts below.');
+        if (!user || !(await verifyMockPassword(user.id, credentials.password))) throw new Error('Email or password is incorrect. Try one of the demo accounts below.');
         return { user: publicUser(user), token: null };
       });
     },
 
     register: function (payload) {
-      return request('POST', '/auth/register', payload, function () {
+      return request('POST', '/auth/register', payload, async function () {
         var email = String(payload.email || '').trim().toLowerCase();
         var exists = db().users.some(function (x) { return String(x.email || '').toLowerCase() === email; });
         if (exists) throw new Error('An account with this email already exists.');
@@ -256,8 +312,7 @@
           id: id, name: String(payload.name || '').trim(), email: email, role: 'agent', phone: String(payload.phone || '').trim(), title: 'Sales Agent',
           active: true, createdAt: new Date().toISOString()
         };
-        MOCK_PASSWORDS[id] = payload.password;
-        db().users.push(user); persist(); return { user: publicUser(user), token: null };
+        await setMockPassword(id, payload.password); db().users.push(user); persist(); return { user: publicUser(user), token: null };
       });
     },
 
@@ -322,7 +377,7 @@
           requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),
           financingReadiness: payload.financingReadiness || 'Unknown',
           preferredContactTime: String(payload.preferredContactTime || '').trim(),
-          outcome: payload.outcome || '', lostReason: payload.lostReason || ''
+          outcome: payload.outcome || '', lostReason: payload.status === 'Closed Lost' ? (payload.lostReason || '') : ''
         };
         recalculate(lead);
         db().leads.unshift(lead);
@@ -349,6 +404,7 @@
         if (session && session.role !== 'admin') lead.agentId = session.id;
         lead.budgetMin = Number(lead.budgetMin) || 0;
         lead.budgetMax = Number(lead.budgetMax) || 0;
+        if (lead.status !== 'Closed Lost') lead.lostReason = '';
         lead.updatedAt = new Date().toISOString();
         var statusChanged = payload.status != null && payload.status !== previousStatus;
         var leadDeal = null;
@@ -390,9 +446,11 @@
         var deal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
         if (deal) {
           db().deals = db().deals.filter(function (x) { return x.id !== deal.id; });
-          var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && CONFLICTING_PROPERTY_DEAL_STAGES.indexOf(x.stage || 'Booking') !== -1; });
-          var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
-          if (prop && !otherActive) { prop.status = 'Available'; prop.updatedAt = new Date().toISOString(); }
+          if (deal.stage !== 'Closed Won') {
+            var otherActive = db().deals.some(function (x) { return x.propertyId === deal.propertyId && CONFLICTING_PROPERTY_DEAL_STAGES.indexOf(x.stage || 'Booking') !== -1; });
+            var prop = db().properties.find(function (x) { return x.id === deal.propertyId; });
+            if (prop && prop.status === 'Reserved' && !otherActive) { prop.status = 'Available'; prop.updatedAt = new Date().toISOString(); }
+          }
         }
         db().leads = db().leads.filter(function (x) { return x.id !== id; });
         db().followups = db().followups.filter(function (x) { return x.leadId !== id; });
@@ -524,6 +582,12 @@
         var session = EQ.auth && EQ.auth.current();
         if (session && session.role !== 'admin' && f.agentId !== session.id) throw new Error('Follow-up not found.');
         if (f.status === 'Completed') throw new Error('A completed follow-up cannot be rescheduled.');
+        var requestedLeadId = payload.leadId || f.leadId;
+        var destinationLead = db().leads.find(function (x) { return x.id === requestedLeadId; });
+        if (!destinationLead) throw new Error('Select a valid lead.');
+        if (session && session.role !== 'admin' && destinationLead.agentId !== session.id) throw new Error('Lead not found.');
+        f.leadId = destinationLead.id;
+        f.agentId = destinationLead.agentId;
         if (payload.type) f.type = payload.type;
         if (payload.dueAt) f.dueAt = payload.dueAt;
         if (payload.notes !== undefined) f.notes = String(payload.notes || '').trim();
@@ -812,7 +876,7 @@
     },
 
     saveTeamMember: function (payload) {
-      return request('POST', '/team', payload, function () {
+      return request('POST', '/team', payload, async function () {
         var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
         var name = String(payload.name || '').trim(); if (name.length < 2) throw new Error('Name must contain at least 2 characters.');
         var email = String(payload.email || '').trim().toLowerCase(); if (!validMockEmail(email)) throw new Error('Enter a valid email address.');
@@ -825,13 +889,13 @@
           id: id, name: name, email: email, role: role, phone: String(payload.phone || '').trim(),
           title: String(payload.title || '').trim() || (role === 'admin' ? 'Managing Director' : 'Sales Agent'), active: active, createdAt: new Date().toISOString()
         };
-        MOCK_PASSWORDS[id] = payload.password;
+        await setMockPassword(id, payload.password);
         db().users.push(user); persist(); return publicUser(user);
       });
     },
 
     updateTeamMember: function (id, payload) {
-      return request('PATCH', '/team/' + encodeURIComponent(id), payload, function () {
+      return request('PATCH', '/team/' + encodeURIComponent(id), payload, async function () {
         var session = EQ.auth && EQ.auth.current(); if (!session || session.role !== 'admin') throw new Error('Administrator access is required.');
         var user = db().users.find(function (x) { return x.id === id; }); if (!user) throw new Error('User not found.');
         var name = String(payload.name == null ? user.name : payload.name).trim(); if (name.length < 2) throw new Error('Name must contain at least 2 characters.');
@@ -849,7 +913,7 @@
         user.name = name; user.email = email; user.role = role; user.active = active;
         user.phone = String(payload.phone == null ? (user.phone || '') : payload.phone).trim();
         user.title = String(payload.title == null ? (user.title || '') : payload.title).trim();
-        if (payload.newPassword) MOCK_PASSWORDS[id] = payload.newPassword;
+        if (payload.newPassword) await setMockPassword(id, payload.newPassword);
         if (!active) revokeMockUserSessions(id);
         persist(); return publicUser(user);
       });
@@ -918,14 +982,34 @@
     },
 
     forgotPassword: function (payload) {
-      return request('POST', '/auth/forgot', payload, function () {
-        throw new Error('Password recovery runs in live API mode. In mock mode, use a demo account on the sign-in page.');
+      return request('POST', '/auth/forgot', payload, async function () {
+        var email = String(payload.email || '').trim().toLowerCase();
+        var user = db().users.find(function (x) { return String(x.email || '').toLowerCase() === email && x.active !== false; });
+        var code = randomMockSalt();
+        if (user) {
+          MOCK_PASSWORD_RESETS[user.id] = { code: code, expiresAt: Date.now() + 30 * 60 * 1000 };
+        }
+        return {
+          ok: true,
+          message: 'If that email exists in this workspace, a reset code has been issued.',
+          devCode: user ? code : null
+        };
       });
     },
 
     resetPassword: function (payload) {
-      return request('POST', '/auth/reset', payload, function () {
-        throw new Error('Password recovery runs in live API mode. In mock mode, use a demo account on the sign-in page.');
+      return request('POST', '/auth/reset', payload, async function () {
+        var email = String(payload.email || '').trim().toLowerCase();
+        var code = String(payload.code || '').trim();
+        var user = db().users.find(function (x) { return String(x.email || '').toLowerCase() === email; });
+        var reset = user ? MOCK_PASSWORD_RESETS[user.id] : null;
+        if (!code) throw new Error('Enter the reset code.');
+        validMockPassword(payload.newPassword, true);
+        if (!user || !reset || reset.code !== code || Date.now() >= reset.expiresAt) throw new Error('That reset code is invalid or has expired.');
+        await setMockPassword(user.id, payload.newPassword);
+        delete MOCK_PASSWORD_RESETS[user.id];
+        revokeMockUserSessions(user.id);
+        return { ok: true, message: 'Password updated. Sign in with your new password.' };
       });
     },
 
@@ -938,12 +1022,12 @@
         var channel = payload.channel || 'Call';
         var result = payload.result || 'No Answer';
         var now = new Date().toISOString();
-        var f = {
+        var followup = {
           id: U.uid('fu'), leadId: lead.id, agentId: lead.agentId, type: channel, dueAt: now,
           status: 'Completed', completedAt: now, outcome: result,
           notes: String(payload.notes || '').trim() || channel + ' · ' + result, createdAt: now
         };
-        db().followups.push(f);
+        db().followups.push(followup);
         lead.lastContactAt = now;
         lead.followupsDone = Number(lead.followupsDone || 0) + 1;
         lead.updatedAt = now;
@@ -993,7 +1077,6 @@
       var session = EQ.storage.getSession(C.storageKeys.session, null);
       var token = session && session.token;
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + '/backup';
-      if (token) url += '?eq_token=' + encodeURIComponent(token);
       return fetch(url, {
         headers: token ? { Authorization: 'Bearer ' + token, 'X-EstateIQ-Token': token } : {},
         credentials: 'include'

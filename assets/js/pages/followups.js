@@ -47,7 +47,10 @@
   function render() {
     var keepSearchFocus = document.activeElement && document.activeElement.id === 'followupSearch';
     var searchCursor = keepSearchFocus ? document.activeElement.selectionStart : null;
-    var rows = filterRows(), shown = rows.slice((page - 1) * pageSize, page * pageSize), map = leadMap();
+    var rows = filterRows(), map = leadMap();
+    var totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+    page = Math.min(Math.max(1, page || 1), totalPages);
+    var shown = rows.slice((page - 1) * pageSize, page * pageSize);
     var visible = reminders.filter(function (f) { return map[f.leadId] && (user.role === 'admin' || f.agentId === user.id); });
     var overdue = visible.filter(function (f) { return f.status === 'Pending' && U.followupStatus(f) === 'Overdue'; }).length;
     var today = visible.filter(function (f) { return f.status === 'Pending' && U.isToday(f.dueAt); }).length;
@@ -98,7 +101,7 @@
       var dueAt = document.getElementById('followupDate').value, note = document.getElementById('followupNote').value.trim();
       if (!leadId || !dueAt) return U.toast('Choose a lead and a reminder date.', 'warning');
       var button = document.getElementById('followupSave'); U.setLoading(button, true, 'Saving...');
-      var op = editingId ? EQ.api.updateFollowup(editingId, { type: type, dueAt: new Date(dueAt).toISOString(), notes: note }) : EQ.api.createFollowup({ leadId: leadId, agentId: user.role === 'admin' ? (leadMap()[leadId] || {}).agentId : user.id, type: type, dueAt: new Date(dueAt).toISOString(), notes: note });
+      var op = editingId ? EQ.api.updateFollowup(editingId, { leadId: leadId, type: type, dueAt: new Date(dueAt).toISOString(), notes: note }) : EQ.api.createFollowup({ leadId: leadId, agentId: user.role === 'admin' ? (leadMap()[leadId] || {}).agentId : user.id, type: type, dueAt: new Date(dueAt).toISOString(), notes: note });
       op.then(function () { modal.hide(); U.toast(editingId ? 'Follow-up rescheduled.' : 'Follow-up added to the schedule.', 'success'); reload(); }).catch(function (err) { U.setLoading(button, false); U.toast(err.message, 'danger'); });
     });
     var completeEl = document.getElementById('completeFollowupModal'), completeModal = bootstrap.Modal.getOrCreateInstance(completeEl);

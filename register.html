@@ -1,19 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#102944">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0f172a">
   <meta name="description" content="Create a sales agent workspace account for EstateIQ.">
   <title>Create account · EstateIQ</title>
   <link rel="icon" type="image/svg+xml" href="assets/img/favicon.svg">
   <link rel="stylesheet" href="assets/vendor/bootstrap/bootstrap.min.css"><link rel="stylesheet" href="assets/css/app.css">
-  <link rel="stylesheet" href="assets/css/professional-polish.css">
+  
 </head>
 <body>
   <main class="auth-page">
     <section class="auth-visual" aria-label="EstateIQ product overview">
       <a class="brand-lockup" href="index.html"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg><span class="brand-mark-dot"></span></span><span class="brand-copy"><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></a>
-      <div class="auth-visual-copy"><span class="auth-visual-kicker">✦ Your next chapter starts here</span><h1>A clearer view of every <span>opportunity.</span></h1><p>Bring your contacts, property conversations and follow-ups into one focused workspace. EstateIQ helps you stay one step ahead.</p><div class="auth-mini-stats"><div class="auth-mini-stat"><strong>One</strong><small>SHARED PIPELINE</small></div><div class="auth-mini-stat"><strong>Always</strong><small>FOLLOW-UP READY</small></div><div class="auth-mini-stat"><strong>Insight</strong><small>IN EVERY LEAD</small></div></div></div>
-      <div class="auth-visual-footer"><span>© 2026 EstateIQ Realty</span><span>Built for the way property teams work</span></div>
+      <div class="auth-visual-copy"><span class="auth-visual-kicker">For sales agents</span><h1>Your own leads, <span>clearly ranked.</span></h1><p>Assigned leads, due follow-ups and performance history — scoped to your account and readable the moment you sign in.</p><div class="auth-mock" aria-hidden="true"><div class="auth-mock-head">AGENT ACCOUNTS GET</div><div class="auth-mock-row"><span class="auth-mock-flag cool"></span><span class="auth-mock-name">Assigned leads &amp; contact history</span><span class="auth-mock-meta">Own pipeline</span></div><div class="auth-mock-row"><span class="auth-mock-flag warm"></span><span class="auth-mock-name">Due and overdue reminders</span><span class="auth-mock-meta">Daily list</span></div><div class="auth-mock-row"><span class="auth-mock-flag hot"></span><span class="auth-mock-name">Score, budget and stage at a glance</span><span class="auth-mock-meta">Ranked</span></div></div></div>
+      <div class="auth-visual-footer"><span>© 2026 EstateIQ Realty</span><span>Sample pipeline data</span></div>
     </section>
     <section class="auth-content"><div class="auth-form-wrap">
       <div class="auth-mobile-brand"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg></span><span><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></div>
@@ -25,11 +25,11 @@
         <div class="mb-3"><label class="form-label" for="phone">Phone number <span class="text-muted fw-normal">· optional</span></label><input class="form-control" id="phone" name="phone" type="tel" placeholder="+92 300 1234567" autocomplete="tel"></div>
         <div class="mb-3"><label class="form-label" for="password">Password</label><input class="form-control" id="password" name="password" type="password" placeholder="At least 8 characters" autocomplete="new-password" minlength="8" required><div class="password-strength"><span id="passwordStrength"></span></div><div class="field-help mt-1">Use at least 8 characters and a mix of letters and numbers.</div></div>
         <div class="mb-3"><label class="form-label" for="confirmPassword">Confirm password</label><input class="form-control" id="confirmPassword" name="confirmPassword" type="password" placeholder="Enter your password again" autocomplete="new-password" required></div>
-        <div class="d-flex align-items-start gap-2 mb-3"><input class="form-check-input mt-1" id="terms" type="checkbox" required><label class="form-check-label" for="terms" style="font-size:9px;color:#7e8c9b">I understand that this is an FYP demo account. In live API mode, my account details are sent to the EstateIQ backend; in mock mode, they are stored in this browser.</label></div>
+        <div class="d-flex align-items-start gap-2 mb-3"><input class="form-check-input mt-1" id="terms" type="checkbox" required><label class="form-check-label form-check-legal" for="terms">I understand that this is an evaluation workspace. In live API mode, my account details are sent to the EstateIQ backend; in mock mode, they are stored in this browser.</label></div>
         <button class="btn btn-primary w-100 btn-submit" id="registerSubmit" type="submit">Create sales agent account</button>
       </form>
       <p class="auth-foot">Already have an account? <a href="login.html">Sign in</a></p>
-      <p class="auth-foot" style="margin-top:8px;font-size:8px">New registrations receive the Sales Agent role.</p>
+      <p class="auth-foot auth-foot-note">New registrations receive the Sales Agent role.</p>
     </div></section>
   </main>
   <script src="assets/vendor/bootstrap/bootstrap.bundle.min.js"></script><script src="assets/js/icons.js"></script><script src="assets/js/config.js"></script><script src="assets/js/storage.js"></script><script src="assets/js/utils.js"></script><script src="assets/js/mock-model.js"></script><script src="assets/js/mock-db.js"></script><script src="assets/js/api.js"></script><script src="assets/js/auth.js"></script><script src="assets/js/register.js"></script>

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Reset your EstateIQ account password.">
+  <title>Reset password · EstateIQ</title>
+  <link rel="icon" type="image/svg+xml" href="assets/img/favicon.svg">
+  <link rel="stylesheet" href="assets/vendor/bootstrap/bootstrap.min.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body>
+  <main class="auth-page">
+    <section class="auth-visual" aria-label="EstateIQ product overview">
+      <a class="brand-lockup" href="index.html"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg><span class="brand-mark-dot"></span></span><span class="brand-copy"><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></a>
+      <div class="auth-visual-copy">
+        <span class="auth-visual-kicker">Account recovery</span>
+        <h1>Reset your <span>password.</span></h1>
+        <p>Request a reset code, confirm it with your new password, then sign in again. Codes expire after 30 minutes.</p>
+      </div>
+      <div class="auth-visual-footer"><span>© 2026 EstateIQ Realty</span><span>Sample pipeline data</span></div>
+    </section>
+    <section class="auth-content">
+      <div class="auth-form-wrap">
+        <div class="auth-mobile-brand"><span class="brand-mark"><svg class="bi" viewBox="0 0 16 16" fill="currentColor"><path d="M7.293 1.5a1 1 0 0 1 1.414 0L11 3.793V2.5a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v3.293l2.354 2.353a.5.5 0 0 1-.708.707L8 2.207 1.354 8.853a.5.5 0 1 1-.708-.707z"/><path d="m14 9.293-6-6-6 6V13.5A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5zm-6-.811c1.664-1.673 5.825 1.254 0 5.018-5.825-3.764-1.664-6.691 0-5.018"/></svg></span><span><strong>Estate<span>IQ</span></strong><small>REAL ESTATE INTELLIGENCE</small></span></div>
+        <div class="auth-intro"><h2>Reset password</h2><p id="forgotStepText">Enter your work email and we'll issue a reset code.</p></div>
+        <div class="auth-alert" id="forgotAlert" role="alert"></div>
+        <div class="auth-alert auth-alert-success" id="forgotNotice" role="status" hidden></div>
+        <form class="auth-form" id="forgotForm" novalidate>
+          <div class="mb-3"><label class="form-label" for="forgotEmail">Work email</label><input class="form-control" id="forgotEmail" name="email" type="email" placeholder="you@company.com" autocomplete="username" required></div>
+          <div class="mb-3" id="codeGroup" hidden><label class="form-label" for="forgotCode">Reset code</label><input class="form-control" id="forgotCode" name="code" autocomplete="one-time-code" required><div class="field-help" id="devCodeNote" hidden></div></div>
+          <div class="mb-3" id="passwordGroup" hidden><label class="form-label" for="forgotNewPassword">New password</label><input class="form-control" id="forgotNewPassword" name="newPassword" type="password" minlength="8" autocomplete="new-password" required><div class="field-help">At least 8 characters.</div></div>
+          <button class="btn btn-primary w-100 btn-submit" id="forgotSubmit" type="submit">Send reset code</button>
+        </form>
+        <p class="auth-foot"><a href="login.html">Back to sign in</a></p>
+        <p class="auth-foot auth-foot-note">Evaluation workspace · Seeded accounts are for local testing only.</p>
+      </div>
+    </section>
+  </main>
+  <script src="assets/vendor/bootstrap/bootstrap.bundle.min.js"></script>
+  <script src="assets/js/icons.js"></script><script src="assets/js/config.js"></script><script src="assets/js/storage.js"></script><script src="assets/js/utils.js"></script><script src="assets/js/mock-model.js"></script><script src="assets/js/mock-db.js"></script><script src="assets/js/api.js"></script><script src="assets/js/auth.js"></script><script src="assets/js/forgot.js"></script>
+</body>
+</html>

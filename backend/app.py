@@ -8,11 +8,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from functools import wraps
@@ -27,6 +29,18 @@ from .matching import match_properties
 from .scoring import MODEL_VERSION, features_from_lead, metrics as model_metrics, predict
 from .seed import seed_demo_data
 
+if __name__ == "__main__":
+    # `python -m backend.app` runs this file as __main__, but sibling route
+    # modules do `from .app import ...`, which would execute a SECOND copy of
+    # this module with a divergent ApiError class — error handlers registered
+    # for the first class then miss the siblings' exceptions (401s came back
+    # as 500s). Alias the running module under its real name so every import
+    # resolves to this single instance.
+    sys.modules.setdefault("backend.app", sys.modules[__name__])
+    _parent = sys.modules.get("backend")
+    if _parent is not None:
+        _parent.app = sys.modules[__name__]
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "instance" / "estateiq.sqlite3"
 DEFAULT_SYNTHETIC_CSV = ROOT / "ml" / "data" / "leads_synthetic.csv"
@@ -40,6 +54,7 @@ PURPOSES = {"Buy", "Invest", "Rent"}
 TIMELINES = {"Immediate", "1-3 Months", "3-6 Months", "6+ Months"}
 LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won", "Closed Lost"}
 LEAD_OUTCOMES = {"", "Information Only", "Pending Response", "Interested", "Not Interested", "No Match", "Property Unavailable"}
+LEAD_LOST_REASONS = {"", "Budget", "Chose competitor", "No response", "Location mismatch", "Timing", "Other"}
 FINANCING_READINESS = {"", "Unknown", "Ready / Self-funded", "Financing Required", "Bank Approval Pending", "Bank Approved"}
 PLAN_ELIGIBLE_STATUSES = {"Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won"}
 FOLLOWUP_TYPES = {"Call", "WhatsApp", "Email", "Meeting", "Site Visit"}
@@ -91,6 +106,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS password_resets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS properties (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -136,7 +158,8 @@ CREATE TABLE IF NOT EXISTS leads (
     required_bedrooms INTEGER,
     financing_readiness TEXT NOT NULL DEFAULT 'Unknown',
     preferred_contact_time TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL DEFAULT ''
+    outcome TEXT NOT NULL DEFAULT '',
+    lost_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS followups (
     id TEXT PRIMARY KEY,
@@ -376,6 +399,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         ensure_column(conn, "leads", "financing_readiness", "TEXT NOT NULL DEFAULT 'Unknown'")
         ensure_column(conn, "leads", "preferred_contact_time", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "leads", "outcome", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "leads", "lost_reason", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "followups", "customer_response", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "installment_plans", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
         ensure_column(conn, "installment_plans", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
@@ -645,6 +669,7 @@ def serialize_lead(row: sqlite3.Row) -> dict[str, Any]:
         "financingReadiness": row["financing_readiness"] if "financing_readiness" in row.keys() else "Unknown",
         "preferredContactTime": row["preferred_contact_time"] if "preferred_contact_time" in row.keys() else "",
         "outcome": row["outcome"] if "outcome" in row.keys() else "",
+        "lostReason": row["lost_reason"] if "lost_reason" in row.keys() else "",
     }
 
 
@@ -773,28 +798,58 @@ def lead_matching_response(conn: sqlite3.Connection, lead_id: str, *, limit: int
     return result
 
 
+# HttpOnly mirror of the bearer token, set at login. It lets the browser
+# authenticate automatically even when a proxy/tunnel in front of the app
+# (e.g. the Arena LM preview) strips the Authorization header.
+SESSION_COOKIE_NAME = "estateiq_session"
+
+
 def require_auth(fn: Callable) -> Callable:
+    """Accept ``Authorization: Bearer`` first, then the session cookie."""
+
     @wraps(fn)
     def wrapped(*args: Any, **kwargs: Any):
         header = request.headers.get("Authorization", "")
-        scheme, _, token = header.partition(" ")
-        if scheme.lower() != "bearer" or not token.strip():
+        scheme, _, bearer_token = header.partition(" ")
+        candidates: list[tuple[str, str]] = []
+        if scheme.lower() == "bearer" and bearer_token.strip():
+            candidates.append(("authorization", bearer_token.strip()))
+        x_token = (request.headers.get("X-EstateIQ-Token") or "").strip()
+        if x_token:
+            candidates.append(("x-token", x_token))
+        cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+        if cookie_token:
+            candidates.append(("cookie", cookie_token))
+        query_token = (request.args.get("eq_token") or "").strip()
+        if query_token:
+            candidates.append(("query", query_token))
+        if not candidates:
+            current_app.logger.info("Auth rejected (no bearer): %s %s", request.method, request.path)
             raise ApiError("Authentication required. Sign in and retry.", 401)
-        token_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
         conn = get_db()
         now = iso_datetime()
-        row = conn.execute(
-            """SELECT users.* FROM sessions
-               JOIN users ON users.id=sessions.user_id
-               WHERE sessions.token_hash=? AND sessions.expires_at>? AND users.active=1""",
-            (token_hash, now),
-        ).fetchone()
-        if row is None:
+        for token_source, token in candidates:
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            row = conn.execute(
+                """SELECT users.* FROM sessions
+                   JOIN users ON users.id=sessions.user_id
+                   WHERE sessions.token_hash=? AND sessions.expires_at>? AND users.active=1""",
+                (token_hash, now),
+            ).fetchone()
+            if row is not None:
+                g.current_user = row
+                return fn(*args, **kwargs)
+            # The presented token did not authenticate: drop its row if it is
+            # an expired/revoked leftover, then try the next candidate.
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
             conn.commit()
-            raise ApiError("Your session is invalid or has expired. Please sign in again.", 401)
-        g.current_user = row
-        return fn(*args, **kwargs)
+        current_app.logger.info(
+            "Auth rejected (unknown/expired token; tried %s): %s %s",
+            ", ".join(f"{src}:{tok[:8]}" for src, tok in candidates),
+            request.method,
+            request.path,
+        )
+        raise ApiError("Your session is invalid or has expired. Please sign in again.", 401)
     return wrapped
 
 
@@ -871,7 +926,7 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
     allowed = {
         "name", "email", "phone", "source", "propertyType", "propertyTitle", "location", "budgetMin", "budgetMax",
         "purpose", "timeline", "status", "agentId", "notes", "requiredSize", "requiredBedrooms",
-        "financingReadiness", "preferredContactTime", "outcome",
+        "financingReadiness", "preferredContactTime", "outcome", "lostReason",
     }
     for key in allowed:
         if key in data:
@@ -911,12 +966,14 @@ def build_lead_values(data: dict[str, Any], *, existing: sqlite3.Row | None = No
     financing_readiness = enum_value(merged.get("financingReadiness", "Unknown"), "Financing readiness", FINANCING_READINESS, default="Unknown")
     preferred_contact_time = clean_text(merged.get("preferredContactTime"), "Preferred contact time", max_length=100)
     outcome = enum_value(merged.get("outcome", ""), "Lead outcome", LEAD_OUTCOMES, default="")
+    lost_reason = enum_value(merged.get("lostReason", ""), "Lost reason", LEAD_LOST_REASONS, default="")
     return {
         "name": name, "email": email, "phone": phone, "source": source, "property_type": property_type,
         "property_title": property_title, "location": location, "budget_min": budget_min, "budget_max": budget_max,
         "purpose": purpose, "timeline": timeline, "status": status, "notes": notes, "agent_id": agent_id,
         "required_size": required_size, "required_bedrooms": required_bedrooms,
-        "financing_readiness": financing_readiness, "preferred_contact_time": preferred_contact_time, "outcome": outcome,
+        "financing_readiness": financing_readiness, "preferred_contact_time": preferred_contact_time,
+        "outcome": outcome, "lost_reason": lost_reason,
     }
 
 
@@ -935,8 +992,64 @@ def save_prediction(conn: sqlite3.Connection, lead_id: str, *, now: datetime | N
     return conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
 
 
+def normalize_phone_digits(value: str) -> str:
+    return re.sub(r"\D", "", value or "")
+
+
+def find_duplicate_lead(
+    conn: sqlite3.Connection, values: dict[str, Any], *, exclude_id: str | None = None
+) -> sqlite3.Row | None:
+    """Find an existing lead sharing this email or the last 10 phone digits."""
+    clauses: list[str] = []
+    args: list[Any] = []
+    if values.get("email"):
+        clauses.append("email=? COLLATE NOCASE")
+        args.append(values["email"])
+    digits = normalize_phone_digits(values.get("phone", ""))
+    suffix = digits[-10:] if len(digits) >= 7 else ""
+    if suffix:
+        normalized_phone = (
+            "replace(replace(replace(replace(replace(phone,' ',''),'-',''),'+',''),'(',''),')','')"
+        )
+        clauses.append(f"{normalized_phone} LIKE '%' || ?")
+        args.append(suffix)
+    if not clauses:
+        return None
+    sql = f"SELECT id,name,created_at FROM leads WHERE ({' OR '.join(clauses)})"
+    if exclude_id:
+        sql += " AND id<>?"
+        args.append(exclude_id)
+    sql += " ORDER BY created_at DESC,id DESC LIMIT 1"
+    return conn.execute(sql, args).fetchone()
+
+
+def insert_lead_record(conn: sqlite3.Connection, values: dict[str, Any], assigned: str) -> sqlite3.Row:
+    now = iso_datetime()
+    lead_id = make_id("lead")
+    conn.execute(
+        """INSERT INTO leads
+           (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
+            temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
+            required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome,lost_reason)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (lead_id, values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
+         values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"],
+         "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned, values["notes"], now, now, None, 0,
+         values["required_size"], values["required_bedrooms"], values["financing_readiness"],
+         values["preferred_contact_time"], values["outcome"], values["lost_reason"]),
+    )
+    saved = save_prediction(conn, lead_id)
+    agent = conn.execute("SELECT name FROM users WHERE id=?", (assigned,)).fetchone()
+    record_activity(
+        conn, lead_id, assigned, "lead_created",
+        f"{agent['name'] if agent else 'Someone'} added lead {values['name']}", at=now,
+    )
+    return saved
+
+
 def create_app(config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
+    app.logger.setLevel(logging.INFO)
     app.config.from_mapping(
         DATABASE=os.environ.get("ESTATEIQ_DATABASE", str(DEFAULT_DB_PATH)),
         SYNTHETIC_CSV=os.environ.get("ESTATEIQ_SYNTHETIC_CSV", str(DEFAULT_SYNTHETIC_CSV)),
@@ -947,6 +1060,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         LOGIN_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS", "5")),
         REGISTER_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS", "5")),
         INQUIRY_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS", "10")),
+        FORGOT_RATE_LIMIT_ATTEMPTS=int(os.environ.get("ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS", "10")),
         AUTH_RATE_LIMIT_HASH_SECRET=os.environ.get("ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET", "estateiq-auth-rate-limit-v1"),
         HOT_SCORE_THRESHOLD=70,
         WARM_SCORE_THRESHOLD=40,
@@ -1012,7 +1126,17 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             (hashlib.sha256(token.encode("utf-8")).hexdigest(), user_row["id"], iso_datetime(now), expires_at),
         )
         conn.commit()
-        return jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
+        current_app.logger.info("Login issued token prefix=%s email=%s", token[:8], email)
+        resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            httponly=True,
+            samesite="Lax",
+            max_age=session_ttl_seconds(remember_me),
+            path="/",
+        )
+        return resp
 
     @app.post("/api/auth/register")
     def register():
@@ -1048,16 +1172,121 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             conn.rollback()
             raise ApiError("An account with this email already exists.", 409) from None
         user_row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        return jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at}), 201
+        resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            httponly=True,
+            samesite="Lax",
+            max_age=session_ttl_seconds(True),
+            path="/",
+        )
+        return resp, 201
 
     @app.post("/api/auth/logout")
     @require_auth
     def logout():
         header = request.headers.get("Authorization", "")
-        token = header.partition(" ")[2].strip()
-        get_db().execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(token.encode("utf-8")).hexdigest(),))
+        scheme, _, bearer_token = header.partition(" ")
+        tokens = set()
+        if scheme.lower() == "bearer" and bearer_token.strip():
+            tokens.add(bearer_token.strip())
+        x_token = (request.headers.get("X-EstateIQ-Token") or "").strip()
+        if x_token:
+            tokens.add(x_token)
+        cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+        if cookie_token:
+            tokens.add(cookie_token)
+        query_token = (request.args.get("eq_token") or "").strip()
+        if query_token:
+            tokens.add(query_token)
+        for token in tokens:
+            get_db().execute(
+                "DELETE FROM sessions WHERE token_hash=?",
+                (hashlib.sha256(token.encode("utf-8")).hexdigest(),),
+            )
         get_db().commit()
-        return jsonify({"success": True})
+        resp = jsonify({"success": True})
+        resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    @app.post("/api/auth/forgot")
+    def forgot_password():
+        """Issue a password-reset code. No mailer is configured in this
+        environment, so the code is returned for local/demo use."""
+        enforce_auth_rate_limit("forgot")
+        data = parse_json_object()
+        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
+        conn = get_db()
+        user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+        dev_code = None
+        if user_row is not None and user_row["active"]:
+            token = secrets.token_urlsafe(24)
+            now = utc_now()
+            conn.execute(
+                "DELETE FROM password_resets WHERE user_id=? OR expires_at<=?",
+                (user_row["id"], iso_datetime(now)),
+            )
+            conn.execute(
+                "INSERT INTO password_resets (id,user_id,token_hash,created_at,expires_at) VALUES (?,?,?,?,?)",
+                (
+                    make_id("reset"),
+                    user_row["id"],
+                    hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                    iso_datetime(now),
+                    iso_datetime(now + timedelta(minutes=30)),
+                ),
+            )
+            conn.commit()
+            dev_code = token
+            current_app.logger.info("Password reset code issued email=%s prefix=%s", email, token[:8])
+        return jsonify(
+            {
+                "ok": True,
+                "message": "If that email exists in this workspace, a reset code has been issued.",
+                "devCode": dev_code,
+            }
+        )
+
+    @app.post("/api/auth/reset")
+    def reset_password():
+        data = parse_json_object()
+        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
+        code = str(data.get("code") or "").strip()
+        password = str(data.get("newPassword") or "")
+        if not code:
+            raise ApiError("Enter the reset code.")
+        if len(password) < 8 or len(password) > 1024:
+            raise ApiError("Password must be at least 8 characters and no more than 1024 characters.")
+        conn = get_db()
+        user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+        token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        row = None
+        if user_row is not None:
+            row = conn.execute(
+                "SELECT * FROM password_resets WHERE user_id=? AND token_hash=? AND expires_at>?",
+                (user_row["id"], token_hash, iso_datetime()),
+            ).fetchone()
+        if row is None:
+            raise ApiError("That reset code is invalid or has expired.", 400)
+        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(password), user_row["id"]))
+        conn.execute("DELETE FROM password_resets WHERE user_id=?", (user_row["id"],))
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (user_row["id"],))
+        conn.commit()
+        current_app.logger.info("Password reset completed email=%s", email)
+        return jsonify({"ok": True, "message": "Password updated. Sign in with your new password."})
+
+    @app.get("/api/backup")
+    @require_auth
+    def backup_database():
+        require_admin()
+        from flask import send_file
+
+        db_path = current_app.config["DATABASE"]
+        if not os.path.exists(db_path):
+            raise ApiError("Database file not found.", 404)
+        stamp = utc_now().strftime("%Y%m%d-%H%M%S")
+        return send_file(db_path, as_attachment=True, download_name=f"estateiq-backup-{stamp}.sqlite3")
 
     @app.get("/api/users")
     @require_auth
@@ -1137,6 +1366,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         user = current_user()
         values = build_lead_values(data)
         conn = get_db()
+        if not data.get("allowDuplicate"):
+            duplicate = find_duplicate_lead(conn, values)
+            if duplicate:
+                raise ApiError(
+                    f"A lead with this phone or email already exists: {duplicate['name']} "
+                    f"(added {duplicate['created_at'][:10]}). Open that lead instead, or confirm to create a duplicate.",
+                    409,
+                )
         if user["role"] == "admin":
             assigned = values["agent_id"]
             if not assigned:
@@ -1147,29 +1384,73 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             active_agent(conn, assigned)
         else:
             assigned = user["id"]
-        now = iso_datetime()
-        lead_id = make_id("lead")
         try:
-            conn.execute(
-                """INSERT INTO leads
-                   (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
-                    temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
-                    required_size,required_bedrooms,financing_readiness,preferred_contact_time,outcome)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (lead_id, values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
-                 values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"],
-                 "Cold", 0, 0.0, "[]", MODEL_VERSION, assigned, values["notes"], now, now, None, 0,
-                 values["required_size"], values["required_bedrooms"], values["financing_readiness"],
-                 values["preferred_contact_time"], values["outcome"]),
-            )
-            saved = save_prediction(conn, lead_id)
-            agent = conn.execute("SELECT name FROM users WHERE id=?", (assigned,)).fetchone()
-            record_activity(conn, lead_id, assigned, "lead_created", f"{agent['name'] if agent else 'Someone'} added lead {values['name']}", at=now)
+            saved = insert_lead_record(conn, values, assigned)
             conn.commit()
         except sqlite3.IntegrityError:
             conn.rollback()
             raise ApiError("The lead could not be saved because it conflicts with existing data.", 409) from None
         return jsonify(serialize_lead(saved)), 201
+
+    @app.post("/api/leads/import")
+    @require_auth
+    def import_leads():
+        data = parse_json_object()
+        rows = data.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise ApiError("Provide a rows array to import.", 400)
+        if len(rows) > 500:
+            raise ApiError("Import up to 500 rows at a time.", 400)
+        user = current_user()
+        conn = get_db()
+        created: list[str] = []
+        skipped: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for index, raw in enumerate(rows):
+            if not isinstance(raw, dict):
+                skipped.append({"index": index, "reason": "Row is not an object."})
+                continue
+            try:
+                values = build_lead_values(raw)
+            except ApiError as err:
+                skipped.append({"index": index, "reason": str(err)})
+                continue
+            batch_key = f"{values['email']}|{normalize_phone_digits(values['phone'])[-10:]}"
+            duplicate = find_duplicate_lead(conn, values)
+            if duplicate or batch_key in seen_keys:
+                skipped.append({"index": index, "name": values["name"], "reason": "Duplicate phone or email."})
+                continue
+            if user["role"] == "admin":
+                assigned = values["agent_id"]
+                if not assigned:
+                    row = conn.execute("SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY name LIMIT 1").fetchone()
+                    assigned = row["id"] if row else None
+                if not assigned:
+                    skipped.append({"index": index, "reason": "No active sales agent is available."})
+                    continue
+                try:
+                    active_agent(conn, assigned)
+                except ApiError as err:
+                    skipped.append({"index": index, "reason": str(err)})
+                    continue
+            else:
+                assigned = user["id"]
+            try:
+                saved = insert_lead_record(conn, values, assigned)
+            except sqlite3.IntegrityError:
+                skipped.append({"index": index, "reason": "Conflicts with existing data."})
+                continue
+            created.append(saved["id"])
+            seen_keys.add(batch_key)
+        conn.commit()
+        return jsonify(
+            {
+                "created": created,
+                "skipped": skipped,
+                "imported": len(created),
+                "skippedCount": len(skipped),
+            }
+        ), 201
 
     @app.get("/api/leads/<lead_id>")
     @require_auth
@@ -1187,6 +1468,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             existing = get_visible_lead(conn, lead_id)
             data = parse_json_object()
             values = build_lead_values(data, existing=existing)
+            if not data.get("allowDuplicate"):
+                duplicate = find_duplicate_lead(conn, values, exclude_id=lead_id)
+                if duplicate:
+                    raise ApiError(
+                        f"A lead with this phone or email already exists: {duplicate['name']} "
+                        f"(added {duplicate['created_at'][:10]}). Open that lead instead, or confirm to create a duplicate.",
+                        409,
+                    )
             user = current_user()
             if user["role"] == "admin":
                 assigned = values["agent_id"] or existing["agent_id"]
@@ -1202,11 +1491,11 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             conn.execute(
                 """UPDATE leads SET name=?,email=?,phone=?,source=?,property_type=?,property_title=?,location=?,budget_min=?,budget_max=?,
                    purpose=?,timeline=?,status=?,agent_id=?,notes=?,updated_at=?,
-                   required_size=?,required_bedrooms=?,financing_readiness=?,preferred_contact_time=?,outcome=? WHERE id=?""",
+                   required_size=?,required_bedrooms=?,financing_readiness=?,preferred_contact_time=?,outcome=?,lost_reason=? WHERE id=?""",
                 (values["name"], values["email"], values["phone"], values["source"], values["property_type"], values["property_title"],
                  values["location"], values["budget_min"], values["budget_max"], values["purpose"], values["timeline"], values["status"], assigned, values["notes"], now,
                  values["required_size"], values["required_bedrooms"], values["financing_readiness"], values["preferred_contact_time"],
-                 values["outcome"], lead_id),
+                 values["outcome"], values["lost_reason"], lead_id),
             )
             if existing_deal and status_changed:
                 from .property_routes import DEAL_STAGES, apply_deal_stage
@@ -1274,6 +1563,51 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             conn.rollback()
             raise ApiError("A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.", 409) from None
         return jsonify({"success": True})
+
+    @app.post("/api/leads/<lead_id>/quick-log")
+    @require_auth
+    def quick_log_lead(lead_id: str):
+        """One-tap contact log: records a completed follow-up and touches the lead."""
+        data = parse_json_object()
+        conn = get_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            lead = get_visible_lead(conn, lead_id)
+            channel = enum_value(data.get("channel", "Call"), "Channel", FOLLOWUP_TYPES)
+            result = enum_value(
+                data.get("result"),
+                "Result",
+                {"Interested", "Not Interested", "No Answer", "Left Message", "Callback Scheduled", "Message Sent"},
+            )
+            note = clean_text(data.get("notes"), "Notes", max_length=2000)
+            now = iso_datetime()
+            followup_id = make_id("fu")
+            summary = note or f"{channel} · {result}"
+            conn.execute(
+                """INSERT INTO followups (id,lead_id,agent_id,type,due_at,status,completed_at,outcome,notes,created_at)
+                   VALUES (?,?,?,?,?, 'Completed', ?,?,?,?)""",
+                (followup_id, lead_id, lead["agent_id"], channel, now, now, result, summary, now),
+            )
+            outcome = lead["outcome"]
+            if result == "Interested":
+                outcome = "Interested"
+            elif result == "Not Interested":
+                outcome = "Not Interested"
+            conn.execute(
+                "UPDATE leads SET last_contact_at=?,updated_at=?,followups_done=followups_done+1,outcome=? WHERE id=?",
+                (now, now, outcome, lead_id),
+            )
+            save_prediction(conn, lead_id)
+            record_activity(
+                conn, lead_id, current_user()["id"], "followup_completed",
+                f"{channel} logged · {result} — {lead['name']}", at=now,
+            )
+            saved = conn.execute("SELECT * FROM followups WHERE id=?", (followup_id,)).fetchone()
+            conn.commit()
+        except ApiError:
+            conn.rollback()
+            raise
+        return jsonify(serialize_followup(saved)), 201
 
     @app.post("/api/ml/predict")
     @require_auth

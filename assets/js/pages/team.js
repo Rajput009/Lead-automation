@@ -16,9 +16,29 @@
       '<div class="col-12 form-bottom-actions"><button class="btn btn-light" type="button" id="cancelMember">Cancel</button><button class="btn btn-primary" type="submit">Save member</button></div></form></section>';
   }
   function render() {
-    EQ.app.setHeading('Team management', 'Manage administrators, sales agents and workspace access.', 'Workspace · Admin');
-    EQ.app.setActions('<button class="btn btn-primary" type="button" id="addMember">' + EQ.icon('person-plus-fill') + 'Add team member</button>');
-    host.innerHTML = (editing ? form(editing === true ? {} : editing) : '') + '<section class="card-panel table-card"><div class="table-responsive"><table class="table data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Contact</th><th>Status</th><th></th></tr></thead><tbody>' + members.map(function (m) {
+    EQ.app.setHeading('Team management', 'Admins, agents, roles and access.', 'Team');
+    EQ.app.setActions('<button class="btn btn-outline-primary" type="button" id="backupButton">' + EQ.icon('download') + 'Download backup</button><button class="btn btn-primary" type="button" id="addMember">' + EQ.icon('person-plus-fill') + 'Add team member</button>');
+    var backup = document.getElementById('backupButton');
+    if (backup) backup.addEventListener('click', function () {
+      var btn = this;
+      U.setLoading(btn, true, 'Preparing...');
+      EQ.api.downloadBackup().then(function (blob) {
+        U.setLoading(btn, false);
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = 'estateiq-backup.sqlite3';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+        U.toast('Backup downloaded.', 'success');
+      }).catch(function (err) {
+        U.setLoading(btn, false);
+        U.toast(err.message || 'Backup failed.', 'danger');
+      });
+    });
+    host.innerHTML = (editing ? form(editing === true ? {} : editing) : '') + '<section class="card-panel table-card"><div class="table-responsive"><table class="table data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Contact</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + members.map(function (m) {
       return '<tr><td><strong>' + U.esc(m.name) + '</strong><small class="d-block text-muted">' + U.esc(m.title || '') + '</small></td><td>' + U.esc(m.email) + '</td><td>' + (m.role === 'admin' ? 'Administrator' : 'Sales agent') + '</td><td>' + U.esc(m.phone || '') + '</td><td><span class="pill ' + (m.active === false ? 'pill-gray' : 'pill-green') + '">' + (m.active === false ? 'Inactive' : 'Active') + '</span></td><td><div class="d-flex gap-1"><button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(m.id) + '">Edit</button><button class="btn btn-light btn-sm" type="button" data-toggle="' + U.esc(m.id) + '" data-active="' + (m.active === false ? 'true' : 'false') + '">' + (m.active === false ? 'Activate' : 'Deactivate') + '</button></div></td></tr>';
     }).join('') + '</tbody></table></div></section>';
     var add = document.getElementById('addMember'); if (add) add.addEventListener('click', function () { editing = true; render(); });

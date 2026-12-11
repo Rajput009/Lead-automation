@@ -304,7 +304,7 @@
   U.scoreBar = function (score) {
     var s = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
     var cls = U.tempFromScore(s).toLowerCase();
-    return '<div class="score-cell" title="AI lead score ' + s + '/100">' +
+    return '<div class="score-cell" title="Lead score ' + s + '/100">' +
       '<div class="score-bar"><span class="fill fill-' + cls + '" style="width:' + s + '%"></span></div>' +
       '<span class="score-num">' + s + '</span></div>';
   };
@@ -355,8 +355,10 @@
       container = U.html('<div class="toast-container position-fixed top-0 end-0 p-3" id="toastContainer"></div>');
       document.body.appendChild(container);
     }
+    // Errors interrupt (assertive); routine confirmations wait their turn (polite).
+    var urgent = type === 'danger';
     var el = U.html(
-      '<div class="toast toast-' + type + '" role="alert" aria-live="assertive" aria-atomic="true">' +
+      '<div class="toast toast-' + type + '" role="' + (urgent ? 'alert' : 'status') + '" aria-live="' + (urgent ? 'assertive' : 'polite') + '" aria-atomic="true">' +
         '<div class="toast-body d-flex align-items-start gap-2">' +
           '<span class="toast-icon">' + U.icon(icons[type]) + '</span>' +
           '<div class="flex-grow-1">' +
@@ -488,6 +490,41 @@
    * columns: [{ label, value(row) }]
    */
   U.MAX_EXPORT_ROWS = 5000;
+  /** Minimal RFC-4180 CSV parser: quoted fields, escaped quotes, CRLF. */
+  U.parseCSV = function (text) {
+    var rows = [], row = [], field = '', inQuotes = false;
+    text = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { field += '"'; i++; }
+          else inQuotes = false;
+        } else field += ch;
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(field); field = '';
+      } else if (ch === '\n') {
+        row.push(field); rows.push(row); row = []; field = '';
+      } else if (ch !== '\r') {
+        field += ch;
+      }
+    }
+    if (field.length || row.length) { row.push(field); rows.push(row); }
+    return rows;
+  };
+
+  /** wa.me deep link; Pakistani local numbers are converted to +92 form. */
+  U.whatsappLink = function (phone, text) {
+    var digits = String(phone == null ? '' : phone).replace(/\D/g, '');
+    if (digits.length === 10) digits = '92' + digits;
+    else if (digits.length > 10 && digits.charAt(0) === '0') digits = '92' + digits.slice(1);
+    var url = 'https://wa.me/' + digits;
+    if (text) url += '?text=' + encodeURIComponent(text);
+    return url;
+  };
+
   U.exportCSV = function (filename, columns, rows) {
     rows = Array.isArray(rows) ? rows : [];
     var totalRows = rows.length;

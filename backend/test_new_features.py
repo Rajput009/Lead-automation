@@ -87,6 +87,8 @@ class NewFeatureIntegrationTests(unittest.TestCase):
     def _auth(self, email: str, password: str) -> dict[str, str]:
         response = self.client.post("/api/auth/login", json={"email": email, "password": password})
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        # Drop the HttpOnly login cookie so header-less requests stay unauthenticated.
+        self.client.delete_cookie("estateiq_session", path="/")
         return {"Authorization": "Bearer " + response.get_json()["token"]}
 
     def _property_payload(self, **overrides):

@@ -52,7 +52,7 @@
   }
 
   function render() {
-    EQ.app.setHeading('Property inventory', 'Available, reserved and sold properties used for matching.', 'CRM · Property');
+    EQ.app.setHeading('Property inventory', 'Available, reserved and sold properties used for matching.', 'Properties');
     EQ.app.setActions(isAdmin ? '<button class="btn btn-primary" type="button" id="addProperty">' + EQ.icon('plus-lg') + 'Add property</button>' : '');
     var filtered = properties.filter(function (p) {
       if (filters.status && p.status !== filters.status) return false;
@@ -61,10 +61,27 @@
       return !q || [propTitle(p), p.location, p.propertyType, propFeatures(p)].join(' ').toLowerCase().indexOf(q) !== -1;
     });
     var available = properties.filter(function (p) { return p.status === 'Available'; }).length;
+    // Capture focus, caret, and any open form values before the re-render replaces the DOM.
+    var active = document.activeElement;
+    var focusedId = active && active.id ? active.id : null;
+    var caret = null;
+    if (focusedId && typeof active.selectionStart === 'number') {
+      try { caret = active.selectionStart; } catch (err) { caret = null; }
+    }
+    var formValues = null;
+    var openForm = document.getElementById('propertyForm');
+    if (openForm) {
+      formValues = {};
+      Array.prototype.forEach.call(openForm.elements, function (field) {
+        if (field.id && field.type !== 'submit' && field.type !== 'button') {
+          formValues[field.id] = field.type === 'checkbox' ? field.checked : field.value;
+        }
+      });
+    }
     host.innerHTML = (editing ? form(editing === true ? {} : editing) : '') +
       '<div class="metric-grid mb-16"><article class="metric-card"><div class="metric-label">Total properties</div><div class="metric-value">' + properties.length + '</div></article><article class="metric-card"><div class="metric-label">Available</div><div class="metric-value">' + available + '</div></article><article class="metric-card"><div class="metric-label">Reserved</div><div class="metric-value">' + properties.filter(function (p) { return p.status === 'Reserved'; }).length + '</div></article><article class="metric-card"><div class="metric-label">Sold</div><div class="metric-value">' + properties.filter(function (p) { return p.status === 'Sold'; }).length + '</div></article></div>' +
       '<section class="card-panel table-card"><div class="filter-row"><div class="filter-search"><span>' + EQ.icon('search') + '</span><input class="form-control" id="propertySearch" type="search" placeholder="Search property, location, feature…" value="' + U.esc(filters.q) + '"></div><select class="form-select" id="propertyStatusFilter" aria-label="Filter availability">' + options(EQ.CONFIG.options.propertyStatuses, filters.status, 'All statuses') + '</select><select class="form-select" id="propertyTypeFilter" aria-label="Filter property type">' + options(EQ.CONFIG.options.propertyTypes, filters.propertyType, 'All types') + '</select></div>' +
-      '<div class="table-responsive"><table class="table data-table"><thead><tr><th>Property</th><th>Location</th><th>Price</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>' + (filtered.length ? filtered.map(row).join('') : '<tr><td colspan="6"><div class="empty-state"><h6>No matching properties</h6><p>Add inventory or clear the filters.</p></div></td></tr>') + '</tbody></table></div></section>';
+      '<div class="table-responsive"><table class="table data-table"><thead><tr><th>Property</th><th>Location</th><th>Price</th><th>Size</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + (filtered.length ? filtered.map(row).join('') : '<tr><td colspan="6"><div class="empty-state"><h6>No matching properties</h6><p>Add inventory or clear the filters.</p></div></td></tr>') + '</tbody></table></div></section>';
 
     var add = document.getElementById('addProperty'); if (add) add.addEventListener('click', function () { editing = true; render(); });
     var cancel = document.getElementById('cancelProperty'); if (cancel) cancel.addEventListener('click', function () { editing = null; render(); });
@@ -75,8 +92,24 @@
     document.getElementById('propertyTypeFilter').addEventListener('change', function () { filters.propertyType = val('propertyTypeFilter'); render(); });
     U.qsa('[data-edit]', host).forEach(function (button) { button.addEventListener('click', function () { editing = properties.find(function (x) { return x.id === button.dataset.edit; }) || true; render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }); });
     U.qsa('[data-delete]', host).forEach(function (button) { button.addEventListener('click', function () { remove(button.dataset.delete); }); });
-    // Preserve focus after a full render where possible.
-    if (document.activeElement && document.activeElement.id === 'propertySearch') { /* rendering on debounce replaces input; restore below */ }
+    // Restore what the re-render replaced: open form values first, then focus + caret.
+    if (formValues) {
+      Object.keys(formValues).forEach(function (id) {
+        var field = document.getElementById(id);
+        if (!field) return;
+        if (field.type === 'checkbox') field.checked = formValues[id];
+        else field.value = formValues[id];
+      });
+    }
+    if (focusedId) {
+      var focused = document.getElementById(focusedId);
+      if (focused && typeof focused.focus === 'function') {
+        focused.focus();
+        if (caret != null && typeof focused.setSelectionRange === 'function') {
+          try { focused.setSelectionRange(caret, caret); } catch (err) { /* input type without caret support */ }
+        }
+      }
+    }
   }
 
   function save() {

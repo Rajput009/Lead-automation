@@ -222,6 +222,12 @@ npm run data:synthetic
 
 The CSV is generated from a synthetic rule-based process and is suitable only for development/testing. It is not representative of a real property market and must not be used for business decisions or predictive-performance claims.
 
-## Deployment caveat
+## Deployment & HTTPS
 
-This is an FYP prototype. Flask's built-in server and the included Node static/proxy server are for local development, not public production deployment. Production needs a supported WSGI server, HTTPS, secrets/session controls, backups, rate limiting and a deployment review. Replace `backend/scoring.py` with the approved trained model and verified held-out metrics before presenting production AI claims.
+This is an evaluation build. Flask's built-in server and the included Node static/proxy server are for local development, not public production deployment. Before any public deployment:
+
+- **Serve behind a production WSGI server** (gunicorn or uWSGI) with a TLS-terminating reverse proxy; terminate HTTPS there and mark session cookies `Secure`.
+- **Rotate secrets and limits:** set a unique `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET`, keep `ESTATEIQ_LOGIN/REGISTER_RATE_LIMIT_ATTEMPTS` at sensible values (the local preview raises them for convenience), and replace or remove the seeded demo accounts.
+- **Back up the database regularly:** admin users can download a consistent copy from Team management → *Download backup* (`GET /api/backup`), or copy `backend/instance/estateiq.sqlite3` while the app is stopped. Store copies off-host.
+- **Password recovery:** `POST /api/auth/forgot` returns a `devCode` because no mailer is configured; wire it to your transactional email provider before production and remove `devCode` from the response.
+- **Model claims:** replace `backend/scoring.py` with the approved trained model and verified held-out metrics before presenting production AI claims.

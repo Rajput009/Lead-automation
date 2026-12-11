@@ -9,7 +9,7 @@
 
   EQ.CONFIG = {
     appName: 'EstateIQ',
-    tagline: 'AI-powered Real Estate Analytics & CRM',
+    tagline: 'Real Estate Analytics & CRM',
     version: '1.0.0',
 
     // Same-origin Flask API path. The Node dev server forwards /api/* server-side
@@ -47,6 +47,7 @@
       timelines: ['Immediate', '1-3 Months', '3-6 Months', '6+ Months'],
       statuses: ['New', 'Contacted', 'Qualified', 'Site Visit', 'Negotiation', 'Booking', 'Closed Won', 'Closed Lost'],
       leadOutcomes: ['Information Only', 'Pending Response', 'Interested', 'Not Interested', 'No Match', 'Property Unavailable'],
+      lostReasons: ['Budget', 'Chose competitor', 'No response', 'Location mismatch', 'Timing', 'Other'],
       financingReadiness: ['Unknown', 'Ready / Self-funded', 'Financing Required', 'Bank Approval Pending', 'Bank Approved'],
       propertyStatuses: ['Available', 'Reserved', 'Sold'],
       propertySizeUnits: ['sqft', 'sqm', 'marla', 'kanal', 'acre'],

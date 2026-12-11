@@ -180,6 +180,10 @@ Property fields: `id`, `propertyTitle`, `location`, `propertyType`, `purpose`, `
 
 Lead requirements added: `requiredSize`, `requiredBedrooms`, `financingReadiness`, `preferredContactTime`, `outcome`. `outcome` can be `Information Only`, `Pending Response`, `Interested`, `Not Interested`, `No Match`, `Property Unavailable`, or blank. Pipeline `Booking` is also supported.
 
+### `GET /matching-summary`
+
+Dashboard aggregation for up to 50 visible leads. Returns `exact_match`, `alternatives`, `no_match`, `error` counts in **one request + one transaction**. Available inventory is read once + shared; agent scope applies; `property_matches` snapshots are preserved. No model change.
+
 ### `GET /leads/{leadId}/matches`, `POST /leads/{leadId}/matches/refresh`
 
 Returns `status` (`exact_match`, `alternatives`, or `no_match`), `items`, `alternatives`, `matches`, `message`. Optional `limit` 1–50. Only `Available` properties are considered. Ranking uses `matchScore` (0–100), separate from AI conversion `score`. Components: location 30 + budget 30 + type 20 + optional size/bedrooms 20, renormalized when size requirements are absent. `matchingReasons`, `unmetRequirements`, `matchType`, `property`, `propertyTitle`, and `propertyId`. Results are persisted in `property_matches`. The existing trained conversion model is unchanged. `Flat` and `Apartment` are distinct matching types; real zero prices are valid; invalid, negative, missing, or non-finite prices cannot earn budget points. A rendered request failure uses client-side `matching.status='error'`, `Matching unavailable`, rather than `no_match`. For conversion scoring only, existing `Flat` leads explicitly map to the trained `Apartment` category; no retraining occurs. Purpose is not currently a matching weight; unit conversion is not inferred.

@@ -538,6 +538,21 @@
       });
     },
 
+    getMatchingSummary: function () {
+      return request('GET', '/matching-summary', null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        var scoped = db().leads.slice();
+        if (session && session.role !== 'admin') scoped = scoped.filter(function (lead) { return lead.agentId === session.id; });
+        var counts = { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
+        scoped.slice(0, 50).forEach(function (lead) {
+          var result;
+          try { result = EQ.matching.matchProperties(lead, db().properties, 1); } catch (err) { result = { status: 'error' }; }
+          var key = result.status || 'error'; counts[key] = (counts[key] || 0) + 1;
+        });
+        return counts;
+      });
+    },
+
     getMatches: function (leadId, limit) {
       var query = limit ? '?limit=' + encodeURIComponent(limit) : '';
       return request('GET', '/leads/' + encodeURIComponent(leadId) + '/matches' + query, null, function () {

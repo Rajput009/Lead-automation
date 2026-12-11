@@ -227,6 +227,42 @@ class ReportedBugRegressionTests(unittest.TestCase):
         self.assertEqual(body["agentId"], second["agentId"])
 
 
+    def test_matching_summary_batches_counts_and_preserves_agent_scope(self) -> None:
+        app = self.make_app()
+        client = app.test_client()
+        admin = self.auth(client)
+        initial = sum(client.get("/api/matching-summary", headers=admin).get_json().values())
+
+        prop_response = client.post(
+            "/api/properties",
+            json={
+                "propertyTitle": "Summary Flat",
+                "location": "Chakwal City",
+                "propertyType": "Flat",
+                "purpose": "Buy",
+                "price": 1_000_000,
+                "size": 1000,
+                "bedrooms": 2,
+                "features": [],
+                "status": "Available",
+            },
+            headers=admin,
+        )
+        self.assertEqual(prop_response.status_code, 201, prop_response.get_data(as_text=True))
+        lead = client.post(
+            "/api/leads",
+            json={**self.lead_payload(name="Summary Lead", email="summary@example.com"), "propertyType": "Flat", "location": "Chakwal City", "agentId": "u_ayesha"},
+            headers=admin,
+        ).get_json()
+        self.assertTrue(lead)
+        summary = client.get("/api/matching-summary", headers=admin).get_json()
+        self.assertEqual(sum(summary.values()), min(50, initial + 1))
+
+        agent = self.auth(client, email="ayesha@estateiq.com", password="Agent@123")
+        own_summary = client.get("/api/matching-summary", headers=agent).get_json()
+        self.assertGreaterEqual(sum(own_summary.values()), 1)
+
+
 class MatchingRoundingRegressionTests(unittest.TestCase):
     def test_half_scores_round_half_up_like_mock_mode(self) -> None:
         lead = {"location": "Lahore", "propertyType": "Flat", "budgetMin": 1, "budgetMax": 2}

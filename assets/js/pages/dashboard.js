@@ -37,13 +37,9 @@
   }
   function matchingCountsFor(leads) {
     var visibleLeads = (isAdmin ? leads : leads.filter(function (l) { return l.agentId === user.id; })).slice(0, 50);
-    return Promise.all(visibleLeads.map(function (lead) {
-      return EQ.api.getMatches(lead.id, 1).catch(function () { return { status: 'error' }; });
-    })).then(function (results) {
-      var counts = { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
-      results.forEach(function (result) { var key = result.status || 'error'; counts[key] = (counts[key] || 0) + 1; });
-      return counts;
-    });
+    var counts = { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
+    if (!visibleLeads.length) return Promise.resolve(counts);
+    return EQ.api.getMatchingSummary().catch(function () { counts.error = visibleLeads.length; return counts; });
   }
 
   function renderTeam(users, leads) {

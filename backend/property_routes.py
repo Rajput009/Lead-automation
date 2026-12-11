@@ -6,6 +6,7 @@ from typing import Any
 
 from flask import Flask, jsonify, request
 
+from .matching import match_properties
 from .scoring import ModelUnavailableError
 
 LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won", "Closed Lost"}
@@ -190,6 +191,44 @@ def register_property_routes(app: Flask) -> None:
             conn.rollback()
             raise ApiError("The property is linked to another record and cannot be deleted.", 409) from None
         return jsonify({"success": True})
+
+    @app.get("/api/matching-summary")
+    @require_auth
+    def matching_summary():
+        from .app import persist_property_matches, serialize_lead, serialize_property
+
+        conn = get_db()
+        user = current_user()
+        counts = {"exact_match": 0, "alternatives": 0, "no_match": 0, "error": 0}
+        scope = "" if user["role"] == "admin" else " WHERE agent_id=?"
+        scope_args = [] if user["role"] == "admin" else [user["id"]]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            lead_rows = conn.execute(
+                f"SELECT * FROM leads{scope} ORDER BY created_at DESC,id DESC LIMIT 50",
+                scope_args,
+            ).fetchall()
+            if not lead_rows:
+                conn.commit()
+                return jsonify(counts)
+
+            property_rows = conn.execute(
+                "SELECT * FROM properties WHERE status='Available' ORDER BY title COLLATE NOCASE"
+            ).fetchall()
+            properties = [serialize_property(row) for row in property_rows]
+            for lead in lead_rows:
+                result = match_properties(serialize_lead(lead), properties, limit=1)
+                status = result.get("status") or "error"
+                counts[status] = counts.get(status, 0) + 1
+                persist_property_matches(conn, lead["id"], result)
+            conn.commit()
+        except ApiError:
+            conn.rollback()
+            raise
+        except sqlite3.Error:
+            conn.rollback()
+            raise
+        return jsonify(counts)
 
     @app.get("/api/leads/<lead_id>/matches")
     @require_auth

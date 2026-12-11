@@ -638,6 +638,15 @@ test('mock Flat matching, real zero price, and relative image path are preserved
   assert.equal(saved.imageUrl, '/assets/img/prop-house.jpg');
 });
 
+test('mock matching summary aggregates up to 50 in one scoped request', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const summary = await EQ.api.getMatchingSummary();
+  const keys = ['exact_match', 'alternatives', 'no_match', 'error'];
+  assert.deepEqual(Object.keys(summary).sort(), keys.slice().sort());
+  keys.forEach(key => assert.ok(Number.isInteger(summary[key]) && summary[key] >= 0));
+  assert.equal(Object.values(summary).reduce((sum, value) => sum + value, 0), Math.min(50, EQ.db.get().leads.length));
+});
+
 test('mock agent scope restricts leads, matches, follow-ups, plans, installments, payments and activities', async () => {
   const { EQ } = createApp(); await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
   const leads = await EQ.api.getLeads({}); assert.ok(leads.length > 0); assert.ok(leads.every(x => x.agentId === 'u_ayesha'));

@@ -26,7 +26,7 @@ from flask import Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .matching import match_properties
-from .scoring import MODEL_VERSION, features_from_lead, metrics as model_metrics, predict
+from .scoring import MODEL_VERSION, ModelUnavailableError, features_from_lead, metrics as model_metrics, predict
 from .seed import seed_demo_data
 
 if __name__ == "__main__":
@@ -1070,6 +1070,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     if config:
         app.config.update(config)
     app.teardown_appcontext(close_db)
+
+    @app.errorhandler(ModelUnavailableError)
+    def handle_model_unavailable(error: ModelUnavailableError):
+        return jsonify({"message": str(error), "code": "model_unavailable"}), 503
 
     @app.errorhandler(ApiError)
     def handle_api_error(error: ApiError):

@@ -224,11 +224,11 @@
         purpose: pickWeighted(PURPOSE_WEIGHTS),
         timeline: timeline,
         status: status,
-        temperature: 'Cold',
-        score: 0,
-        probability: 0,
+        temperature: null,
+        score: null,
+        probability: null,
         factors: [],
-        modelVersion: EQ.mockModel ? EQ.mockModel.version : 'mock-1.0',
+        modelVersion: null,
         agentId: agentId,
         notes: pick(LEAD_NOTES),
         createdAt: iso(createdAt),
@@ -242,13 +242,6 @@
         outcome: status === 'Closed Won' ? 'Interested' : status === 'Closed Lost' ? 'Not Interested' : ''
       };
 
-      if (EQ.mockModel) {
-        var prediction = EQ.mockModel.predict(EQ.mockModel.featuresFromLead(lead));
-        lead.score = prediction.score;
-        lead.probability = prediction.probability;
-        lead.temperature = prediction.temperature;
-        lead.factors = prediction.factors;
-      }
       leads.push(lead);
 
       var agent = users.find(function (u) { return u.id === agentId; });
@@ -367,7 +360,7 @@
     activities.sort(function (a, b) { return new Date(b.at) - new Date(a.at); });
 
     var model = {
-      version: EQ.mockModel ? EQ.mockModel.version : 'mock-1.0',
+      version: 'mock-sample-only',
       algorithm: 'Random Forest',
       trainedAt: iso(addDays(now, -6)),
       trainingRows: 1600,
@@ -424,6 +417,14 @@
       var sanitized = false;
       (data.users || []).forEach(function (u) {
         if (Object.prototype.hasOwnProperty.call(u, 'password')) { delete u.password; sanitized = true; }
+      });
+      (data.leads || []).forEach(function (lead) {
+        if (lead.score != null || lead.probability != null || lead.temperature != null || lead.modelVersion != null || (lead.factors || []).length) sanitized = true;
+        lead.score = null;
+        lead.probability = null;
+        lead.temperature = null;
+        lead.factors = [];
+        lead.modelVersion = null;
       });
       if (!fresh || sanitized) save();
       EQ.db.data = data;

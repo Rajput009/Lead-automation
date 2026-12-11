@@ -37,7 +37,7 @@ The following manual integration results predate the current remediation pass an
 - Flask health/login/token flow worked through the same-origin proxy; unauthenticated protected calls were rejected.
 - Chromium admin and agent checks covered eight CRM views at 390 px and 1440 px: **32 role/view/viewport combinations passed**, with no page errors, failed API responses, or horizontal overflow.
 - Live creation of a lead, follow-up, installment plan, and partial payment worked. The test used synthetic data and was cleaned up at the time. Current automated tests now enforce the financial-history deletion guard.
-- Analytics renders **Evaluated model** metrics when `evaluated` is true, falls back to `baseline-rules-v1` **Baseline only** otherwise, marks mock data as sample-only, displays unavailable metrics as dashes, and does not claim unevaluated model performance.
+- Analytics renders **Evaluated model** metrics when `evaluated` is true, marks mock data as sample-only, displays unavailable metrics as dashes, and does not claim unevaluated model performance. Scoring itself now fails closed when no trained model is loaded.
 
 ## Earlier mock-mode responsive review
 
@@ -48,7 +48,7 @@ The following manual integration results predate the current remediation pass an
 
 ## Not yet verified
 
-- Real-world model accuracy is not established; the bundled `ml-ensemble-v1.0` metrics are held-out results on **synthetic** data, not evidence of real-market performance. The `baseline-rules-v1` scorer is a transparent fallback.
+- Real-world model accuracy is not established; the bundled `ml-ensemble-v1.0` metrics are held-out results on **synthetic** data, not evidence of real-market performance. Scoring requires the trained artifact; no hand-written fallback is used.
 - The server-paginated lead pipeline, remember-me UI, and updated payment/reassignment workflows have not had a new post-change full browser/Chromium pass; current fix-specific coverage is automated regression testing.
 - Cross-browser testing, a physical-device/touch review, and a screen-reader/accessibility audit remain outstanding.
 - This local FYP prototype has not had a production deployment, backup, or load review. Do not expose the Flask/Node development servers as production services or use real client/payment records.

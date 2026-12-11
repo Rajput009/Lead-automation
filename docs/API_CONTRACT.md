@@ -1,6 +1,6 @@
 # EstateIQ API contract and backend
 
-The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and the transparent non-ML scoring fallback are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
+The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and trained-model-only scoring are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
 
 ## Request and response conventions
 
@@ -112,7 +112,7 @@ The lead shape used by the UI:
 }
 ```
 
-The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` saves the lead, calls the retained `ml-ensemble-v1.0` scorer when its artifact loads, and returns the persisted lead with its prediction; transparent `baseline-rules-v1` is only the documented fallback. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
 
 ### `POST /ml/predict`
 
@@ -139,12 +139,12 @@ Expected response:
   "probability": 0.56,
   "score": 56,
   "temperature": "Warm",
-  "factors": [{ "label": "Timeline", "value": "1-3 Months", "impact": 0.75 }],
-  "modelVersion": "rf-v1.0"
+  "factors": [],
+  "modelVersion": "ml-ensemble-v1.0"
 }
 ```
 
-Temperature thresholds in the current UI are Hot ≥ 70, Warm ≥ 40, otherwise Cold. Keep them configurable and aligned with the agreed model/business rules.
+The probability and 0–100 score come from the trained model artifact. `factors` is empty unless model-faithful explanations are implemented. Temperature is a UI band derived from the model score (Hot ≥ 70, Warm ≥ 40, otherwise Cold). If the artifact is unavailable or inference fails, this endpoint returns HTTP 503 with `code: "model_unavailable"`; it never substitutes a hand-written score. Mock mode does not generate scores.
 
 ## Follow-ups and activities
 

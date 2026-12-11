@@ -1,9 +1,8 @@
-"""Lead conversion scoring for EstateIQ.
+"""Model-only lead conversion scoring for EstateIQ.
 
-Loads the trained scikit-learn model artifact from ``ml/artifacts/lead_scoring_model.joblib``
-and held-out evaluation metrics from ``ml/artifacts/model_metrics.json`` when present.
-Falls back transparently to the deterministic ``baseline-rules-v1`` scorer if no
-trained artifact is available or when ``ESTATEIQ_USE_BASELINE=1`` is set.
+The trained scikit-learn artifact is the sole scoring authority. If it is
+missing, corrupt, or fails during inference, predictions fail closed; no
+hand-written scoring fallback is used.
 """
 from __future__ import annotations
 
@@ -14,9 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-BASELINE_MODEL_VERSION = "baseline-rules-v1"
-BASELINE_ALGORITHM = "Deterministic rules baseline (not trained ML)"
-
+MODEL_UNAVAILABLE_VERSION = "model-unavailable"
 _ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_MODEL_PATH = _ROOT / "ml" / "artifacts" / "lead_scoring_model.joblib"
 _DEFAULT_METRICS_PATH = _ROOT / "ml" / "artifacts" / "model_metrics.json"
@@ -24,35 +21,12 @@ _DEFAULT_METRICS_PATH = _ROOT / "ml" / "artifacts" / "model_metrics.json"
 _MODEL_CACHE: dict[str, Any] = {"path": None, "mtime": None, "bundle": None}
 _METRICS_CACHE: dict[str, Any] = {"path": None, "mtime": None, "data": None}
 
-_WEIGHTS: dict[str, Any] = {
-    "bias": -2.1,
-    "timeline": {"Immediate": 1.25, "1-3 Months": 0.75, "3-6 Months": 0.1, "6+ Months": -0.6},
-    "source": {
-        "Referral": 0.95,
-        "Walk-in": 0.7,
-        "Property Portal": 0.45,
-        "Website": 0.3,
-        "Social Media": 0.0,
-        "Billboard": -0.2,
-        "Cold Call": -0.55,
-    },
-    "purpose": {"Invest": 0.35, "Buy": 0.15, "Rent": -0.1},
-    "propertyType": {"Commercial": 0.3, "Villa": 0.15, "Plot": 0.1, "House": 0.0, "Apartment": -0.1},
-    "budget": {"min": 5_000_000, "max": 100_000_000, "low": -0.3, "high": 0.6},
-    "email": 0.25,
-    "phone": 0.35,
-    "perFollowup": 0.18,
-    "maxFollowups": 5,
-}
 
-
-def _use_baseline_only() -> bool:
-    return os.environ.get("ESTATEIQ_USE_BASELINE", "").strip() in {"1", "true", "True", "yes"}
+class ModelUnavailableError(RuntimeError):
+    """Raised when the configured trained model cannot produce a prediction."""
 
 
 def _load_model_bundle() -> dict[str, Any] | None:
-    if _use_baseline_only():
-        return None
     model_path = Path(os.environ.get("ESTATEIQ_MODEL_PATH", str(_DEFAULT_MODEL_PATH)))
     if not model_path.exists():
         return None
@@ -63,6 +37,8 @@ def _load_model_bundle() -> dict[str, Any] | None:
         import joblib
 
         bundle = joblib.load(model_path)
+        if not isinstance(bundle, dict) or bundle.get("pipeline") is None:
+            return None
         _MODEL_CACHE.update({"path": str(model_path), "mtime": mtime, "bundle": bundle})
         return bundle
     except Exception:
@@ -70,8 +46,6 @@ def _load_model_bundle() -> dict[str, Any] | None:
 
 
 def _load_metrics_json() -> dict[str, Any] | None:
-    if _use_baseline_only():
-        return None
     metrics_path = Path(os.environ.get("ESTATEIQ_METRICS_PATH", str(_DEFAULT_METRICS_PATH)))
     if not metrics_path.exists():
         return None
@@ -80,6 +54,8 @@ def _load_metrics_json() -> dict[str, Any] | None:
         if _METRICS_CACHE["path"] == str(metrics_path) and _METRICS_CACHE["mtime"] == mtime:
             return _METRICS_CACHE["data"]
         data = json.loads(metrics_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         _METRICS_CACHE.update({"path": str(metrics_path), "mtime": mtime, "data": data})
         return data
     except Exception:
@@ -90,117 +66,32 @@ def get_active_model_version() -> str:
     bundle = _load_model_bundle()
     if bundle and bundle.get("model_version"):
         return str(bundle["model_version"])
-    return BASELINE_MODEL_VERSION
+    return MODEL_UNAVAILABLE_VERSION
 
 
 MODEL_VERSION = get_active_model_version()
 
 
-def _budget_weight(value: float) -> float:
-    cfg = _WEIGHTS["budget"]
-    try:
-        budget = float(value or 0)
-    except (TypeError, ValueError):
-        budget = 0.0
-    if not math.isfinite(budget) or budget < 0:
-        budget = 0.0
-    budget = max(cfg["min"], min(cfg["max"], budget))
-    fraction = (math.log(budget) - math.log(cfg["min"])) / (math.log(cfg["max"]) - math.log(cfg["min"]))
-    return cfg["low"] + (cfg["high"] - cfg["low"]) * fraction
-
-
-def _recency_weight(days: int | None) -> float:
-    if days is None:
-        return -0.4
-    if days <= 3:
-        return 0.3
-    if days <= 7:
-        return 0.1
-    if days <= 14:
-        return -0.1
-    return -0.4
-
-
-def _money_label(value: float) -> str:
-    if not value or not math.isfinite(value) or value <= 0:
-        return "Unknown"
-    amount = round(value / 1_000_000 * 10) / 10
-    shown = f"{amount:.1f}".rstrip("0").rstrip(".")
-    return f"PKR {shown}M"
-
-
-def _extract_explainable_factors(f: dict[str, Any]) -> tuple[list[dict[str, Any]], float]:
-    timeline = str(f.get("timeline") or "Unknown").strip() or "Unknown"
-    source = str(f.get("source") or "Unknown").strip() or "Unknown"
-    purpose = str(f.get("purpose") or "Unknown").strip() or "Unknown"
-    property_type = str(f.get("propertyType") or "Unknown").strip() or "Unknown"
-    try:
-        budget = float(f.get("budget") or 0)
-        if not math.isfinite(budget) or budget < 0:
-            budget = 0.0
-    except (TypeError, ValueError):
-        budget = 0.0
-    try:
-        followups = max(0, int(float(f.get("followupsDone") or 0)))
-    except (TypeError, ValueError):
-        followups = 0
-    raw_days = f.get("daysSinceLastContact")
-    try:
-        if raw_days is None or raw_days == "":
-            days = None
-        else:
-            parsed_days = float(raw_days)
-            days = None if (not math.isfinite(parsed_days) or parsed_days < 0) else int(parsed_days)
-    except (TypeError, ValueError):
-        days = None
-    has_email = bool(f.get("hasEmail") and str(f.get("hasEmail")).strip() not in {"0", "false", "False"})
-    has_phone = bool(f.get("hasPhone") and str(f.get("hasPhone")).strip() not in {"0", "false", "False"})
-
-    contributions = [
-        ("Timeline", timeline, _WEIGHTS["timeline"].get(timeline, 0.0)),
-        ("Lead source", source, _WEIGHTS["source"].get(source, 0.0)),
-        ("Budget", _money_label(budget), _budget_weight(budget)),
-        ("Purpose", purpose, _WEIGHTS["purpose"].get(purpose, 0.0)),
-        ("Property type", property_type, _WEIGHTS["propertyType"].get(property_type, 0.0)),
-        ("Email on file", "Yes" if has_email else "No", _WEIGHTS["email"] if has_email else 0.0),
-        ("Phone on file", "Yes" if has_phone else "No", _WEIGHTS["phone"] if has_phone else 0.0),
-        ("Follow-ups completed", str(followups), _WEIGHTS["perFollowup"] * min(_WEIGHTS["maxFollowups"], followups)),
-        ("Last contact", "Never" if days is None else f"{days} days ago", _recency_weight(days)),
-    ]
-    logit = _WEIGHTS["bias"] + sum(weight for _, _, weight in contributions)
-    factors = [
-        {"label": label, "value": value, "impact": round(weight, 2)}
-        for label, value, weight in contributions
-        if weight
-    ]
-    factors.sort(key=lambda item: abs(item["impact"]), reverse=True)
-    return factors[:6], logit
-
-
 def predict(features: dict[str, Any] | None, *, hot_threshold: int = 70, warm_threshold: int = 40) -> dict[str, Any]:
-    """Return conversion probability, 0-100 score, temperature band, and top factors."""
-    f = features or {}
-    factors, fallback_logit = _extract_explainable_factors(f)
-
+    """Score using the loaded model only; never substitute hand-written rules."""
     bundle = _load_model_bundle()
-    model_version = BASELINE_MODEL_VERSION
-    probability: float | None = None
+    if not bundle or bundle.get("pipeline") is None:
+        raise ModelUnavailableError("The trained lead-scoring model is unavailable.")
 
-    if bundle and bundle.get("pipeline") is not None:
-        try:
-            from ml.pipeline import records_to_dataframe
+    try:
+        from ml.pipeline import records_to_dataframe
 
-            df = records_to_dataframe([f])
-            raw_prob = float(bundle["pipeline"].predict_proba(df)[0, 1])
-            if math.isfinite(raw_prob):
-                probability = max(0.0, min(1.0, raw_prob))
-                model_version = str(bundle.get("model_version") or "ml-ensemble-v1.0")
-        except Exception:
-            probability = None
+        dataframe = records_to_dataframe([features or {}])
+        pipeline = bundle["pipeline"]
+        probabilities = pipeline.predict_proba(dataframe)
+        classes = list(pipeline.classes_)
+        positive_index = classes.index(1)
+        probability = float(probabilities[0, positive_index])
+    except Exception as error:
+        raise ModelUnavailableError("The trained lead-scoring model could not score this lead.") from error
 
-    if probability is None:
-        probability = 1.0 / (1.0 + math.exp(-fallback_logit))
-        model_version = BASELINE_MODEL_VERSION
+    if not math.isfinite(probability) or probability < 0.0 or probability > 1.0:
+        raise ModelUnavailableError("The trained lead-scoring model returned an invalid prediction.")
 
     score = max(0, min(100, int(math.floor(probability * 100 + 0.5))))
     temperature = "Hot" if score >= hot_threshold else "Warm" if score >= warm_threshold else "Cold"
@@ -208,13 +99,13 @@ def predict(features: dict[str, Any] | None, *, hot_threshold: int = 70, warm_th
         "probability": round(probability, 4),
         "score": score,
         "temperature": temperature,
-        "factors": factors,
-        "modelVersion": model_version,
+        "factors": [],
+        "modelVersion": str(bundle.get("model_version") or "trained-model"),
     }
 
 
 def features_from_lead(lead: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-    """Build the nine model input features from a persisted camelCase lead."""
+    """Build model inputs from a persisted camelCase lead."""
     last_contact = lead.get("lastContactAt")
     days: int | None = None
     if last_contact:
@@ -230,7 +121,6 @@ def features_from_lead(lead: dict[str, Any], *, now: datetime | None = None) -> 
             days = None
     return {
         "source": lead.get("source") or "",
-        # Flat has a distinct matching type; map it explicitly to the existing trained Apartment category.
         "propertyType": "Apartment" if str(lead.get("propertyType") or "").strip().lower() == "flat" else (lead.get("propertyType") or ""),
         "budget": lead.get("budgetMax") or lead.get("budgetMin") or 0,
         "purpose": lead.get("purpose") or "",
@@ -243,9 +133,10 @@ def features_from_lead(lead: dict[str, Any], *, now: datetime | None = None) -> 
 
 
 def metrics() -> dict[str, Any]:
-    """Return held-out evaluation metrics for the active ML model, or honest baseline status."""
+    """Return evaluation metrics only when the matching active model is loaded."""
     loaded = _load_metrics_json()
-    if loaded and loaded.get("evaluated") is True and _load_model_bundle():
+    bundle = _load_model_bundle()
+    if loaded and loaded.get("evaluated") is True and bundle:
         return {
             "algorithm": loaded.get("algorithm", "Trained ML Model"),
             "version": loaded.get("version", get_active_model_version()),
@@ -262,8 +153,8 @@ def metrics() -> dict[str, Any]:
             "note": loaded.get("note", "Evaluated on held-out test split."),
         }
     return {
-        "algorithm": BASELINE_ALGORITHM,
-        "version": BASELINE_MODEL_VERSION,
+        "algorithm": "Trained model unavailable",
+        "version": MODEL_UNAVAILABLE_VERSION,
         "evaluated": False,
         "trainingRows": 0,
         "testRows": 0,
@@ -274,5 +165,5 @@ def metrics() -> dict[str, Any]:
         "rocAuc": None,
         "trainedAt": None,
         "featureImportance": [],
-        "note": "This transparent scoring baseline is not a trained machine-learning model. Run `python -m ml.train` to train and evaluate the ML model.",
+        "note": "No trained model is available. Configure ESTATEIQ_MODEL_PATH with a valid trained artifact.",
     }

@@ -67,7 +67,7 @@
 - Passwords use salted PBKDF2 hashes; random bearer tokens are hashed before persistence.
 - Lead ownership, role checks, parameterized SQL, input validation, and payment-balance transactions are enforced server-side.
 - Dynamic UI output is generally escaped; no direct DOM-XSS path was confirmed in the reviewed code.
-- The scoring module serves evaluated metrics when a trained artifact is bundled, clearly marks mock data as sample-only, and falls back to the transparent `baseline-rules-v1` scorer without claiming unevaluated metrics.
+- The scoring module serves evaluated metrics only when a trained artifact is bundled, marks mock data as sample-only, and fails closed when the trained model cannot score; no hand-written scoring fallback is used.
 - Seed and generated lead data are synthetic and identified as demo data.
 
 ## Verification performed

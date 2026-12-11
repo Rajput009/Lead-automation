@@ -403,7 +403,7 @@ The current scorer is explicitly a deterministic rules baseline, **not a trained
 | `_budget_weight(value)` | Map a clamped budget onto a log-scaled contribution. |
 | `_recency_weight(days)` | Assign a contribution based on days since last contact. |
 | `_money_label(value)` | Format a budget as a short PKR-million label. |
-| `predict(features, hot_threshold=70, warm_threshold=40)` | Combine fixed feature weights, calculate logistic probability and integer score, select Hot/Warm/Cold, return up to six explanation factors and `baseline-rules-v1`. |
+| `predict(features, hot_threshold=70, warm_threshold=40)` | Run the loaded trained scikit-learn pipeline, derive probability/score and Hot/Warm/Cold, and fail with `ModelUnavailableError` if inference cannot run; no rule-based score fallback. |
 | `features_from_lead(lead, now=None)` | Build the nine input features from a serialized lead and compute contact recency. |
 | `metrics()` | Return `evaluated: false`, null metrics, zero train/test rows, and an explicit non-ML note. |
 

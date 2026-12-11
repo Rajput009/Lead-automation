@@ -2,7 +2,7 @@
 
 EstateIQ is a responsive real-estate CRM and analytics dashboard. The project now includes both the **browser frontend** and a working **Flask + SQLite API**. The browser UI sends same-origin `/api/*` requests to Flask through the Node development server's server-side proxy.
 
-> **Demo and model notice:** all seeded leads, contacts, activities and payments are fictional. `example.com` email addresses and synthetic phone numbers are test data. The API scores leads with the bundled evaluated **Logistic Regression** model (`ml-ensemble-v1.0`, trained on synthetic data) loaded from `ml/artifacts/`, and serves held-out metrics from `ml/artifacts/model_metrics.json`. Set `ESTATEIQ_USE_BASELINE=1` (or remove the artifacts) to fall back to the transparent `baseline-rules-v1` rule scorer, which reports no evaluated metrics.
+> **Demo and model notice:** all seeded leads, contacts, activities and payments are fictional. `example.com` email addresses and synthetic phone numbers are test data. The API scores leads only with the bundled **Logistic Regression** model (`ml-ensemble-v1.0`, trained on synthetic data) loaded from `ml/artifacts/`, and serves held-out metrics from `ml/artifacts/model_metrics.json`. If the model is missing or cannot score, prediction requests fail with HTTP 503; there is no rules-based fallback. Mock frontend records are unscored.
 
 ## Features & screenshots
 
@@ -160,7 +160,7 @@ The backend stores password hashes (PBKDF2-HMAC-SHA256), not the original passwo
 - Lead list/search/filter, detail, create, edit and delete; the lead pipeline uses server-side pagination and leads with financial plans cannot be deleted.
 - Paginated collection APIs with backward-compatible array responses; CSV downloads are capped at 5,000 data rows and warn when truncated.
 - Configurable login/registration rate limits with `429`/`Retry-After` responses.
-- Explainable `/ml/predict` scoring (trained `ml-ensemble-v1.0` when `ml/artifacts/` is present, deterministic `baseline-rules-v1` fallback otherwise) and `/ml/metrics` returning held-out evaluation metrics when an evaluated model is bundled.
+- Model-only `/ml/predict` scoring; `/ml/metrics` returns held-out evaluation metrics when an evaluated model is bundled. Missing/unusable model artifacts return 503 for scoring; no hand-written scoring fallback is used.
 - Property inventory + matching + recommendations; transparent matching; available-only inventory; match score + reasons; exact/alternative/no-match; `property_matches`.
 - Deal/Booking + payment linkage; Booking; agreed price; selected property; payment plan property/deal IDs; property status `Available / Reserved / Sold`.
 - Follow-up create, reschedule and completion with activity history, ownership transfer, customer response; in-app notification synchronization.
@@ -199,7 +199,7 @@ assets/js/config.js              API base URL (/api by default) and CRM options
 assets/js/api.js                 Shared mock/live API adapter
 backend/app.py                   Flask API routes, auth, validation and SQLite schema
 backend/seed.py                  Reproducible synthetic CRM seed data
-backend/scoring.py               Transparent non-ML scoring fallback
+backend/scoring.py               Trained-model-only lead scoring
 backend/requirements.txt         Flask and timezone-data dependencies
 backend/test_backend.py          Backend API and authorization tests
 backend/instance/                Local SQLite file created on first backend start

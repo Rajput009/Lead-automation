@@ -215,16 +215,32 @@
     }
   }
 
+  function predictionFeaturesFromLead(lead) {
+    lead = lead || {};
+    var lastContact = lead.lastContactAt || null;
+    return {
+      source: lead.source || '',
+      propertyType: String(lead.propertyType || '').toLowerCase() === 'flat' ? 'Apartment' : (lead.propertyType || ''),
+      budget: Number(lead.budgetMax || lead.budgetMin || 0),
+      purpose: lead.purpose || '',
+      timeline: lead.timeline || '',
+      hasEmail: lead.email ? 1 : 0,
+      hasPhone: lead.phone ? 1 : 0,
+      followupsDone: Number(lead.followupsDone || 0),
+      daysSinceLastContact: lastContact
+        ? Math.max(0, Math.round((Date.now() - new Date(lastContact).getTime()) / 86400000))
+        : null
+    };
+  }
+
   function recalculate(lead) {
-    if (!EQ.mockModel) return lead;
-    var done = db().followups.filter(function (f) { return f.leadId === lead.id && f.status === 'Completed'; }).length;
-    lead.followupsDone = done;
-    var prediction = EQ.mockModel.predict(EQ.mockModel.featuresFromLead(lead, { followupsDone: done }));
-    lead.score = prediction.score;
-    lead.probability = prediction.probability;
-    lead.temperature = prediction.temperature;
-    lead.factors = prediction.factors;
-    lead.modelVersion = prediction.modelVersion;
+    // Mock mode has no model; never fabricate a local lead score.
+    lead.followupsDone = db().followups.filter(function (followup) { return followup.leadId === lead.id && followup.status === 'Completed'; }).length;
+    lead.score = null;
+    lead.probability = null;
+    lead.temperature = null;
+    lead.factors = [];
+    lead.modelVersion = null;
     return lead;
   }
 
@@ -301,8 +317,9 @@
     },
 
     predictLead: function (lead) {
-      var features = EQ.mockModel.featuresFromLead(lead, { followupsDone: Number(lead.followupsDone || 0) });
-      return request('POST', '/ml/predict', features, function () { return EQ.mockModel.predict(features); });
+      if (!C.apiBaseUrl) return Promise.reject(new Error('Connect the backend to score leads with the trained model.'));
+      var features = predictionFeaturesFromLead(lead);
+      return request('POST', '/ml/predict', features, null);
     },
 
     saveLead: function (payload) {
@@ -314,7 +331,7 @@
           propertyTitle: String(payload.propertyTitle || '').trim(), location: String(payload.location || '').trim(),
           budgetMin: Number(payload.budgetMin) || 0, budgetMax: Number(payload.budgetMax) || 0,
           purpose: payload.purpose, timeline: payload.timeline, status: payload.status || 'New',
-          temperature: 'Cold', score: 0, probability: 0, factors: [], modelVersion: EQ.mockModel.version,
+          temperature: null, score: null, probability: null, factors: [], modelVersion: null,
           agentId: payload.agentId || (session && session.role === 'agent' ? session.id : (db().users.find(function (x) { return x.role === 'agent'; }) || {}).id),
           notes: String(payload.notes || '').trim(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
           lastContactAt: null, followupsDone: 0,
@@ -790,8 +807,8 @@
           id: id, name: String(payload.name || '').trim(), email: String(payload.email || '').trim(), phone: String(payload.phone || '').trim(),
           source: 'Website', propertyType: propertyType, propertyTitle: String(payload.propertyTitle || (propertyType + ' · ' + location)).trim(),
           location: location, budgetMin: Number(payload.budgetMin) || 0, budgetMax: Number(payload.budgetMax) || 0,
-          purpose: payload.purpose || 'Buy', timeline: payload.timeline || '1-3 Months', status: 'New', temperature: 'Cold',
-          score: 0, probability: 0, factors: [], modelVersion: EQ.mockModel.version, agentId: session ? session.id : null,
+          purpose: payload.purpose || 'Buy', timeline: payload.timeline || '1-3 Months', status: 'New', temperature: null,
+          score: null, probability: null, factors: [], modelVersion: null, agentId: session ? session.id : null,
           notes: String(payload.notes || '').trim(), createdAt: now, updatedAt: now, lastContactAt: null, followupsDone: 0,
           requiredSize: payload.requiredSize === '' || payload.requiredSize == null ? null : Number(payload.requiredSize),
           requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),

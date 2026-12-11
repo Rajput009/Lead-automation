@@ -52,6 +52,9 @@ def default_settings() -> dict[str, object]:
         "WARM_SCORE_THRESHOLD": 40,
         "DEMO_RESET_ENABLED": _env_bool("ESTATEIQ_DEMO_RESET", False),
         "SEED_DEMO_DATA": _env_bool("ESTATEIQ_SEED_DEMO_DATA", True),
+        # Open self-registration grants an authenticated agent seat. Off in
+        # production unless deliberately enabled; admins invite staff instead.
+        "ALLOW_SELF_REGISTRATION": _env_bool("ESTATEIQ_ALLOW_SELF_REGISTRATION", False),
         "ENV": os.environ.get("ESTATEIQ_ENV", "development").strip().lower(),
         "APP_VERSION": os.environ.get("ESTATEIQ_VERSION", "1.1.0"),
         "SESSION_COOKIE_SECURE": _env_bool("ESTATEIQ_COOKIE_SECURE", False),

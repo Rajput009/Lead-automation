@@ -34,6 +34,34 @@ from ..support.core import (
     serialize_lead,
 )
 
+# Fields a client may send when creating or updating a lead (plus allowDuplicate).
+LEAD_REQUEST_FIELDS = {
+    "name", "email", "phone", "source", "propertyType", "propertyTitle", "location", "budgetMin", "budgetMax",
+    "purpose", "timeline", "status", "agentId", "notes", "requiredSize", "requiredBedrooms",
+    "financingReadiness", "preferredContactTime", "outcome", "lostReason", "allowDuplicate",
+}
+
+
+def _reject_unknown_fields(data: dict[str, Any], allowed: set[str]) -> None:
+    """Fail loudly on typos instead of silently discarding a field."""
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ApiError(f"Unknown field(s): {', '.join(unknown)}.", 400)
+
+
+def _duplicate_message(duplicate: Any, role: str) -> str:
+    """Admins get enough detail to find the record; agents get no cross-owner detail."""
+    if role == "admin":
+        return (
+            f"A lead with this phone or email already exists: {duplicate['name']} "
+            f"(added {duplicate['created_at'][:10]}). Open that lead instead, or confirm to create a duplicate."
+        )
+    return (
+        "A lead you own already uses this phone or email. "
+        "Open that lead instead, or confirm to create a duplicate."
+    )
+
+
 def register_lead_routes(app: Flask) -> None:
     @app.get("/api/leads")
     @require_auth
@@ -96,17 +124,18 @@ def register_lead_routes(app: Flask) -> None:
     @require_auth
     def create_lead():
         data = parse_json_object()
+        _reject_unknown_fields(data, LEAD_REQUEST_FIELDS)
         user = current_user()
         values = build_lead_values(data)
         conn = get_db()
         if not data.get("allowDuplicate"):
-            duplicate = find_duplicate_lead(conn, values)
+            # Agents are only told about duplicates among leads they own; the
+            # name/date of another agent's lead must not leak.
+            duplicate = find_duplicate_lead(
+                conn, values, owner_id=None if user["role"] == "admin" else user["id"]
+            )
             if duplicate:
-                raise ApiError(
-                    f"A lead with this phone or email already exists: {duplicate['name']} "
-                    f"(added {duplicate['created_at'][:10]}). Open that lead instead, or confirm to create a duplicate.",
-                    409,
-                )
+                raise ApiError(_duplicate_message(duplicate, user["role"]), 409)
         if user["role"] == "admin":
             assigned = values["agent_id"]
             if not assigned:
@@ -206,16 +235,19 @@ def register_lead_routes(app: Flask) -> None:
             # cannot overwrite a concurrent admin transfer.
             existing = get_visible_lead(conn, lead_id)
             data = parse_json_object()
+            if data:
+                _reject_unknown_fields(data, LEAD_REQUEST_FIELDS)
             values = build_lead_values(data, existing=existing)
-            if not data.get("allowDuplicate"):
-                duplicate = find_duplicate_lead(conn, values, exclude_id=lead_id)
-                if duplicate:
-                    raise ApiError(
-                        f"A lead with this phone or email already exists: {duplicate['name']} "
-                        f"(added {duplicate['created_at'][:10]}). Open that lead instead, or confirm to create a duplicate.",
-                        409,
-                    )
             user = current_user()
+            if not data.get("allowDuplicate"):
+                duplicate = find_duplicate_lead(
+                    conn,
+                    values,
+                    exclude_id=lead_id,
+                    owner_id=None if user["role"] == "admin" else user["id"],
+                )
+                if duplicate:
+                    raise ApiError(_duplicate_message(duplicate, user["role"]), 409)
             if user["role"] == "admin":
                 assigned = values["agent_id"] or existing["agent_id"]
                 active_agent(conn, assigned)

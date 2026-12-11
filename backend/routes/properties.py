@@ -5,6 +5,8 @@ import sqlite3
 from typing import Any
 
 from flask import Flask, jsonify, request
+import json
+
 from ..matching import match_properties
 from ..scoring import ModelUnavailableError
 from ..support.constants import PROPERTY_STATUSES, PROPERTY_TYPES, PURPOSES
@@ -39,9 +41,37 @@ from ..support.core import (
 )
 
 
-def register_property_routes(app: Flask) -> None:
-    # Imports are local to avoid a module cycle: backend.app registers this extension at startup.
+def _available_properties(conn) -> list[Any]:
+    return conn.execute("SELECT * FROM properties WHERE status='Available' ORDER BY title COLLATE NOCASE").fetchall()
 
+
+def _stored_matches(conn, lead_id: str, rows: list[Any]) -> dict[str, Any]:
+    """Rebuild the match response from persisted ``property_matches`` rows."""
+    properties = {
+        row["id"]: serialize_property(row)
+        for row in conn.execute("SELECT * FROM properties WHERE status='Available'").fetchall()
+    }
+    matches = []
+    for row in rows:
+        prop = properties.get(row["property_id"])
+        if prop is None:
+            continue
+        matches.append(
+            {
+                "propertyId": row["property_id"],
+                "property": prop,
+                "matchScore": row["match_score"],
+                "matchingReasons": json.loads(row["matching_reasons_json"] or "[]"),
+                "unmetRequirements": json.loads(row["unmet_requirements_json"] or "[]"),
+                "matchType": row["match_type"],
+            }
+        )
+    return {"status": "exact" if matches else "no_match", "matches": matches, "generatedAt": rows[0]["generated_at"]}
+
+
+
+
+def register_property_routes(app: Flask) -> None:
     @app.get("/api/properties")
     @require_auth
     def list_properties():
@@ -171,47 +201,55 @@ def register_property_routes(app: Flask) -> None:
         counts = {"exact_match": 0, "alternatives": 0, "no_match": 0, "error": 0}
         scope = "" if user["role"] == "admin" else " WHERE agent_id=?"
         scope_args = [] if user["role"] == "admin" else [user["id"]]
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            lead_rows = conn.execute(
-                f"SELECT * FROM leads{scope} ORDER BY created_at DESC,id LIMIT 50",
-                scope_args,
-            ).fetchall()
-            if not lead_rows:
-                conn.commit()
-                return jsonify(counts)
-
-            property_rows = conn.execute(
-                "SELECT * FROM properties WHERE status='Available' ORDER BY title COLLATE NOCASE"
-            ).fetchall()
-            properties = [serialize_property(row) for row in property_rows]
-            for lead in lead_rows:
-                result = match_properties(serialize_lead(lead), properties, limit=1)
-                status = result.get("status") or "error"
-                counts[status] = counts.get(status, 0) + 1
-                persist_property_matches(conn, lead["id"], result)
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.Error:
-            conn.rollback()
-            raise
+        # Read-only summary: compute in memory and never write from a GET.
+        lead_rows = conn.execute(
+            f"SELECT * FROM leads{scope} ORDER BY created_at DESC,id LIMIT 50",
+            scope_args,
+        ).fetchall()
+        if not lead_rows:
+            return jsonify(counts)
+        lead_ids = [row["id"] for row in lead_rows]
+        persisted = conn.execute(
+            f"SELECT lead_id,COUNT(*) AS n FROM property_matches "
+            f"WHERE lead_id IN ({','.join('?' for _ in lead_ids)}) GROUP BY lead_id",
+            lead_ids,
+        ).fetchall()
+        stored = {row["lead_id"]: int(row["n"]) for row in persisted}
+        if stored:
+            for lead_id in lead_ids:
+                key = "exact_match" if stored.get(lead_id) else "no_match"
+                counts[key] = counts.get(key, 0) + 1
+            return jsonify(counts)
+        properties = [serialize_property(row) for row in _available_properties(conn)]
+        for lead in lead_rows:
+            result = match_properties(serialize_lead(lead), properties, limit=1)
+            status = result.get("status") or "error"
+            counts[status] = counts.get(status, 0) + 1
         return jsonify(counts)
 
     @app.get("/api/leads/<lead_id>/matches")
     @require_auth
     def get_lead_matches(lead_id: str):
+        """Return matches, using the last persisted result when one exists.
+
+        A GET must not write: computing and persisting matches here would make
+        the request non-idempotent (and take a write lock on every page view).
+        Clients that want fresh results call the POST /matches/refresh endpoint.
+        """
         conn = get_db()
-        get_visible_lead(conn, lead_id)
+        lead = get_visible_lead(conn, lead_id)
         limit = parse_integer(request.args.get("limit", 5), "limit", minimum=1, maximum=50, default=5)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            result = lead_matching_response(conn, lead_id, limit=limit)
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
+        persisted = conn.execute(
+            "SELECT * FROM property_matches WHERE lead_id=? ORDER BY match_score DESC,property_id LIMIT ?",
+            (lead_id, limit),
+        ).fetchall()
+        if persisted:
+            return jsonify(_stored_matches(conn, lead_id, persisted))
+        result = match_properties(
+            serialize_lead(lead),
+            [serialize_property(row) for row in _available_properties(conn)],
+            limit=limit,
+        )
         return jsonify(result)
 
     @app.post("/api/leads/<lead_id>/matches/refresh")

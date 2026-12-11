@@ -157,6 +157,53 @@ def parse_pagination(*, default_page_size: int = 50) -> dict[str, int] | None:
     return {"page": page, "pageSize": page_size}
 
 
+def pagination_envelope(
+    conn: sqlite3.Connection,
+    select_sql: str,
+    count_sql: str,
+    args: list[Any],
+    serializer: Callable[[sqlite3.Row], dict[str, Any]],
+    pagination: dict[str, int] | None,
+    *,
+    transform: Callable[[sqlite3.Row], dict[str, Any]] | None = None,
+    extra: dict[str, Any] | None = None,
+):
+    """Paginate a collection.
+
+    ``transform`` lets a route project a row to a narrower shape (for example,
+    hiding email addresses from non-administrators) while keeping counts and
+    pagination metadata identical.
+    """
+
+    def render(row: sqlite3.Row) -> dict[str, Any]:
+        return transform(row) if transform is not None else serializer(row)
+
+    if pagination is None:
+        rows = conn.execute(select_sql, args).fetchall()
+        return jsonify([render(row) for row in rows])
+
+    total = int(conn.execute(count_sql, args).fetchone()[0])
+    page_size = pagination["pageSize"]
+    total_pages = max(1, math.ceil(total / page_size))
+    page_number = min(pagination["page"], total_pages)
+    offset = (page_number - 1) * page_size
+    rows = conn.execute(f"{select_sql} LIMIT ? OFFSET ?", [*args, page_size, offset]).fetchall()
+    result: dict[str, Any] = {
+        "items": [render(row) for row in rows],
+        "pagination": {
+            "page": page_number,
+            "pageSize": page_size,
+            "totalItems": total,
+            "totalPages": total_pages,
+            "hasNext": page_number < total_pages,
+            "hasPrevious": page_number > 1,
+        },
+    }
+    if extra:
+        result.update(extra)
+    return jsonify(result)
+
+
 def list_response(
     conn: sqlite3.Connection,
     select_sql: str,
@@ -684,9 +731,17 @@ def normalize_phone_digits(value: str) -> str:
 
 
 def find_duplicate_lead(
-    conn: sqlite3.Connection, values: dict[str, Any], *, exclude_id: str | None = None
+    conn: sqlite3.Connection,
+    values: dict[str, Any],
+    *,
+    exclude_id: str | None = None,
+    owner_id: str | None = None,
 ) -> sqlite3.Row | None:
-    """Find an existing lead sharing this email or the last 10 phone digits."""
+    """Find an existing lead sharing this email or the last 10 phone digits.
+
+    ``owner_id`` restricts the search to leads the caller owns, so an agent can
+    never learn that another agent holds a lead with the same contact details.
+    """
     clauses: list[str] = []
     args: list[Any] = []
     if values.get("email"):
@@ -706,6 +761,9 @@ def find_duplicate_lead(
     if exclude_id:
         sql += " AND id<>?"
         args.append(exclude_id)
+    if owner_id:
+        sql += " AND agent_id=?"
+        args.append(owner_id)
     sql += " ORDER BY created_at DESC,id DESC LIMIT 1"
     return conn.execute(sql, args).fetchone()
 

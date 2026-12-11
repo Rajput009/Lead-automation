@@ -11,6 +11,7 @@ from flask import Flask, current_app, jsonify, send_file
 from ..seed import seed_demo_data
 from ..support.core import (
     ApiError,
+    current_user,
     get_db,
     hash_password,
     list_response,
@@ -35,15 +36,43 @@ def register_admin_routes(app: Flask) -> None:
     @app.get("/api/users")
     @require_auth
     def users():
+        """Agent directory used by assignment pickers, ordered by current workload.
+
+        Agents receive only the fields needed to pick an assignee; administrators
+        may request the full directory including email addresses.
+        """
         conn = get_db()
-        select_sql = "SELECT * FROM users WHERE active=1 ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END,name COLLATE NOCASE"
-        return list_response(
+        select_sql = (
+            "SELECT u.* FROM users u WHERE u.active=1 "
+            "ORDER BY CASE u.role WHEN 'admin' THEN 0 ELSE 1 END,"
+            "(SELECT COUNT(*) FROM leads l WHERE l.agent_id=u.id AND l.status NOT IN ('Closed Won','Closed Lost')),"
+            "u.name COLLATE NOCASE"
+        )
+        if current_user()["role"] == "admin":
+            return list_response(
+                conn,
+                select_sql,
+                "SELECT COUNT(*) FROM users WHERE active=1",
+                [],
+                serialize_user,
+                parse_pagination(default_page_size=50),
+            )
+        from ..support.core import pagination_envelope  # local import avoids widening the public surface
+
+        return pagination_envelope(
             conn,
             select_sql,
             "SELECT COUNT(*) FROM users WHERE active=1",
             [],
             serialize_user,
             parse_pagination(default_page_size=50),
+            transform=lambda row: {
+                "id": row["id"],
+                "name": row["name"],
+                "role": row["role"],
+                "title": row["title"],
+                "active": bool(row["active"]),
+            },
         )
 
     @app.post("/api/demo/reset")

@@ -59,6 +59,10 @@ def _validate_production_config(app: Flask) -> None:
         problems.append("ESTATEIQ_SEED_DEMO_DATA must be 0 so published demo accounts are not created")
     if app.config["DEMO_RESET_ENABLED"]:
         problems.append("ESTATEIQ_DEMO_RESET must be 0")
+    if app.config["ALLOW_SELF_REGISTRATION"]:
+        problems.append(
+            "ESTATEIQ_ALLOW_SELF_REGISTRATION must be 0 (any visitor would receive an authenticated agent seat)"
+        )
     if not app.config["SESSION_COOKIE_SECURE"]:
         problems.append("ESTATEIQ_COOKIE_SECURE must be 1 behind HTTPS")
     if app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"] < 60:
@@ -76,7 +80,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     if is_production(app.config["ENV"]):
         _validate_production_config(app)
-    elif app.config["DEMO_RESET_ENABLED"]:
+    if app.config["ALLOW_SELF_REGISTRATION"]:
+        app.logger.warning("Open self-registration is enabled; anyone who can reach the app can create an agent account.")
+    if app.config["DEMO_RESET_ENABLED"]:
         app.logger.warning("Demo reset endpoint is enabled; never expose this outside local development.")
 
     app.teardown_appcontext(close_db)

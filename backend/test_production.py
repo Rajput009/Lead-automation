@@ -118,6 +118,8 @@ class HardeningTests(unittest.TestCase):
                 "PASSWORD_ITERATIONS": 10_000,
                 "LOGIN_RATE_LIMIT_ATTEMPTS": 100,
                 "REGISTER_RATE_LIMIT_ATTEMPTS": 100,
+                # Registration is off by default; the policy tests opt in.
+                "ALLOW_SELF_REGISTRATION": True,
             }
         )
         self.client = self.app.test_client()

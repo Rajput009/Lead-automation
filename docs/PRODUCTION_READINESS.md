@@ -25,7 +25,7 @@ The prototype's *behaviour* was carefully built and tested: authorization, payme
 | Observability | ad-hoc log lines, no health detail | structured JSON request logs, liveness + readiness with schema status |
 | Backups | copied a live WAL file (risk of a torn snapshot) | SQLite backup API (consistent snapshot) in API and CLI |
 | Deployment | README "use gunicorn" | Dockerfile, compose + Caddy TLS, `.env.example`, CI pipeline, operator CLI |
-| Tests | 94 | **114** (64 backend, 50 frontend) |
+| Tests | 94 | **124** (74 backend, 50 frontend) |
 
 ---
 
@@ -123,6 +123,86 @@ Unused imports (`sys`, `time`, `hmac` in places), duplicate constants (`DEAL_STA
 
 ---
 
+## Round 2 — defects found by adversarial testing
+
+After the structural work, the API was probed for bugs rather than reviewed for
+smells: cross-tenant reads, state-machine shortcuts, write-from-`GET`, input
+coercion, and unhandled exceptions. Fourteen malformed-input probes produced
+**no** 5xx responses (validation is sound), but the probes surfaced seven real
+defects.
+
+### B1 — High · Agents could confirm another agent's lead by contact details
+
+`find_duplicate_lead` searched **all** leads, so creating a lead with a phone
+number returned *"A lead with this phone already exists: Junaid Akhtar (added
+2026-12-09)"* to an agent who could not read that lead (`GET` correctly returned 404).
+**Change:** duplicate detection is owner-scoped for agents (admins keep the full
+detail), and the agent-facing message never includes the other record's name or date.
+**Verified:** `test_agent_cannot_learn_another_agents_lead_through_duplicate_errors`, `test_admin_still_gets_duplicate_detail`.
+
+### B2 — High · A completed sale could be reopened, re-reserving sold inventory
+
+Patching a `Closed Won` deal to `Booking` (or the lead's status likewise) moved the
+property from `Sold` back to `Reserved`, allowing a second buyer to book a unit
+that had already been sold.
+**Change:** `apply_deal_stage` refuses to reopen a `Closed Won` deal (409), which also
+closes the lead-status path since both go through the same state machine.
+**Verified:** `test_closed_won_deal_cannot_be_reopened_or_unsell_the_property`.
+
+### B3 — High · Anyone who could reach the app received an authenticated agent seat
+
+`POST /api/auth/register` was always open, and a fresh account could read the team
+directory and create leads.
+**Change:** self-registration is off by default (`ESTATEIQ_ALLOW_SELF_REGISTRATION`),
+returns `403 registration_disabled`, and is refused outright under
+`ESTATEIQ_ENV=production`. Staff accounts are created by an admin or the CLI.
+**Verified:** `test_self_registration_is_disabled_by_default`, `test_production_refuses_open_self_registration`.
+
+### B4 — Medium · Every public inquiry landed on one agent
+
+Assignment used `ORDER BY name LIMIT 1`; four consecutive inquiries all went to Ayesha.
+**Change:** least-loaded round-robin across active agents by open-lead count.
+**Verified:** `test_public_inquiries_are_spread_across_active_agents`.
+
+### B5 — Medium · The team directory exposed contact details to every agent, unpaginated
+
+`GET /api/users` ignored pagination when called without parameters and returned every
+active user's email and phone to any authenticated agent.
+**Change:** agents receive only `id, name, role, title, active` (enough for the
+assignment pickers, which now also order by workload); administrators keep the full,
+paginated directory. Implemented with a `transform` hook on `pagination_envelope`
+so the legacy array and the paginated envelope stay consistent.
+**Verified:** `test_agent_directory_hides_contact_details_but_keeps_assignment_data`.
+
+### B6 — Medium · `GET` requests wrote to the database
+
+`GET /api/leads/{id}/matches` and `GET /api/matching-summary` computed matches and
+`INSERT`ed them, taking a write lock on a page-view path and making retries non-idempotent.
+**Change:** `GET` returns persisted matches when present and otherwise computes in
+memory without writing; persistence happens only in `POST …/matches/refresh`.
+**Verified:** `test_matching_endpoints_do_not_write_on_get`.
+
+### B7 — Low · Silent data loss and meaningless predictions
+
+Unknown lead fields (e.g. a `budgetMinimum` typo for `budgetMin`) were discarded and the
+request still returned 200; `/ml/predict` stringified non-text categories (`{"source": ["a"]}`)
+into a meaningless category and answered `0% / Cold`.
+**Change:** unknown lead fields are rejected with the offending names; non-text
+(or over-long) categorical scoring inputs are rejected. Unseen *string* categories
+remain supported, because the existing suite documents them as an intended
+what-if preview.
+**Verified:** `test_unknown_lead_fields_are_rejected_instead_of_silently_dropped`, `test_prediction_rejects_non_text_categories_but_allows_unseen_ones`.
+
+### Checked and found sound
+
+Concurrent double-payment on one installment (two of three parallel requests with
+different idempotency keys correctly receive 409; the balance never exceeds the
+installment), `NaN`/`Infinity`/negative numeric input, and 26 malformed-input
+probes across leads, properties, follow-ups, payments, team, deals and inquiry
+endpoints (all return 4xx with a code; none produce a 500 or an unhandled exception).
+
+---
+
 ## Architecture decisions
 
 | Decision | Rationale | Trade-off |
@@ -155,7 +235,7 @@ These are *not* done and are called out so nobody assumes they are.
 
 ```bash
 .venv/bin/python -m pyflakes backend ml        # clean
-.venv/bin/python -m unittest discover          # 64 tests, OK
+.venv/bin/python -m unittest discover          # 74 tests, OK
 npm test                                       # 50 tests, pass 50
 ```
 

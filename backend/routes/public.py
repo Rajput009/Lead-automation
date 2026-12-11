@@ -1,7 +1,10 @@
 """Public customer inquiry intake (separate from sales-agent registration)."""
 from __future__ import annotations
 
+from typing import Any
+
 from flask import Flask, jsonify
+
 from ..scoring import MODEL_VERSION
 from ..support.constants import EMAIL_PATTERN, PROPERTY_TYPES, PURPOSES, TIMELINES
 from ..support.core import (
@@ -19,6 +22,23 @@ from ..support.core import (
     record_activity,
     save_prediction,
 )
+
+
+def _next_inquiry_owner(conn) -> Any:
+    """Round-robin public inquiries across active agents.
+
+    Ordering by the fewest currently open leads keeps new inquiries from
+    stacking on one agent while their colleagues have capacity.
+    """
+    return conn.execute(
+        """SELECT u.id,
+                  (SELECT COUNT(*) FROM leads l
+                    WHERE l.agent_id=u.id AND l.status NOT IN ('Closed Won','Closed Lost')) AS open_leads
+           FROM users u
+           WHERE u.role='agent' AND u.active=1
+           ORDER BY open_leads ASC, u.name COLLATE NOCASE, u.id
+           LIMIT 1"""
+    ).fetchone()
 
 
 def register_public_inquiry_routes(app: Flask) -> None:
@@ -82,7 +102,7 @@ def register_public_inquiry_routes(app: Flask) -> None:
 
 
         conn = get_db()
-        assigned_row = conn.execute("SELECT id FROM users WHERE role='agent' AND active=1 ORDER BY name LIMIT 1").fetchone()
+        assigned_row = _next_inquiry_owner(conn)
         if assigned_row is None:
             assigned_row = conn.execute("SELECT id FROM users WHERE role='admin' AND active=1 ORDER BY name LIMIT 1").fetchone()
         if assigned_row is None:

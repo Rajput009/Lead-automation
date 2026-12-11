@@ -17,7 +17,7 @@ The screenshots below were captured from the running application using only its 
 
 - Role-based admin and agent workspaces.
 - Remember-me session handling.
-- Public registration for sales agents in live API mode; published demo credentials are for local synthetic data only.
+- Account creation: administrators add staff via Team management or `backend.cli create-admin`. Open self-registration is **off by default** (`ESTATEIQ_ALLOW_SELF_REGISTRATION`) and refused in production.
 - **Public customer inquiry:** [`public-inquiry.html`](public-inquiry.html); separate from agent registration; consent + honeypot; requirements intake; assigned agent; `Pending Response`; no customer account is created.
 - **Team management (admin):** create/edit team members; admin/agent roles; contact details; active/inactive; admin-generated password reset; last-active-admin protection; session revocation on deactivation.
 - **In-app notifications:** due/overdue follow-ups; due/overdue payments; new inquiries; deal updates; unread counts; mark read / mark all read. External email/SMS/WhatsApp delivery is not included.
@@ -213,7 +213,7 @@ Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enab
 
 ```bash
 npm test                          # frontend, mock API, proxy and security-header tests (50)
-.venv/bin/python -m unittest discover   # backend suite, includes migrations/ops tests (64)
+.venv/bin/python -m unittest discover   # backend suite, includes migrations, ops and bug-fix tests (74)
 npm run verify                    # syntax checks + both suites (activate the venv first)
 ```
 

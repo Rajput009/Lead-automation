@@ -95,6 +95,12 @@ def register_auth_routes(app: Flask) -> None:
 
     @app.post("/api/auth/register")
     def register():
+        if not current_app.config.get("ALLOW_SELF_REGISTRATION", False):
+            raise ApiError(
+                "Self-registration is disabled. Ask an administrator to create your account.",
+                403,
+                code="registration_disabled",
+            )
         enforce_auth_rate_limit("register")
         data = parse_json_object()
         name = clean_text(data.get("name"), "Name", required=True, max_length=100)

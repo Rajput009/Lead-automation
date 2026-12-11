@@ -293,7 +293,7 @@ The `prevent_lead_delete_with_installment_plan` trigger protects the payment led
 ## 5. Important data and transaction rules
 
 - Every request connection enables `PRAGMA foreign_keys = ON`; file databases use WAL mode.
-- Public login and registration calls use a SQLite-backed fixed-window throttle keyed by an HMAC of route scope and `request.remote_addr`; over-limit requests return `429` with `Retry-After`. The client address hash is pseudonymous, not an authentication secret.
+- Login, registration, and password-reset calls use SQLite-backed fixed-window throttles keyed by an HMAC of route scope and the resolved client address; only failed login credentials consume attempts. The client address hash is pseudonymous, not an authentication secret. Forwarded addresses are ignored unless `ESTATEIQ_TRUSTED_PROXY_COUNT` explicitly configures trusted proxy hops.
 - Remembered sessions last at most seven days; unchecked “remember me” sessions last at most 12 hours. Configured TTLs may shorten, not exceed, those caps.
 - Paginated list routes take 1-based `page` and `pageSize` query parameters (maximum page size 5,000) and return `{items, pagination}` metadata. Omitting both parameters preserves the legacy array response; `GET /api/activities` retains its legacy `limit` option.
 - Lead reassignment uses `BEGIN IMMEDIATE` and updates the lead, linked follow-up owner IDs, linked plan owner IDs, and reassignment activity atomically. Startup repairs stale child-owner IDs from older database versions. Historical `activities.agent_id` values are not changed.
@@ -392,22 +392,22 @@ The route code is inside `create_app()` so each Flask app instance (including th
 
 Collection routes accept `page` (1-based) and `pageSize` (1–5,000). When either is supplied, the response contains `items` and `pagination` (`page`, `pageSize`, `totalItems`, `totalPages`, `hasNext`, `hasPrevious`); `/api/leads` also returns `temperatureCounts`. When both are omitted, the routes preserve their legacy array response. `/api/activities` keeps its prior `limit` parameter (1–1,000) for non-paginated calls.
 
-Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS` (default 10), `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS` (default 10), and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` (default 10). Over-limit requests return `429` and a `Retry-After` header. Successful logins aren't counted; failed login attempts are. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms.
+Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS` (default 10), `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS` (default 10), and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` (default 10). Login only counts failed credentials; successful login clears the client’s failed-attempt bucket. Other public auth operations count each request. Over-limit requests return `429` + `Retry-After`. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms.
 
-Client addresses come from `request.remote_addr`. Set `ESTATEIQ_TRUST_PROXY=1` only when a trusted reverse proxy sanitizes forwarded client IP; then `X-Forwarded-For` / `X-Real-IP` can supply client address. Never trust arbitrary client forwarding headers. The bundled local Node proxy overwrites `X-Forwarded-For` + `X-Real-IP` with `req.socket.remoteAddress`; local `main()` enables trusted proxy handling only for loopback unless `ESTATEIQ_TRUST_PROXY` explicitly overrides it.
+Forwarded client addresses are ignored by default; set `ESTATEIQ_TRUSTED_PROXY_COUNT` only when that exact number of trusted reverse proxies replace `X-Forwarded-For` before forwarding. Never trust arbitrary client forwarding headers. Bundled local Node proxy replaces incoming `X-Forwarded-For` + `X-Real-IP`, then sends actual `req.socket.remoteAddress` in `X-Forwarded-For`.
 
 ## 8. Scoring functions in `backend/scoring.py`
 
-The current scorer is explicitly a deterministic rules baseline, **not a trained machine-learning model**.
+**Trained `ml-ensemble-v1.0` only. No hand-written or baseline scoring fallback.** If artifacts are missing/corrupt, inference fails, required output is invalid, or model version is unavailable, prediction raises `ModelUnavailableError`; routes return **503 `model_unavailable`**.
 
 | Function | Responsibility |
 |---|---|
-| `_budget_weight(value)` | Map a clamped budget onto a log-scaled contribution. |
-| `_recency_weight(days)` | Assign a contribution based on days since last contact. |
-| `_money_label(value)` | Format a budget as a short PKR-million label. |
-| `predict(features, hot_threshold=70, warm_threshold=40)` | Combine fixed feature weights, calculate logistic probability and integer score, select Hot/Warm/Cold, return up to six explanation factors and `baseline-rules-v1`. |
-| `features_from_lead(lead, now=None)` | Build the nine input features from a serialized lead and compute contact recency. |
-| `metrics()` | Return `evaluated: false`, null metrics, zero train/test rows, and an explicit non-ML note. |
+| `_load_model_bundle()` | Load + cache trained scikit-learn pipeline + `model_version`; return `None` when unavailable; don’t fabricate score. |
+| `_load_metrics_json()` | Load + cache held-out synthetic evaluation metrics when present. |
+| `get_active_model_version()` | Return loaded `ml-ensemble-v1.0`, or `model-unavailable`. |
+| `predict(features, hot_threshold=70, warm_threshold=40)` | Run model `predict_proba`, verify positive class + finite probability `[0,1]`, derive 0–100 integer `score`, `probability`, Hot/Warm/Cold `temperature`, `modelVersion`, empty `factors`; raise `ModelUnavailableError`. |
+| `features_from_lead(lead, now=None)` | Build serialized lead model inputs, `Flat → Apartment`, budget/source/purpose/timeline, contact + follow-up recency. |
+| `metrics()` | Return evaluated synthetic held-out metrics + feature importance when matching active model exists; otherwise explicit unavailable fields; no `baseline-rules-v1`. |
 
 ## 9. Seed functions in `backend/seed.py`
 

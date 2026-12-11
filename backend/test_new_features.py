@@ -213,6 +213,22 @@ class NewFeatureIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/leads/{lead['id']}", headers=self.agent).status_code, 200)
         self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Available")
 
+    def test_sold_lead_cannot_be_deleted_or_release_property(self) -> None:
+        prop = self.client.post("/api/properties", json=self._property_payload(), headers=self.admin).get_json()
+        lead = self.client.post("/api/leads", json=self._lead_payload(agentId="u_ayesha"), headers=self.admin).get_json()
+        created = self.client.post(
+            "/api/deals", json={"leadId": lead["id"], "propertyId": prop["id"]}, headers=self.agent
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        deal = created.get_json()
+        closed = self.client.patch(f"/api/deals/{deal['id']}", json={"stage": "Closed Won"}, headers=self.admin)
+        self.assertEqual(closed.status_code, 200, closed.get_data(as_text=True))
+
+        deleted = self.client.delete(f"/api/leads/{lead['id']}", headers=self.agent)
+        self.assertEqual(deleted.status_code, 409, deleted.get_data(as_text=True))
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Sold")
+        self.assertEqual(self.client.get("/api/deals", headers=self.admin).get_json()[0]["stage"], "Closed Won")
+
     def test_concurrent_property_patches_do_not_lose_disjoint_fields(self) -> None:
         prop = self.client.post("/api/properties", json=self._property_payload(), headers=self.admin).get_json()
         token = self.admin["Authorization"]

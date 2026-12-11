@@ -253,8 +253,9 @@
   };
 
   U.tempBadge = function (temp) {
-    var m = TEMP_META[temp] || TEMP_META.Cold;
-    return '<span class="pill pill-' + m.cls + '">' + U.icon(m.icon) + U.esc(temp || 'Cold') + '</span>';
+    if (!TEMP_META[temp]) return '<span class="pill pill-gray">Not scored</span>';
+    var m = TEMP_META[temp];
+    return '<span class="pill pill-' + m.cls + '">' + U.icon(m.icon) + U.esc(temp) + '</span>';
   };
 
   var STATUS_META = {
@@ -307,6 +308,7 @@
   };
 
   U.scoreBar = function (score) {
+    if (score == null || score === '') return '<div class="score-cell text-muted" title="No model score available">—</div>';
     var s = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
     var cls = U.tempFromScore(s).toLowerCase();
     return '<div class="score-cell" title="Lead score ' + s + '/100">' +
@@ -318,16 +320,17 @@
   U.scoreRing = function (score, opts) {
     opts = opts || {};
     var size = opts.size || 120, stroke = opts.stroke || 10;
-    var s = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
+    var unscored = score == null || score === '';
+    var s = unscored ? 0 : Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
     var r = (size - stroke) / 2, circ = 2 * Math.PI * r;
     var offset = circ * (1 - s / 100);
     var cls = U.tempFromScore(s).toLowerCase();
     var fontSize = Math.round(size * 0.27);
-    return '<svg class="score-ring" width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + ' ' + size + '" role="img" aria-label="Lead score ' + s + ' out of 100">' +
+    return '<svg class="score-ring" width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + ' ' + size + '" role="img" aria-label="' + (unscored ? 'Lead score unavailable' : 'Lead score ' + s + ' out of 100') + '">' +
       '<circle class="ring-track" cx="' + size / 2 + '" cy="' + size / 2 + '" r="' + r + '" fill="none" stroke-width="' + stroke + '"/>' +
       '<circle class="ring-value ring-' + cls + '" cx="' + size / 2 + '" cy="' + size / 2 + '" r="' + r + '" fill="none" stroke-width="' + stroke + '" stroke-linecap="round" ' +
       'stroke-dasharray="' + circ.toFixed(2) + '" stroke-dashoffset="' + offset.toFixed(2) + '" transform="rotate(-90 ' + size / 2 + ' ' + size / 2 + ')"/>' +
-      '<text class="ring-text" x="50%" y="50%" text-anchor="middle" dominant-baseline="central" style="font-size:' + fontSize + 'px">' + s + '</text>' +
+      '<text class="ring-text" x="50%" y="50%" text-anchor="middle" dominant-baseline="central" style="font-size:' + fontSize + 'px">' + (unscored ? '—' : s) + '</text>' +
       '</svg>';
   };
 

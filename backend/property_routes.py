@@ -6,6 +6,8 @@ from typing import Any
 
 from flask import Flask, jsonify, request
 
+from .scoring import ModelUnavailableError
+
 LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit", "Negotiation", "Booking", "Closed Won", "Closed Lost"}
 DEAL_STAGES = {"Negotiation", "Booking", "Closed Won", "Closed Lost"}
 CONFLICTING_PROPERTY_DEAL_STAGES = ("Negotiation", "Booking", "Closed Won")
@@ -243,6 +245,9 @@ def register_property_routes(app: Flask) -> None:
         except ApiError:
             conn.rollback()
             raise
+        except ModelUnavailableError:
+            conn.rollback()
+            raise
         except sqlite3.IntegrityError:
             conn.rollback()
             raise ApiError("This property or lead already has a conflicting booking.", 409) from None
@@ -275,6 +280,9 @@ def register_property_routes(app: Flask) -> None:
             )
             conn.commit()
         except ApiError:
+            conn.rollback()
+            raise
+        except ModelUnavailableError:
             conn.rollback()
             raise
         except sqlite3.IntegrityError:
@@ -323,6 +331,9 @@ def register_property_routes(app: Flask) -> None:
             )
             conn.commit()
         except ApiError:
+            conn.rollback()
+            raise
+        except ModelUnavailableError:
             conn.rollback()
             raise
         except sqlite3.IntegrityError:

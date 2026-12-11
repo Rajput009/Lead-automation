@@ -88,7 +88,7 @@ class ReportedBugRegressionTests(unittest.TestCase):
             client.delete_cookie("estateiq_session", path="/")
 
     def test_failed_attempts_are_counted_per_client_when_proxy_is_trusted(self) -> None:
-        app = self.make_app(LOGIN_RATE_LIMIT_ATTEMPTS=5, TRUST_PROXY=True)
+        app = self.make_app(LOGIN_RATE_LIMIT_ATTEMPTS=5, TRUSTED_PROXY_COUNT=1)
         client = app.test_client()
         for _ in range(5):
             rejected = client.post(
@@ -168,7 +168,7 @@ class ReportedBugRegressionTests(unittest.TestCase):
         ).get_json()
         self.assertEqual(lost["lostReason"], "Budget")
 
-    def test_deleting_closed_won_lead_does_not_unsell_property(self) -> None:
+    def test_closed_won_lead_cannot_be_deleted_or_unsell_property(self) -> None:
         app = self.make_app()
         client = app.test_client()
         admin = self.auth(client)
@@ -201,8 +201,9 @@ class ReportedBugRegressionTests(unittest.TestCase):
         self.assertEqual(client.get(f"/api/properties/{prop['id']}", headers=admin).get_json()["status"], "Sold")
 
         deleted = client.delete(f"/api/leads/{lead['id']}", headers=admin)
-        self.assertEqual(deleted.status_code, 200, deleted.get_data(as_text=True))
+        self.assertEqual(deleted.status_code, 409, deleted.get_data(as_text=True))
         self.assertEqual(client.get(f"/api/properties/{prop['id']}", headers=admin).get_json()["status"], "Sold")
+        self.assertTrue(any(item["id"] == lead["id"] for item in client.get("/api/leads", headers=admin).get_json()))
 
     def test_reschedule_can_change_lead_and_keeps_destination_owner(self) -> None:
         app = self.make_app()

@@ -52,9 +52,10 @@ class EstateIQBackendTestCase(unittest.TestCase):
         token = login.get_json()["token"]
         resp2 = self.client.get("/api/leads", headers={"X-EstateIQ-Token": token})
         self.assertEqual(resp2.status_code, 200, resp2.get_data(as_text=True))
-        # And so must the query-string channel (survives header-stripping proxies).
+        # Session tokens must never authenticate through a URL query string.
+        self.client.delete_cookie("estateiq_session", path="/")
         resp3 = self.client.get(f"/api/leads?eq_token={token}")
-        self.assertEqual(resp3.status_code, 200, resp3.get_data(as_text=True))
+        self.assertEqual(resp3.status_code, 401, resp3.get_data(as_text=True))
 
     def lead_payload(self, **overrides) -> dict:
         base = {
@@ -106,7 +107,7 @@ class EstateIQBackendTestCase(unittest.TestCase):
 
         expected_version = get_active_model_version()
         metrics_data = self.client.get("/api/ml/metrics", headers=self.admin).get_json()
-        self.assertEqual(metrics_data["evaluated"], expected_version != "baseline-rules-v1")
+        self.assertEqual(metrics_data["evaluated"], expected_version != "model-unavailable")
 
     def test_collection_pagination_is_bounded_and_legacy_arrays_remain_compatible(self) -> None:
         legacy = self.client.get("/api/leads", headers=self.admin)
@@ -129,7 +130,7 @@ class EstateIQBackendTestCase(unittest.TestCase):
         self.assertEqual(lead["modelVersion"], expected_version)
         self.assertGreaterEqual(lead["score"], 0)
         self.assertLessEqual(lead["score"], 100)
-        self.assertTrue(lead["factors"])
+        self.assertEqual(lead["factors"], [])
 
         prediction = self.client.post(
             "/api/ml/predict",
@@ -236,7 +237,7 @@ class EstateIQBackendTestCase(unittest.TestCase):
         ):
             result = scoring.metrics()
         self.assertFalse(result["evaluated"])
-        self.assertEqual(result["version"], "baseline-rules-v1")
+        self.assertEqual(result["version"], "model-unavailable")
 
     def test_ml_trained_model_and_edge_cases(self) -> None:
         from .scoring import get_active_model_version, predict as score_predict
@@ -245,7 +246,7 @@ class EstateIQBackendTestCase(unittest.TestCase):
         metrics_resp = self.client.get("/api/ml/metrics", headers=self.admin)
         self.assertEqual(metrics_resp.status_code, 200)
         metrics_data = metrics_resp.get_json()
-        if active_version != "baseline-rules-v1":
+        if active_version != "model-unavailable":
             self.assertTrue(metrics_data["evaluated"])
             self.assertGreater(metrics_data["rocAuc"], 0.7)
             self.assertGreater(metrics_data["trainingRows"], 0)
@@ -307,18 +308,17 @@ class EstateIQBackendTestCase(unittest.TestCase):
             self.assertLessEqual(direct["probability"], 1.0)
             self.assertEqual(direct["modelVersion"], active_version)
 
-        previous = os.environ.get("ESTATEIQ_USE_BASELINE")
-        os.environ["ESTATEIQ_USE_BASELINE"] = "1"
-        try:
-            fallback_pred = self.client.post("/api/ml/predict", json={"source": "Referral"}, headers=self.agent).get_json()
-            self.assertEqual(fallback_pred["modelVersion"], "baseline-rules-v1")
-            fallback_metrics = self.client.get("/api/ml/metrics", headers=self.admin).get_json()
-            self.assertFalse(fallback_metrics["evaluated"])
-        finally:
-            if previous is None:
-                os.environ.pop("ESTATEIQ_USE_BASELINE", None)
-            else:
-                os.environ["ESTATEIQ_USE_BASELINE"] = previous
+        from .scoring import ModelUnavailableError
+        with patch("backend.scoring._load_model_bundle", return_value=None):
+            unavailable = self.client.post("/api/ml/predict", json={"source": "Referral"}, headers=self.agent)
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertEqual(unavailable.get_json()["code"], "model_unavailable")
+            before = len(self.client.get("/api/leads", headers=self.agent).get_json())
+            rejected_lead = self.client.post("/api/leads", json=self.lead_payload(), headers=self.agent)
+            self.assertEqual(rejected_lead.status_code, 503)
+            self.assertEqual(len(self.client.get("/api/leads", headers=self.agent).get_json()), before)
+            with self.assertRaises(ModelUnavailableError):
+                score_predict({"source": "Referral"})
 
     def test_followup_update_activity_records_acting_admin(self) -> None:
         lead = self.create_lead(self.agent, status="Qualified")

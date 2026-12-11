@@ -119,7 +119,7 @@ All 5 boundary/malformed cases returned finite probabilities in `[0.0, 1.0]` and
 | `extreme_high_value_hot_lead` | 1.0000 | 100 |
 
 ### Automated Integration & Regression Suites
-- **Backend (`D:\estateiq-venv\Scripts\python.exe -m unittest backend.test_backend`):** **8/8 tests passed**, covering `/api/health`, auth & role isolation, pagination, lead creation & scoring, installment plans & idempotent payments, `create_plan` validation rollback, follow-up audit attribution, `POST /api/ml/predict` and `GET /api/ml/metrics` (verifying `ml-ensemble-v1.0`, `evaluated: true`, API & direct edge-case inputs, 400 validation on negative/malformed numbers, `ESTATEIQ_USE_BASELINE=1` fallback, and metrics gating on an active model artifact).
+- **Backend (`D:\estateiq-venv\Scripts\python.exe -m unittest backend.test_backend`):** backend tests cover `/api/health`, auth & role isolation, pagination, lead creation & model scoring, installment plans & idempotent payments, follow-up attribution, `/api/ml/predict` and `/api/ml/metrics`, edge-case inputs, input validation, and failure-closed behavior when the trained model is unavailable.
 - **Frontend (`npm test`):** **21/21 tests passed**, covering auth/remember-me storage, CSV formula neutralization & 5,000-row export cap, dev-server allowlist & API proxy, pagination, ownership transfer, payment idempotency, plan-stage eligibility, agent reassignment blocking, and mock scope/sort/pagination parity.
 
 ---
@@ -127,6 +127,6 @@ All 5 boundary/malformed cases returned finite probabilities in `[0.0, 1.0]` and
 ## 7. Backend Integration (`backend/scoring.py`)
 
 - `backend/scoring.py` loads `ml/artifacts/lead_scoring_model.joblib` and `ml/artifacts/model_metrics.json` automatically (cached by file path and modification time).
-- `POST /api/ml/predict` and lead creation/update routes return `probability`, `score` (`0–100`), `temperature` (`Hot >= 70`, `Warm >= 40`, `Cold < 40`), top 6 `factors`, and `modelVersion` (`ml-ensemble-v1.0`).
-- `GET /api/ml/metrics` serves the held-out evaluation metrics and feature importance to the Analytics page (`pages/analytics.html`).
-- Setting `ESTATEIQ_USE_BASELINE=1` (or removing the artifacts) cleanly falls back to `baseline-rules-v1`.
+- `POST /api/ml/predict` and lead creation/update routes return `probability`, `score` (`0–100`), `temperature` (`Hot >= 70`, `Warm >= 40`, `Cold < 40`), an empty `factors` array, and the active model version.
+- `GET /api/ml/metrics` serves the held-out evaluation metrics and global feature importance to the Analytics page (`pages/analytics.html`).
+- The trained model is the only scoring authority. Missing artifacts or inference failures return HTTP 503; there is no rules-based scoring fallback. Mock frontend scores are unavailable.

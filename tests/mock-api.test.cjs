@@ -11,7 +11,6 @@ const SCRIPTS = [
   'assets/js/config.js',
   'assets/js/storage.js',
   'assets/js/utils.js',
-  'assets/js/mock-model.js',
   'assets/js/mock-db.js',
   'assets/js/matching.js',
   'assets/js/api.js',
@@ -214,7 +213,26 @@ test('API-mode payment requests send the server idempotency key header', async (
   assert.deepEqual(JSON.parse(requests[0].options.body), payload);
 });
 
-test('lead creation, prediction, follow-up completion and score refresh work together', async () => {
+test('live lead predictions are requested from the backend model', async () => {
+  const calls = [];
+  const { EQ } = createApp((url, options) => {
+    calls.push({ url, options });
+    return Promise.resolve({ ok: true, text: () => Promise.resolve(JSON.stringify({ probability: 0.73, score: 73, temperature: 'Hot', factors: [], modelVersion: 'trained-test' })) });
+  });
+  EQ.CONFIG.apiBaseUrl = '/api';
+  EQ.storage.setSession(EQ.CONFIG.storageKeys.session, {
+    token: 'test-token', user: { id: 'u_agent', role: 'agent' }, expiresAt: new Date(Date.now() + 60000).toISOString()
+  }, false);
+  const prediction = await EQ.api.predictLead(leadPayload({ propertyType: 'Flat' }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/ml/predict');
+  assert.equal(JSON.parse(calls[0].options.body).source, 'Referral');
+  assert.equal(JSON.parse(calls[0].options.body).propertyType, 'Apartment');
+  assert.equal(prediction.modelVersion, 'trained-test');
+  assert.equal(prediction.score, 73);
+});
+
+test('mock mode never generates a lead score without the backend model', async () => {
   const { EQ } = createApp();
   const user = await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
   const before = (await EQ.api.getLeads({})).length;
@@ -222,10 +240,11 @@ test('lead creation, prediction, follow-up completion and score refresh work tog
 
   assert.equal((await EQ.api.getLeads({})).length, before + 1);
   assert.equal(lead.agentId, user.id);
-  assert.ok(lead.score >= 0 && lead.score <= 100);
-  assert.ok(['Hot', 'Warm', 'Cold'].includes(lead.temperature));
-  assert.ok(lead.probability >= 0 && lead.probability <= 1);
-  assert.ok(Array.isArray(lead.factors));
+  assert.equal(lead.score, null);
+  assert.equal(lead.temperature, null);
+  assert.equal(lead.probability, null);
+  assert.equal(lead.modelVersion, null);
+  await assert.rejects(EQ.api.predictLead(lead), /connect the backend/i);
 
   const dueAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const reminder = await EQ.api.createFollowup({ leadId: lead.id, type: 'Call', dueAt, notes: 'Confirm site visit time.' });
@@ -315,7 +334,7 @@ test('paginated lead results preserve filtering, sorting, totals and agent scope
   assert.ok(first.items[first.items.length - 1].score >= second.items[0].score);
   assert.equal(new Set(first.items.concat(second.items).map((lead) => lead.id)).size, 14);
   assert.equal(first.temperatureCounts.All, 60);
-  assert.equal(first.temperatureCounts.Hot + first.temperatureCounts.Warm + first.temperatureCounts.Cold, 60);
+  assert.equal(first.temperatureCounts.Hot + first.temperatureCounts.Warm + first.temperatureCounts.Cold, 0, 'unscored mock leads are not assigned model bands');
 
   await EQ.auth.login('ayesha@estateiq.com', 'Agent@123');
   const agentPage = await EQ.api.getLeadsPage({ page: 1, pageSize: 5, status: 'Qualified' });
@@ -331,8 +350,7 @@ test('the demo seed and icon registry are usable in a fresh browser storage cont
   assert.equal(db.users.length, 5);
   assert.equal(EQ.hasIcon('house-door-fill'), true);
   assert.equal(EQ.hasIcon('not-a-real-icon'), false);
-  const features = EQ.mockModel.featuresFromLead({ source: 'Referral', propertyType: 'House', budgetMax: 20000000, purpose: 'Buy', timeline: 'Immediate', email: '', phone: '+92 300 1' });
-  assert.deepEqual(Object.keys(features).sort(), ['budget', 'daysSinceLastContact', 'followupsDone', 'hasEmail', 'hasPhone', 'propertyType', 'purpose', 'source', 'timeline'].sort());
+  assert.ok(db.leads.every((lead) => lead.score == null && lead.probability == null && lead.modelVersion == null));
 });
 
 test('mock createPlan enforces plan-eligible stages', async () => {
@@ -514,6 +532,9 @@ test('mock Deal/Lead/property synchronization, conflicts, rollback and Deal-only
   assert.equal(updated.status, 'Closed Won');
   assert.equal(EQ.db.get().deals.find(x => x.id === deal.id).stage, 'Closed Won');
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+  await assert.rejects(EQ.api.deleteLead(lead.id), /completed sale/i);
+  assert.equal((await EQ.api.getLead(lead.id)).id, lead.id);
+  assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
   await assert.rejects(EQ.api.updateLead(lead.id, { name: 'must not persist', status: 'Contacted' }));
   assert.equal((await EQ.api.getLead(lead.id)).name, lead.name); assert.equal((await EQ.api.getLead(lead.id)).status, 'Closed Won');
 
@@ -607,7 +628,7 @@ test('mock session revocation and current role checks', async () => {
   assert.equal(EQ.auth.current(), null);
 });
 
-test('mock Flat matching, real zero price, relative image path and conversion category are preserved', async () => {
+test('mock Flat matching, real zero price, and relative image path are preserved', async () => {
   const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
   const lead = leadPayload({ propertyType: 'Flat', budgetMin: 0, budgetMax: 1_000_000, requiredSize: null, requiredBedrooms: null });
   const prop = { id: 'flat-zero', propertyTitle: 'Zero Flat', location: 'Chakwal City', propertyType: 'Flat', price: 0, status: 'Available' };
@@ -615,7 +636,6 @@ test('mock Flat matching, real zero price, relative image path and conversion ca
   const apartment = EQ.matching.matchProperties(lead, [{ ...prop, propertyType: 'Apartment' }], 1).matches[0]; assert.notEqual(apartment.matchScore, 100);
   const saved = await EQ.api.saveProperty({ propertyTitle: 'Relative image', location: 'Chakwal City', propertyType: 'Flat', price: 0, imageUrl: '/assets/img/prop-house.jpg' });
   assert.equal(saved.imageUrl, '/assets/img/prop-house.jpg');
-  const features = EQ.mockModel.featuresFromLead(lead); assert.equal(features.propertyType, 'Apartment');
 });
 
 test('mock agent scope restricts leads, matches, follow-ups, plans, installments, payments and activities', async () => {
@@ -697,15 +717,16 @@ test('mock reschedule sends and applies destination lead + owner', async () => {
   assert.equal(updated.type, 'Meeting');
 });
 
-test('mock Closed Won deletion preserves sold property', async () => {
+test('mock Closed Won deletion preserves sold property and sales history', async () => {
   const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
   const prop = await EQ.api.saveProperty({ propertyTitle: 'Won flat', location: 'Chakwal City', propertyType: 'Flat', price: 10_000_000, status: 'Available' });
   const lead = await EQ.api.saveLead(leadPayload({ propertyType: 'Flat', budgetMax: 10_000_000 }));
   await EQ.api.createDeal({ leadId: lead.id, propertyId: prop.id, agreedPrice: 10_000_000 });
   await EQ.api.updateLead(lead.id, { status: 'Closed Won' });
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
-  await EQ.api.deleteLead(lead.id);
+  await assert.rejects(EQ.api.deleteLead(lead.id), /completed sale/i);
   assert.equal(EQ.db.get().properties.find(x => x.id === prop.id).status, 'Sold');
+  assert.ok((await EQ.api.getLeads({})).some(x => x.id === lead.id));
 });
 
 test('cached admin role is refreshed from current server role', async () => {

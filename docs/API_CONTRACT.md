@@ -1,6 +1,6 @@
 # EstateIQ API contract and backend
 
-The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and the transparent non-ML scoring fallback are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
+The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and trained-model-only scoring are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
 
 ## Request and response conventions
 
@@ -61,11 +61,11 @@ Response:
 
 A remembered session is capped at seven days. With `rememberMe: false`, the token is capped at 12 hours; the frontend stores that session in tab-scoped storage and also enforces the expiry. `POST /auth/register` creates a remembered session.
 
-Authentication uses `Authorization: Bearer`, `X-EstateIQ-Token`, or HttpOnly session cookie. `X-EQ-Session` diagnostics are not a token. The bundled frontend does not append session tokens to URLs. A legacy `eq_token` query credential is still accepted server-side for compatibility, but query credentials are scrubbed from proxy and Flask request logs and should not be used.
+Session tokens are accepted only in `Authorization`, `X-EstateIQ-Token`, or HttpOnly session cookie; never in a URL query string. `X-EQ-Session` diagnostics are not a token. The bundled frontend does not append session tokens to URLs. `X-EQ-Session` diagnostic header names don’t contain session secrets. Query logging scrubbing remains defense-in-depth.
 
-Login, registration, password recovery, and public inquiries use configurable per-client fixed-window limits. Defaults are five login/registration attempts per 15 minutes, plus separately configurable forgot/reset/inquiry limits; a blocked request returns `429` and `Retry-After`. **Successful logins are not counted**; failed login attempts are. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS`, and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` to adjust them.
+Login, registration, password recovery, and public inquiries use configurable per-client fixed-window limits. **Login counts failed credentials; successful login clears that client’s failed-attempt bucket; successful logins aren’t added.** Registration + password recovery + public inquiry attempts count per request. Blocked requests return `429` + `Retry-After`. Defaults: login/register 5 per 15 minutes; forgot/reset/inquiry 10 per 15 minutes. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET`. `RESET_RATE_LIMIT_ATTEMPTS` is also retained for explicit app configuration.
 
-The limiter keys on client address. Set `ESTATEIQ_TRUST_PROXY=1` **only** behind a trusted reverse proxy that overwrites `X-Forwarded-For` / `X-Real-IP`; don't trust client-supplied forwarding headers. The bundled local dev proxy passes the actual peer address. Without trusted proxy configuration, `request.remote_addr` is used.
+Set `ESTATEIQ_TRUSTED_PROXY_COUNT` **only** when the API is behind that number of trusted proxies replacing `X-Forwarded-For`; never trust client-supplied forwarding headers. Bundled local proxy replaces incoming forwarding address with actual `req.socket.remoteAddress`. Without trusted proxy configuration, direct `request.remote_addr` is used. `devCode` is omitted unless `ESTATEIQ_DEMO_RESET=1` is explicitly enabled for synthetic local/demo recovery.
 
 ### `POST /auth/register`
 
@@ -128,7 +128,7 @@ The lead shape used by the UI:
 }
 ```
 
-The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` saves the lead, calls the retained `ml-ensemble-v1.0` scorer when its artifact loads, and returns the persisted lead with its prediction; transparent `baseline-rules-v1` is only the documented fallback. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
 
 ### `POST /ml/predict`
 
@@ -155,12 +155,12 @@ Expected response:
   "probability": 0.56,
   "score": 56,
   "temperature": "Warm",
-  "factors": [{ "label": "Timeline", "value": "1-3 Months", "impact": 0.75 }],
-  "modelVersion": "rf-v1.0"
+  "factors": [],
+  "modelVersion": "ml-ensemble-v1.0"
 }
 ```
 
-Temperature thresholds in the current UI are Hot ≥ 70, Warm ≥ 40, otherwise Cold. Keep them configurable and aligned with the agreed model/business rules.
+The probability and 0–100 score come from the trained model artifact. `factors` is empty unless model-faithful explanations are implemented. Temperature is a UI band derived from the model score (Hot ≥ 70, Warm ≥ 40, otherwise Cold). If the artifact is unavailable or inference fails, this endpoint returns HTTP 503 with `code: "model_unavailable"`; it never substitutes a hand-written score. Mock mode does not generate scores.
 
 ## Follow-ups and activities
 

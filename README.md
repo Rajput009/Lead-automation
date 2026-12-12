@@ -2,7 +2,7 @@
 
 EstateIQ is a responsive real-estate CRM and analytics dashboard with a **browser frontend** and a **Flask + SQLite API**. The browser UI sends same-origin `/api/*` requests to Flask through the Node server's server-side proxy.
 
-The codebase is now **production-shaped**: a layered backend (routes → services → database → support), versioned transactional migrations, validated environment configuration, secure session options, structured logs, health probes, an operator CLI, a container image with TLS proxy configuration, and CI. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/MARKET_COMPARISON.md`](docs/MARKET_COMPARISON.md) for how it compares with commercial CRMs, [`docs/PRODUCTION_READINESS.md`](docs/PRODUCTION_READINESS.md) for the review and remediation record, and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) to deploy.
+The codebase is now **production-shaped**: a layered backend (routes → services → database → support), versioned transactional migrations, validated environment configuration, secure session options, structured logs, health probes, an operator CLI, a container image with TLS proxy configuration, and CI. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/MARKET_COMPARISON.md`](docs/MARKET_COMPARISON.md) for how it compares with commercial CRMs, [`docs/FEATURE_ROADMAP.md`](docs/FEATURE_ROADMAP.md) for the plan that closes those gaps, [`docs/PRODUCTION_READINESS.md`](docs/PRODUCTION_READINESS.md) for the review and remediation record, and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) to deploy.
 
 To run a real deployment, set `ESTATEIQ_ENV=production` and follow the deployment guide; the API refuses to start with demo credentials, a default secret, or non-secure cookies in that mode.
 

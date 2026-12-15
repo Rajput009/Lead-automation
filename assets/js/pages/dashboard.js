@@ -133,10 +133,11 @@
   function optionalResource(name, promise) {
     return promise.catch(function (err) { dataLoadErrors.push(name + ': ' + (err.message || 'could not be loaded')); return []; });
   }
-  var leadsRequest = EQ.api.getLeads({});
+  // Bounded, summary-projected fetch: the dashboard only needs list-level fields.
+  var leadsRequest = EQ.api.getAllLeads({}, { summary: true });
   var matchingRequest = leadsRequest.then(function (leads) { return matchingCountsFor(leads); });
   Promise.all([
-    leadsRequest, EQ.api.getFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
+    leadsRequest, EQ.api.getAllFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
     optionalResource('Properties', EQ.api.getProperties({})), optionalResource('Deals', EQ.api.getDeals()),
     optionalResource('Payments', EQ.api.getPayments()), optionalResource('Installments', EQ.api.getInstallments()),
     matchingRequest

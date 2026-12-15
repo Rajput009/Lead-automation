@@ -1,0 +1,7 @@
+# Development and verification tooling (not needed at runtime).
+#   pip install -r backend/requirements-dev.txt
+-r requirements.txt
+
+pyflakes>=3.2,<4.0        # static import/name checks
+coverage>=7.5,<8.0        # coverage reports for the backend suite
+pyyaml>=6.0,<7.0          # validates CI and container manifests in tests

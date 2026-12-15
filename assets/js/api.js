@@ -27,6 +27,60 @@
   };
   var MOCK_PASSWORD_RESETS = {};
 
+  // Pages that aggregate client-side (dashboard, analytics, payments) used to
+  // fetch the entire lead collection in one unbounded array response. Fetching
+  // bounded pages keeps each response small and lets the server reuse the
+  // indexed page query. Cap matches the server's export ceiling.
+  var CLIENT_AGGREGATE_MAX_LEADS = 5000;
+
+  function fetchAllPages(endpoint, filters, options) {
+    var opts = options || {};
+    var pageSize = Math.min(1000, Math.max(50, Number(opts.pageSize) || 1000));
+    var maxRows = Math.min(CLIENT_AGGREGATE_MAX_LEADS, Math.max(1, Number(opts.max) || CLIENT_AGGREGATE_MAX_LEADS));
+    var rows = [];
+    function next(page) {
+      var params = Object.assign({}, filters || {}, { page: page, pageSize: pageSize });
+      return request('GET', endpoint + queryString(params), null, function () {
+        return opts.mock ? opts.mock() : [];
+      }).then(function (result) {
+        if (Array.isArray(result)) return result.slice(0, maxRows);
+        rows = rows.concat(result.items || []);
+        if (result.pagination && result.pagination.hasNext && rows.length < maxRows) return next(page + 1);
+        return rows.slice(0, maxRows);
+      });
+    }
+    return next(1);
+  }
+
+  function fetchAllLeadPages(filters, options) {
+    var opts = options || {};
+    var pageSize = Math.min(1000, Math.max(50, Number(opts.pageSize) || 1000));
+    var maxRows = Math.min(CLIENT_AGGREGATE_MAX_LEADS, Math.max(1, Number(opts.max) || CLIENT_AGGREGATE_MAX_LEADS));
+    var summary = !!opts.summary;
+    var rows = [];
+
+    function next(page) {
+      var params = Object.assign({}, filters || {}, { page: page, pageSize: pageSize });
+      if (summary) params.fields = 'summary';
+      return request('GET', '/leads' + queryString(params), null, function () {
+        // Mock mode: the client already filters in memory, so one request suffices.
+        var user = EQ.auth && EQ.auth.current();
+        var scoped = db().leads.slice();
+        if (user && user.role !== 'admin') scoped = scoped.filter(function (lead) { return lead.agentId === user.id; });
+        return sortLeadRows(applyLeadFilters(scoped, filters), (filters && filters.sort) || 'newest').slice(0, maxRows);
+      }).then(function (result) {
+        // Live mode returns a pagination envelope; mock mode returns an array.
+        if (Array.isArray(result)) return result.slice(0, maxRows);
+        rows = rows.concat(result.items || []);
+        if (result.pagination && result.pagination.hasNext && rows.length < maxRows) {
+          return next(page + 1);
+        }
+        return rows.slice(0, maxRows);
+      });
+    }
+    return next(1);
+  }
+
   function publicUser(user) {
     if (!user) return user;
     var safe = clone(user); delete safe.password; delete safe.newPassword; delete safe.passwordHash; return safe;
@@ -135,7 +189,8 @@
       var token = session && session.token;
       var publicPath = path.indexOf('/auth/login') === 0 || path.indexOf('/auth/register') === 0 ||
         path.indexOf('/auth/forgot') === 0 || path.indexOf('/auth/reset') === 0 || path.indexOf('/inquiries') === 0;
-      if (!token && !publicPath) {
+      var httpOnly = !!C.httpOnlySessions;
+      if (!token && !httpOnly && !publicPath) {
         // No token means the server would reject this anyway. End the session
         // once with an explanation instead of firing a headerless 401 storm
         // that silently dumps the user back at the sign-in page.
@@ -156,7 +211,7 @@
       }
       // Tell the server which store held the session when this request was
       // built — the server log uses it to diagnose preview-proxy issues.
-      headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : ':notok');
+      headers['X-EQ-Session'] = (EQ.storage.sessionChannel(C.storageKeys.session) || 'none') + (token ? ':tok' : (httpOnly ? ':cookie' : ':notok'));
       Object.keys(requestOptions.headers || {}).forEach(function (name) { headers[name] = requestOptions.headers[name]; });
       var url = String(C.apiBaseUrl).replace(/\/$/, '') + path;
       // Keep credentials out of URLs and server/proxy request logs. Session
@@ -343,6 +398,19 @@
         var scoped = db().leads.slice();
         if (user && user.role !== 'admin') scoped = scoped.filter(function (lead) { return lead.agentId === user.id; });
         return sortLeadRows(applyLeadFilters(scoped, filters), filters.sort || 'newest');
+      });
+    },
+
+    getAllLeads: fetchAllLeadPages,
+
+    // Follow-ups aggregate client-side (badges, reminders, today/overdue tiles)
+    // exactly like leads, so they are fetched in bounded pages too.
+    getAllFollowups: function (filters, options) {
+      var opts = options || {};
+      return fetchAllPages('/followups', filters, {
+        pageSize: opts.pageSize,
+        max: opts.max,
+        mock: function () { return EQ.api.getFollowups(Object.assign({}, filters, { page: 1, pageSize: 1000 })); }
       });
     },
 

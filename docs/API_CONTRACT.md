@@ -4,10 +4,12 @@ The contract below is implemented by the Flask/SQLite service in `backend/app.py
 
 ## Request and response conventions
 
+- Every API response carries `X-Request-Id` (echoing a client-supplied value when present); quote it when reporting a problem. Responses also carry `Cache-Control: no-store`, a strict `Content-Security-Policy`, and standard framing/referrer hardening headers.
+
 - Requests use JSON and `Accept: application/json`; the browser includes credentials and sends `Authorization: Bearer <token>` when the login response supplies a token.
 - For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
 - Successful endpoints may return the object/array directly or wrap it as `{ "data": <payload> }`.
-- Errors should return a non-2xx status and `{ "message": "Human-readable explanation" }` (or `{ "error": "..." }`).
+- Errors return a non-2xx status and `{ "message": "Human-readable explanation", "code": "stable-slug" }`. Branch on `code`, not on `message` wording. Codes: `invalid_request`, `weak_password`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `rate_limited`, `model_unavailable`, `service_unavailable`, `internal_error`.
 - Timestamps should be ISO 8601. Date-only fields use `YYYY-MM-DD`.
 - Currency values are integer Pakistani rupees (PKR); scores are integers from 0–100.
 - Enforce authentication, ownership, role permissions, input validation and safe payment handling on the server. Frontend role checks are for UX only.
@@ -244,3 +246,27 @@ The dashboard and analytics pages currently aggregate lead data in the browser. 
 - Frontend CSV generation is capped at 5,000 data rows per download and tells the user when the result is truncated. Large data workflows should use paginated API calls.
 - `backend/requirements.txt` includes `tzdata` for Windows installations where `zoneinfo` cannot find the operating-system timezone database.
 - The default development credentials are intentionally seeded for the FYP demo. Change/remove them and use a production WSGI server, HTTPS, secure browser session handling, backups, monitoring, and deployment-specific security controls before public deployment.
+
+## Health and readiness
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/health/live` | none | Process liveness only; never touches the database. |
+| `GET /api/health` | none | Readiness: database reachable, `schema.current`/`schema.expected`/`schema.upToDate`, model version, app version, environment. Returns `503` with `status: "degraded"` when the database is unavailable or the schema is behind. |
+
+## Versioning and deprecation
+
+Paths are unversioned (`/api/...`) and additive changes are made in place: new
+optional fields, new endpoints, new enum values in responses. Removing or
+renaming a field, changing an enum the client sends, or changing an error `code`
+is a breaking change and requires a deprecation note in this document plus a
+compatibility window. Clients must ignore unknown response fields.
+
+## Session and cookie behaviour
+
+- `POST /auth/login` and `POST /auth/register` set an HttpOnly `estateiq_session`
+  cookie and return a bearer `token`. The cookie is `Secure` when
+  `ESTATEIQ_COOKIE_SECURE=1` (required in production) and `SameSite=Lax`.
+- Authentication accepts, in order: `Authorization: Bearer <token>`,
+  `X-EstateIQ-Token: <token>`, then the session cookie.
+- Changing a password or deactivating an account revokes every session for it.

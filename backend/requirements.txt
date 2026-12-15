@@ -1,5 +1,17 @@
+# Runtime dependencies for the EstateIQ API (Python 3.10+).
+# Install with: pip install -r backend/requirements.txt
+
+# --- Web framework and WSGI server ---
 Flask>=3.0,<4.0
+gunicorn>=22.0,<24.0          # production WSGI server (Linux/macOS)
+
+# --- Data validation helpers (standard library sqlite3 is used directly) ---
+# (no ORM: the schema and migrations in backend/database are explicit)
+
+# --- Timezone data for zoneinfo on hosts without an OS tz database ---
 tzdata>=2024.1
+
+# --- Trained model runtime (pinned to the artifact's scikit-learn generation) ---
 scikit-learn>=1.5,<2.0
 pandas>=2.2,<4.0
 numpy>=1.26,<3.0

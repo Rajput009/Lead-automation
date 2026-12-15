@@ -1,0 +1,26 @@
+# TLS-terminating reverse proxy. Caddy obtains and renews certificates
+# automatically for a real domain; set ESTATEIQ_DOMAIN to your hostname.
+{
+	email {$ACME_EMAIL:admin@example.com}
+}
+
+{$ESTATEIQ_DOMAIN::443} {
+	encode zstd gzip
+
+	# The Node server inside the container serves static files and proxies
+	# /api/* to gunicorn, so a single upstream is enough.
+	reverse_proxy app:8000 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		-Server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

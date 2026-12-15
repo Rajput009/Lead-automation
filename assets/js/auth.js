@@ -8,9 +8,17 @@
   var MAX_REMEMBERED_MS = 7 * 24 * 60 * 60 * 1000;
   var MAX_TAB_SESSION_MS = 12 * 60 * 60 * 1000;
 
+  // In httpOnly mode the bearer token is intentionally dropped: it lives only in
+  // the HttpOnly cookie, so an XSS payload cannot read it from storage.
+  function httpOnly() { return !!EQ.CONFIG.httpOnlySessions; }
+
   function safeUser(user) {
     if (!user) return null;
-    return { id: user.id, name: user.name, email: user.email, role: user.role, phone: user.phone || '', title: user.title || '', token: user.token || null };
+    return {
+      id: user.id, name: user.name, email: user.email, role: user.role,
+      phone: user.phone || '', title: user.title || '',
+      token: httpOnly() ? null : (user.token || null)
+    };
   }
 
   function sessionRemembered() {
@@ -45,7 +53,8 @@
       }
       // Discard mock-mode sessions that predate the API token. This lets an
       // existing browser profile reach sign-in after switching to Flask mode.
-      if (EQ.api.mode() === 'api' && !value.token) {
+      if (EQ.api.mode() === 'api' && !value.token && !httpOnly()) {
+        // Legacy sessions from before the API token existed; force a fresh sign-in.
         EQ.storage.removeSession(KEY);
         return null;
       }
@@ -83,7 +92,7 @@
         if (!user || !user.id) throw new Error('The server returned an invalid user session.');
         EQ.storage.setSession(KEY, {
           user: user,
-          token: result.token || null,
+          token: httpOnly() ? null : (result.token || null),
           signedInAt: new Date().toISOString(),
           expiresAt: sessionExpiry(result, remember)
         }, remember);
@@ -97,7 +106,7 @@
         if (!user || !user.id) throw new Error('The server returned an invalid user session.');
         EQ.storage.setSession(KEY, {
           user: user,
-          token: result.token || null,
+          token: httpOnly() ? null : (result.token || null),
           signedInAt: new Date().toISOString(),
           expiresAt: sessionExpiry(result, true)
         }, true);

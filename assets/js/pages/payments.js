@@ -179,7 +179,7 @@
     else U.toast('Payment history exported as CSV (' + U.formatNumber(exported.exportedRows) + ' rows).', 'success');
   }
   function reload() {
-    Promise.all([EQ.api.getPlans(), EQ.api.getInstallments(), EQ.api.getPayments(), EQ.api.getLeads({})]).then(function (result) {
+    Promise.all([EQ.api.getPlans(), EQ.api.getInstallments(), EQ.api.getPayments(), EQ.api.getAllLeads({}, { summary: true })]).then(function (result) {
       leads = result[3];
       if (user.role === 'admin') {
         plans = result[0]; installments = result[1]; payments = result[2];

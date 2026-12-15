@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from .app import create_app, scrub_log_path
+from .app import create_app, iso_datetime, scrub_log_path
 from .matching import score_property
 
 
@@ -261,6 +261,44 @@ class ReportedBugRegressionTests(unittest.TestCase):
         agent = self.auth(client, email="ayesha@estateiq.com", password="Agent@123")
         own_summary = client.get("/api/matching-summary", headers=agent).get_json()
         self.assertGreaterEqual(sum(own_summary.values()), 1)
+
+    def test_bootstrap_returns_shell_counts_in_one_scoped_request(self) -> None:
+        app = self.make_app()
+        admin_client = app.test_client()
+        admin = self.auth(admin_client)
+        agent_client = app.test_client()
+        agent = self.auth(agent_client, email="ayesha@estateiq.com", password="Agent@123")
+
+        admin_before = admin_client.get("/api/bootstrap", headers=admin).get_json()
+        agent_before = agent_client.get("/api/bootstrap", headers=agent).get_json()
+        self.assertEqual(admin_before["user"]["id"], "u_admin")
+        self.assertNotIn("password_hash", admin_before["user"])
+        self.assertGreaterEqual(admin_before["unreadCount"], 0)
+
+        lead_response = admin_client.post(
+            "/api/leads",
+            json={
+                **self.lead_payload(name="Bootstrap Lead", email="bootstrap@example.com"),
+                "agentId": "u_ayesha",
+            },
+            headers=admin,
+        )
+        self.assertEqual(lead_response.status_code, 201, lead_response.get_data(as_text=True))
+        lead = lead_response.get_json()
+        for due_at in (iso_datetime(), "2020-01-01T10:00:00Z"):
+            created = admin_client.post(
+                "/api/followups",
+                json={"leadId": lead["id"], "type": "Call", "dueAt": due_at},
+                headers=admin,
+            )
+            self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+
+        admin_after = admin_client.get("/api/bootstrap", headers=admin).get_json()
+        agent_after = agent_client.get("/api/bootstrap", headers=agent).get_json()
+        self.assertEqual(admin_after["followupCounts"]["today"], admin_before["followupCounts"]["today"] + 1)
+        self.assertEqual(admin_after["followupCounts"]["overdue"], admin_before["followupCounts"]["overdue"] + 1)
+        self.assertEqual(agent_after["followupCounts"]["today"], agent_before["followupCounts"]["today"] + 1)
+        self.assertEqual(agent_after["followupCounts"]["overdue"], agent_before["followupCounts"]["overdue"] + 1)
 
 
 class MatchingRoundingRegressionTests(unittest.TestCase):

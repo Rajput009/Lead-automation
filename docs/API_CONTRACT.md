@@ -77,6 +77,10 @@ Public registration should create a restricted `agent` account only. Admin creat
 
 Authenticated current-user response with safe serialized fields. Frontend uses it to refresh cached `role`, `name`, `email`, and profile information; backend authorization always re-reads current server-side user data.
 
+### `GET /bootstrap`
+
+One authenticated shell request returning `user` (same safe fields as `/auth/me`), `unreadCount`, and `followupCounts` (`today`, `overdue`). It synchronizes due reminder notifications exactly like `GET /notifications`, while follow-up counts use the same pending/due-date rules and agent scope as `GET /followups`. The frontend shell calls it once per page instead of separate `/auth/me`, `/notifications`, and two follow-up bucket requests; `/auth/me` remains available for explicit refreshes and older clients.
+
 ### `POST /auth/forgot`
 
 Request `{ "email": "user@example.com" }`. Rate-limited reset-code issuance. No real email delivery is configured in this prototype. Response includes `ok` + `message`. `devCode`, containing the reset secret, is included **only when `ESTATEIQ_DEMO_RESET=1` explicitly enables synthetic local/demo mode**; it is omitted by default. Production recovery requires secure out-of-band delivery, not returning the code to the caller.

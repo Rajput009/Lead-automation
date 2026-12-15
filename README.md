@@ -137,7 +137,7 @@ curl http://127.0.0.1:5000/api/health
 ESTATEIQ_API_TARGET=http://127.0.0.1:5000 npm run dev
 ```
 
-Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`.
+Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`. Text assets are gzip-compressed and revalidated with `ETag`s, so navigating between pages does not re-download unchanged JavaScript, CSS, or HTML.
 
 To run only the frontend in mock mode, set `apiBaseUrl: null` in `assets/js/config.js` and run `npm run dev` without `ESTATEIQ_API_TARGET`.
 

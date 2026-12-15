@@ -76,6 +76,16 @@ test('the dev server serves the frontend and forwards same-origin API requests',
   assert.match(await page.text(), /EstateIQ/);
   assert.equal((await fetch(base + '/assets/js/config.js')).status, 200);
   assert.equal((await fetch(base + '/pages/leads.html')).status, 200);
+
+  const compressed = await fetch(base + '/assets/js/config.js', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(compressed.status, 200);
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.match(await compressed.text(), /apiBaseUrl/);
+  const etag = compressed.headers.get('etag');
+  assert.ok(etag, 'static assets must expose an ETag');
+  const revalidated = await fetch(base + '/assets/js/config.js', { headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': etag } });
+  assert.equal(revalidated.status, 304);
+  assert.equal(await revalidated.text(), '');
   for (const pathName of ['/backend/app.py', '/backend/instance/estateiq.sqlite3', '/.gitignore', '/README.md', '/ml/data/leads_synthetic.csv']) {
     assert.equal((await fetch(base + pathName)).status, 404, pathName + ' must not be public');
   }

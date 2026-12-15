@@ -8,6 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,6 +26,29 @@ const MIME = {
   '.md': 'text/markdown; charset=utf-8', '.pdf': 'application/pdf'
 };
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
+const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg', '.md', '.csv', '.txt']);
+const compressionCache = new Map();
+
+function fileEtag(stat) {
+  return `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+}
+
+function isFresh(req, etag) {
+  const values = String(req.headers['if-none-match'] || '').split(',');
+  return values.some((value) => {
+    const tag = value.trim();
+    return tag === etag || tag === `W/${etag}` || tag === '*';
+  });
+}
+
+function gzippedFile(filePath, etag) {
+  const cached = compressionCache.get(filePath);
+  if (cached && cached.etag === etag) return cached.body;
+  const body = zlib.gzipSync(fs.readFileSync(filePath), { level: 6 });
+  compressionCache.set(filePath, { etag, body });
+  while (compressionCache.size > 32) compressionCache.delete(compressionCache.keys().next().value);
+  return body;
+}
 
 function send(res, status, type, body) {
   res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -119,13 +143,34 @@ function serveStatic(req, res, requestUrl) {
     if (!isPublicFile(filePath)) throw new Error('File is outside the public asset allowlist');
     const finalStat = fs.statSync(filePath);
     if (!finalStat.isFile()) throw new Error('Not a file');
-    const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-    res.writeHead(200, {
+    const extension = path.extname(filePath).toLowerCase();
+    const type = MIME[extension] || 'application/octet-stream';
+    const etag = fileEtag(finalStat);
+    const compressible = COMPRESSIBLE.has(extension);
+    const headers = {
       'Content-Type': type,
-      'Content-Length': finalStat.size,
-      'Cache-Control': /\.(?:html|js|mjs|css)$/.test(filePath) ? 'no-cache' : 'public, max-age=3600',
+      'ETag': etag,
+      'Cache-Control': /^(?:\.html|\.js|\.mjs|\.css)$/.test(extension) ? 'no-cache' : 'public, max-age=3600',
       'X-Content-Type-Options': 'nosniff'
-    });
+    };
+    if (compressible) headers['Vary'] = 'Accept-Encoding';
+    if (isFresh(req, etag)) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    if (compressible) {
+      const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+      const body = acceptsGzip ? gzippedFile(filePath, etag) : fs.readFileSync(filePath);
+      if (acceptsGzip) headers['Content-Encoding'] = 'gzip';
+      headers['Content-Length'] = body.length;
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') res.end();
+      else res.end(body);
+      return;
+    }
+    headers['Content-Length'] = finalStat.size;
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') res.end();
     else fs.createReadStream(filePath).pipe(res);
   } catch (error) {

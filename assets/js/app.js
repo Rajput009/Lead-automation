@@ -114,28 +114,27 @@
       window.location.href = 'leads.html' + (q ? '?q=' + encodeURIComponent(q) : '');
     });
 
-    EQ.api.getFollowups({ bucket: 'today' }).then(function (rows) {
-      var pending = rows.length;
-      EQ.api.getFollowups({ bucket: 'overdue' }).then(function (late) {
-        var count = pending + late.length;
-        var badge = document.getElementById('sidebarFollowupCount');
-        if (badge && count) { badge.textContent = count > 99 ? '99+' : count; badge.hidden = false; }
-        if (badge && !count) badge.hidden = true;
-      }).catch(function () {});
-    }).catch(function () {});
-    if (EQ.api.getNotifications) EQ.api.getNotifications().then(function (result) {
-      var count = Number(result.unreadCount || (result.items || []).filter(function (n) { return !n.readAt; }).length || 0);
-      var dot = document.getElementById('notificationDot'); if (dot) dot.hidden = !count;
-    }).catch(function () {});
-
-    if (window.matchMedia && window.matchMedia('(max-width: 980px)').matches) closeSidebar();
-
-    EQ.auth.refresh().then(function (refreshed) {
+    EQ.api.getBootstrap().then(function (result) {
+      var counts = result.followupCounts || {};
+      var followupCount = Number(counts.today || 0) + Number(counts.overdue || 0);
+      var badge = document.getElementById('sidebarFollowupCount');
+      if (badge && followupCount) { badge.textContent = followupCount > 99 ? '99+' : followupCount; badge.hidden = false; }
+      if (badge && !followupCount) badge.hidden = true;
+      var dot = document.getElementById('notificationDot');
+      if (dot) dot.hidden = !Number(result.unreadCount || 0);
+      return result.user;
+    }, function () {
+      return undefined;
+    }).then(function (prefetched) {
+      return EQ.auth.refresh(prefetched);
+    }).then(function (refreshed) {
       if (!refreshed) return;
       if (refreshed.role !== originalRole || refreshed.name !== originalName || refreshed.email !== originalEmail) {
         if (window.location.reload) window.location.reload();
       }
     }).catch(function () { /* rendered cache remains; backend still enforces current permissions */ });
+
+    if (window.matchMedia && window.matchMedia('(max-width: 980px)').matches) closeSidebar();
   }
 
   EQ.app = {

@@ -956,6 +956,26 @@
       });
     },
 
+    getBootstrap: function () {
+      return request('GET', '/bootstrap', null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session) throw new Error('Your session is invalid or has expired.');
+        return EQ.api.getNotifications().then(function (result) {
+          var isAdmin = session.role === 'admin';
+          var rows = db().followups.filter(function (f) { return isAdmin || f.agentId === session.id; });
+          var followupCounts = {
+            today: rows.filter(function (f) { return f.status === 'Pending' && U.isToday(f.dueAt); }).length,
+            overdue: rows.filter(function (f) { return f.status === 'Pending' && U.followupStatus(f) === 'Overdue'; }).length
+          };
+          return {
+            user: publicUser(session),
+            unreadCount: Number(result.unreadCount || 0),
+            followupCounts: followupCounts
+          };
+        });
+      });
+    },
+
     getNotifications: function () {
       return request('GET', '/notifications', null, function () {
         var session = EQ.auth && EQ.auth.current(); var userId = session ? session.id : '';

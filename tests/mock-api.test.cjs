@@ -638,6 +638,20 @@ test('mock Flat matching, real zero price, and relative image path are preserved
   assert.equal(saved.imageUrl, '/assets/img/prop-house.jpg');
 });
 
+test('mock bootstrap aggregates the shell user, follow-up badges and unread count', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const bootstrap = await EQ.api.getBootstrap();
+  const today = await EQ.api.getFollowups({ bucket: 'today' });
+  const overdue = await EQ.api.getFollowups({ bucket: 'overdue' });
+  const notifications = await EQ.api.getNotifications();
+  assert.equal(bootstrap.user.id, 'u_admin');
+  assert.equal(bootstrap.followupCounts.today, today.length);
+  assert.equal(bootstrap.followupCounts.overdue, overdue.length);
+  assert.equal(bootstrap.unreadCount, notifications.unreadCount);
+  assert.ok(!Object.prototype.hasOwnProperty.call(bootstrap.user, 'password'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(bootstrap.user, 'passwordHash'));
+});
+
 test('mock matching summary aggregates up to 50 in one scoped request', async () => {
   const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
   const summary = await EQ.api.getMatchingSummary();

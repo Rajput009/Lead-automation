@@ -352,6 +352,7 @@ The API returns only hashed session tokens in storage; the raw token is returned
 | `build_lead_values(data, existing=None)` | Merge create/update payloads and validate contact data, enums, budgets, and text fields. |
 | `save_prediction(conn, lead_id, now=None)` | Recompute the deterministic score and persist temperature, probability, factors, and model version. |
 | `record_activity(conn, lead_id, agent_id, event_type, text, at=None)` | Insert an activity/audit event. |
+| `sync_due_notifications(conn, user_id, is_admin)` | Insert or ignore idempotent `followup_due_*`/`payment_due_*` reminders for the user's scope, then mark generated reminders read once no longer active. Shared by `/api/notifications` and `/api/bootstrap`. |
 | `ApiError` | Carry a user-safe API error message, HTTP status, and optional response headers (including `Retry-After`) to the error handler. |
 
 ### Response serializers
@@ -368,6 +369,8 @@ All routes below are registered under `/api`. Unless identified as public, handl
 | `POST /api/auth/login` | `login` | Public sign-in; throttles attempts, verifies password, creates a hashed session record with the selected TTL, and returns user, bearer token, and `expiresAt`. |
 | `POST /api/auth/register` | `register` | Public registration; throttles attempts, creates an `agent` account only, and starts a remembered session with `expiresAt`. |
 | `POST /api/auth/logout` | `logout` | Delete the current session hash. |
+| `GET /api/auth/me` | `current_session_user` | Return the safe serialized current user; permissions are always re-read server-side. |
+| `GET /api/bootstrap` | `bootstrap` | One authenticated shell payload: safe current user, unread notification count, and scoped pending `today`/`overdue` follow-up counts. Synchronizes due reminders like `GET /api/notifications`. |
 | `GET /api/users` | `users` | List active users; supports optional pagination. |
 | `GET /api/leads` | `leads` | List leads; agents see their own. Supports source/status/temperature/property/purpose/search filters, admin assignment filtering, whitelisted sort modes, and optional pagination with temperature counts. |
 | `POST /api/leads` | `create_lead` | Validate, assign owner, insert lead, score it, record activity. |

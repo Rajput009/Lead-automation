@@ -125,76 +125,7 @@ def register_team_routes(app: Flask) -> None:
 
 
 def register_notification_routes(app: Flask) -> None:
-    from .app import clean_text, current_user, get_db, iso_datetime, local_today, make_id, parse_json_object, require_auth, serialize_notification
-
-    def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: bool) -> None:
-        now = iso_datetime()
-        today = local_today().isoformat()
-
-        if is_admin:
-            followups = conn.execute(
-                """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
-                   WHERE f.status='Pending' AND f.due_at<=? ORDER BY f.due_at LIMIT 100""",
-                (now,),
-            ).fetchall()
-        else:
-            followups = conn.execute(
-                """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
-                   WHERE f.status='Pending' AND f.due_at<=? AND f.agent_id=? AND l.agent_id=?
-                   ORDER BY f.due_at LIMIT 100""",
-                (now, user_id, user_id),
-            ).fetchall()
-
-        for item in followups:
-            conn.execute(
-                """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
-                   VALUES (?,?,?,?,?,?,?,NULL)""",
-                (
-                    f"followup_due_{item['id']}", item["agent_id"], item["lead_id"], "followup",
-                    f"{item['type']} due", f"{item['lead_name']} · {item['notes'] or 'Follow-up scheduled'}", now,
-                ),
-            )
-        active_followup_notifications = {f"followup_due_{item['id']}" for item in followups}
-
-        if is_admin:
-            payments = conn.execute(
-                """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
-                   FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
-                   WHERE i.status<>'Paid' AND i.due_date<=? ORDER BY i.due_date LIMIT 100""",
-                (today,),
-            ).fetchall()
-        else:
-            payments = conn.execute(
-                """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
-                   FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
-                   WHERE i.status<>'Paid' AND i.due_date<=? AND p.agent_id=? AND l.agent_id=?
-                   ORDER BY i.due_date LIMIT 100""",
-                (today, user_id, user_id),
-            ).fetchall()
-
-        for item in payments:
-            outstanding = max(0, int(item["amount"] or 0) - int(item["paid_amount"] or 0))
-            conn.execute(
-                """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
-                   VALUES (?,?,?,?,?,?,?,NULL)""",
-                (
-                    f"payment_due_{item['id']}", item["agent_id"], item["lead_id"], "payment",
-                    "Overdue payment" if item["due_date"] < today else "Payment due today",
-                    f"{item['lead_name']} · {item['property_title']} · PKR {outstanding:,}", now,
-                ),
-            )
-        active_payment_notifications = {f"payment_due_{item['id']}" for item in payments}
-        active_notification_ids = active_followup_notifications | active_payment_notifications
-
-        stale = conn.execute(
-            """SELECT id FROM notifications WHERE user_id=? AND read_at IS NULL
-               AND (id LIKE 'followup_due_%' OR id LIKE 'payment_due_%')""",
-            (user_id,),
-        ).fetchall()
-        for item in stale:
-            if item["id"] not in active_notification_ids:
-                conn.execute("UPDATE notifications SET read_at=? WHERE id=?", (now, item["id"]))
-        conn.commit()
+    from .app import clean_text, current_user, get_db, iso_datetime, make_id, parse_json_object, require_auth, serialize_notification, sync_due_notifications
 
     @app.get("/api/notifications")
     @require_auth

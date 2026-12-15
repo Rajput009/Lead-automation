@@ -5,7 +5,7 @@ The contract below is implemented by the Flask/SQLite service in `backend/app.py
 ## Request and response conventions
 
 - Requests use JSON and `Accept: application/json`; the browser includes credentials and sends `Authorization: Bearer <token>` when the login response supplies a token.
-- For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
+- For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. When the client accepts gzip, the proxy compresses JSON/text API responses on the wire; payloads, status codes, headers other than `Content-Encoding`/`Vary`/`Content-Length`, and application behavior are unchanged. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
 - Successful endpoints may return the object/array directly or wrap it as `{ "data": <payload> }`.
 - Errors should return a non-2xx status and `{ "message": "Human-readable explanation" }` (or `{ "error": "..." }`).
 - Timestamps should be ISO 8601. Date-only fields use `YYYY-MM-DD`.

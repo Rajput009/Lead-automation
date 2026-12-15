@@ -102,4 +102,14 @@ test('the dev server serves the frontend and forwards same-origin API requests',
   assert.equal(payload.authorization, 'Bearer test-token');
   assert.equal(payload.idempotencyKey, 'retry-key-001');
   assert.deepEqual(JSON.parse(payload.body), { source: 'Referral' });
+
+  const compressedApi = await fetch(base + '/api/ping', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(compressedApi.status, 200);
+  assert.equal(compressedApi.headers.get('content-encoding'), 'gzip');
+  assert.equal(compressedApi.headers.get('vary'), 'Accept-Encoding');
+  assert.equal((await compressedApi.json()).method, 'GET');
+  const identityApi = await fetch(base + '/api/ping', { headers: { 'Accept-Encoding': 'identity' } });
+  assert.equal(identityApi.status, 200);
+  assert.equal(identityApi.headers.get('content-encoding'), null);
+  assert.equal(identityApi.headers.get('vary'), 'Accept-Encoding');
 });

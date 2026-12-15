@@ -9,6 +9,7 @@ import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +28,18 @@ const MIME = {
 };
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
 const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg', '.md', '.csv', '.txt']);
+const API_COMPRESSIBLE_TYPES = /^(?:application\/json|text\/|image\/svg\+xml|application\/javascript)/i;
 const compressionCache = new Map();
+
+function prefersGzip(req) {
+  return /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+}
+
+function appendVary(headers) {
+  const current = headers.vary;
+  if (!current) headers.vary = 'Accept-Encoding';
+  else if (!/\bAccept-Encoding\b/i.test(String(current))) headers.vary = `${current}, Accept-Encoding`;
+}
 
 function fileEtag(stat) {
   return `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
@@ -99,7 +111,19 @@ function proxyApi(req, res, requestUrl) {
       if (!HOP_BY_HOP.has(name.toLowerCase())) responseHeaders[name] = apiRes.headers[name];
     });
     responseHeaders['X-Content-Type-Options'] = 'nosniff';
-    res.writeHead(apiRes.statusCode || 502, responseHeaders);
+    const status = apiRes.statusCode || 502;
+    const contentType = String(responseHeaders['content-type'] || '');
+    const hasBody = req.method !== 'HEAD' && status !== 204 && status !== 304;
+    const negotiable = hasBody && !responseHeaders['content-encoding'] && API_COMPRESSIBLE_TYPES.test(contentType);
+    if (negotiable) appendVary(responseHeaders);
+    if (negotiable && prefersGzip(req)) {
+      delete responseHeaders['content-length'];
+      responseHeaders['content-encoding'] = 'gzip';
+      res.writeHead(status, responseHeaders);
+      pipeline(apiRes, zlib.createGzip({ level: 6 }), res, () => {});
+      return;
+    }
+    res.writeHead(status, responseHeaders);
     apiRes.pipe(res);
   });
   upstream.on('error', (error) => {

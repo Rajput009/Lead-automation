@@ -108,6 +108,15 @@ class BugFixTests(unittest.TestCase):
         self.assertEqual(via_lead.status_code, 409, via_lead.get_data(as_text=True))
         self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Sold")
 
+        # Marking the sale lost is equally destructive: it would release a unit
+        # that has already been sold, so every non-Won transition must fail.
+        lost = self.client.patch(f"/api/deals/{deal['id']}", json={"stage": "Closed Lost"}, headers=self.admin)
+        self.assertEqual(lost.status_code, 409, lost.get_data(as_text=True))
+        via_lead_lost = self.client.patch(f"/api/leads/{lead['id']}", json={"status": "Closed Lost"}, headers=self.admin)
+        self.assertEqual(via_lead_lost.status_code, 409, via_lead_lost.get_data(as_text=True))
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Sold")
+        self.assertEqual(self.client.get(f"/api/leads/{lead['id']}", headers=self.admin).get_json()["status"], "Closed Won")
+
     # --- 3. open self-registration -----------------------------------------------------------
     def test_self_registration_is_disabled_by_default(self) -> None:
         outsider = self.app.test_client()
@@ -207,6 +216,17 @@ class BugFixTests(unittest.TestCase):
         finally:
             conn.close()
 
+        # A later GET returns the persisted snapshot in the same response shape
+        # as a live computation (the UI keys its status pill off these fields).
+        stored = self.client.get(f"/api/leads/{lead['id']}/matches", headers=self.admin)
+        self.assertEqual(stored.status_code, 200)
+        body = stored.get_json()
+        self.assertEqual(body["status"], "exact_match", body)
+        self.assertEqual(len(body["items"]), len(body["matches"]))
+        self.assertEqual(body["alternatives"], [])
+        self.assertTrue(body["message"])
+        self.assertIn("generatedAt", body)
+
     # --- 7. strict request fields and prediction inputs -------------------------------------
     def test_unknown_lead_fields_are_rejected_instead_of_silently_dropped(self) -> None:
         payload = self._lead_payload(budgetMinimum=5)  # typo for budgetMin
@@ -217,6 +237,21 @@ class BugFixTests(unittest.TestCase):
         lead = self.client.post("/api/leads", json=self._lead_payload(), headers=self.admin).get_json()
         patched = self.client.patch(f"/api/leads/{lead['id']}", json={"budgetMinimum": 5}, headers=self.admin)
         self.assertEqual(patched.status_code, 400)
+
+    def test_import_skips_rows_with_unknown_fields(self) -> None:
+        rows = [
+            self._lead_payload(name="Good Import", email="good-import@example.com", phone="+92 300 7000001"),
+            self._lead_payload(
+                name="Bad Import", email="bad-import@example.com", phone="+92 300 7000002", budgetMinimum=5
+            ),
+        ]
+        response = self.client.post("/api/leads/import", json={"rows": rows}, headers=self.admin)
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        body = response.get_json()
+        self.assertEqual(body["imported"], 1)
+        self.assertEqual(body["skippedCount"], 1)
+        self.assertEqual(body["skipped"][0]["index"], 1)
+        self.assertIn("budgetMinimum", body["skipped"][0]["reason"])
 
     def test_prediction_rejects_non_text_categories_but_allows_unseen_ones(self) -> None:
         # Non-string values used to be stringified into a meaningless category and

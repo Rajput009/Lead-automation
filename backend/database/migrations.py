@@ -3,8 +3,9 @@
 Each migration runs exactly once and inside its own ``BEGIN IMMEDIATE``
 transaction, so a failure rolls back cleanly and the previous version stays
 intact and retryable. A database created by the earlier prototype (tables but no
-``schema_migrations`` row) is baselined at the current version without replaying
-``CREATE`` statements, so existing installs upgrade without touching data.
+``schema_migrations`` row) is normalised with the idempotent declarative schema
+(missing newer tables are created without touching existing rows) and then
+baselined at the current version, so existing installs upgrade without data loss.
 """
 from __future__ import annotations
 
@@ -151,6 +152,20 @@ def _connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+def _upgrade_migration_table(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the first migration table shipped.
+
+    Databases created before the description column existed (including the
+    current production schema) must be upgraded before any new version row is
+    written, otherwise ``_record`` fails with "no column named description".
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    if exists:
+        ensure_column(conn, "schema_migrations", "description", "TEXT NOT NULL DEFAULT ''")
+
+
 def _applied_versions(conn: sqlite3.Connection) -> set[int]:
     has_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
@@ -213,10 +228,12 @@ def _apply_migration(conn: sqlite3.Connection, migration: Migration) -> None:
 def _baseline_legacy_database(conn: sqlite3.Connection) -> None:
     """Mark an existing prototype database as current after normalising it.
 
-    A pre-migration database already contains the schema, so the bootstrap DDL
-    is skipped; only the additive statements run, then the version is recorded.
+    The declarative schema runs first so tables added after the prototype was
+    created (for example ``password_resets`` and ``auth_rate_limits``) exist
+    before later migrations create indexes on them. All ``CREATE`` statements
+    are ``IF NOT EXISTS``, so existing rows are preserved.
     """
-    conn.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_TABLE)
+    conn.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_TABLE + "\n" + SCHEMA)
     try:
         for migration in MIGRATIONS:
             migration.apply(conn)
@@ -235,6 +252,7 @@ def initialize_database(app) -> None:
     path = str(app.config["DATABASE"])
     conn = _connect(path)
     try:
+        _upgrade_migration_table(conn)
         applied = _applied_versions(conn)
         if not applied and _has_legacy_schema(conn):
             _baseline_legacy_database(conn)

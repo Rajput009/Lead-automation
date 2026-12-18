@@ -100,6 +100,81 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(tables, [])
             initialize_database(app)
 
+    def test_database_from_older_migration_table_shape_upgrades(self) -> None:
+        """A schema_migrations table without ``description`` must upgrade, not crash."""
+        with tempfile.TemporaryDirectory() as temp:
+            db_path = Path(temp) / "older-table.sqlite3"
+            app = self.make_app(db_path)
+            initialize_database(app)
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(
+                    """
+                    ALTER TABLE schema_migrations RENAME TO schema_migrations_old;
+                    CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                    INSERT INTO schema_migrations(version, applied_at)
+                        SELECT version, applied_at FROM schema_migrations_old;
+                    DROP TABLE schema_migrations_old;
+                    """
+                )
+                conn.commit()
+                before = conn.execute("SELECT version,applied_at FROM schema_migrations ORDER BY version").fetchall()
+            finally:
+                conn.close()
+
+            initialize_database(app)
+
+            conn = sqlite3.connect(db_path)
+            try:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(schema_migrations)")}
+                self.assertIn("description", columns)
+                self.assertEqual(
+                    conn.execute("SELECT version,applied_at FROM schema_migrations ORDER BY version").fetchall(),
+                    before,
+                )
+                self.assertEqual(
+                    conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone(),
+                    (SCHEMA_VERSION,),
+                )
+            finally:
+                conn.close()
+
+    def test_legacy_database_missing_newer_tables_baselines_without_data_loss(self) -> None:
+        """A prototype database predating password_resets/auth_rate_limits must upgrade."""
+        with tempfile.TemporaryDirectory() as temp:
+            db_path = Path(temp) / "legacy.sqlite3"
+            app = self.make_app(db_path)
+            initialize_database(app)
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("UPDATE users SET name='Preserved synthetic admin' WHERE id='u_admin'")
+                conn.execute("DROP TABLE password_resets")
+                conn.execute("DROP TABLE auth_rate_limits")
+                conn.execute("DROP TABLE schema_migrations")
+                conn.commit()
+                leads_before = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+            finally:
+                conn.close()
+
+            initialize_database(app)
+
+            conn = sqlite3.connect(db_path)
+            try:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertIn("password_resets", tables)
+                self.assertIn("auth_rate_limits", tables)
+                self.assertEqual(
+                    conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone(),
+                    (SCHEMA_VERSION,),
+                )
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0], leads_before)
+                self.assertEqual(
+                    conn.execute("SELECT name FROM users WHERE id='u_admin'").fetchone()[0],
+                    "Preserved synthetic admin",
+                )
+            finally:
+                conn.close()
+
     def test_concurrent_initialization_on_empty_db_is_serialized(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             db_path = Path(temp) / "concurrent.sqlite3"

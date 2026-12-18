@@ -62,10 +62,13 @@ jobs:
         run: |
           docker run -d --name estateiq-ci -p 8000:8000 \
             -e ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET=ci-test-secret \
-            -e ESTATEIQ_ENV=production -e ESTATEIQ_SEED_DEMO_DATA=1 \
-            -e ESTATEIQ_COOKIE_SECURE=0 estateiq:ci
+            -e ESTATEIQ_ENV=production -e ESTATEIQ_SEED_DEMO_DATA=0 \
+            -e ESTATEIQ_COOKIE_SECURE=1 estateiq:ci
           for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/api/health; then exit 0; fi
+            if curl -fsS http://127.0.0.1:8000/api/health; then
+              docker exec estateiq-ci python -c "from backend.scoring import predict; result = predict({'source': 'Referral', 'propertyType': 'House', 'budget': 15000000, 'purpose': 'Buy', 'timeline': 'Immediate', 'hasEmail': 1, 'hasPhone': 1, 'followupsDone': 0, 'daysSinceLastContact': 0}); assert result['score'] >= 0 and result['modelVersion'], result; print('scoring smoke test passed', result['score'])"
+              exit 0
+            fi
             sleep 2
           done
           docker logs estateiq-ci

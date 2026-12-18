@@ -213,6 +213,26 @@ class HardeningTests(unittest.TestCase):
         revoked = self.client.get("/api/auth/me", headers=agent)
         self.assertEqual(revoked.status_code, 401)
 
+    def test_admin_password_reset_enforces_password_policy(self) -> None:
+        admin = self.auth()
+        created = self.client.post(
+            "/api/team",
+            json={"name": "Policy Test", "email": "policy.test@example.com", "password": "Tidal-Garden-77", "role": "agent"},
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        agent_id = created.get_json()["id"]
+
+        common = self.client.patch(f"/api/team/{agent_id}", json={"newPassword": "password"}, headers=admin)
+        self.assertEqual(common.status_code, 400, common.get_data(as_text=True))
+        self.assertEqual(common.get_json()["code"], "weak_password")
+
+        personal = self.client.patch(
+            f"/api/team/{agent_id}", json={"newPassword": "Policy-Test-Secret-1"}, headers=admin
+        )
+        self.assertEqual(personal.status_code, 400, personal.get_data(as_text=True))
+        self.assertEqual(personal.get_json()["code"], "weak_password")
+
     def test_secure_cookie_flag_follows_configuration(self) -> None:
         self.app.config["SESSION_COOKIE_SECURE"] = True
         response = self.client.post(

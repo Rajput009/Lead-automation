@@ -7,7 +7,7 @@ The contract below is implemented by the Flask/SQLite service in `backend/app.py
 - Every API response carries `X-Request-Id` (echoing a client-supplied value when present); quote it when reporting a problem. Responses also carry `Cache-Control: no-store`, a strict `Content-Security-Policy`, and standard framing/referrer hardening headers.
 
 - Requests use JSON and `Accept: application/json`; the browser includes credentials and sends `Authorization: Bearer <token>` when the login response supplies a token.
-- For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
+- For local integration, set `apiBaseUrl: '/api'` and run the included Node dev server with `ESTATEIQ_API_TARGET` set to the Flask server origin. The proxy forwards `/api/*` server-side, so the browser stays same-origin and no browser CORS exception is needed. When the client accepts gzip, the proxy compresses JSON/text API responses on the wire; payloads, status codes, headers other than `Content-Encoding`/`Vary`/`Content-Length`, and application behavior are unchanged. In Arena previews, never point browser code at `localhost` or `127.0.0.1`.
 - Successful endpoints may return the object/array directly or wrap it as `{ "data": <payload> }`.
 - Errors return a non-2xx status and `{ "message": "Human-readable explanation", "code": "stable-slug" }`. Branch on `code`, not on `message` wording. Codes: `invalid_request`, `weak_password`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `rate_limited`, `model_unavailable`, `service_unavailable`, `internal_error`.
 - Timestamps should be ISO 8601. Date-only fields use `YYYY-MM-DD`.
@@ -67,7 +67,7 @@ Session tokens are accepted only in `Authorization`, `X-EstateIQ-Token`, or Http
 
 Login, registration, password recovery, and public inquiries use configurable per-client fixed-window limits. **Login counts failed credentials; successful login clears that client’s failed-attempt bucket; successful logins aren’t added.** Registration + password recovery + public inquiry attempts count per request. Blocked requests return `429` + `Retry-After`. Defaults: login/register 5 per 15 minutes; forgot/reset/inquiry 10 per 15 minutes. Set `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS`, `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS`, `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET`. `RESET_RATE_LIMIT_ATTEMPTS` is also retained for explicit app configuration.
 
-Set `ESTATEIQ_TRUSTED_PROXY_COUNT` **only** when the API is behind that number of trusted proxies replacing `X-Forwarded-For`; never trust client-supplied forwarding headers. Bundled local proxy replaces incoming forwarding address with actual `req.socket.remoteAddress`. Without trusted proxy configuration, direct `request.remote_addr` is used. `devCode` is omitted unless `ESTATEIQ_DEMO_RESET=1` is explicitly enabled for synthetic local/demo recovery.
+Set `ESTATEIQ_TRUSTED_PROXY_COUNT` **only** when the API is behind that number of trusted proxies replacing `X-Forwarded-For`; never trust client-supplied forwarding headers. When an upstream trusted edge (for example Caddy) already supplies a single client address in `X-Forwarded-For`, the bundled local proxy preserves it; without an upstream value (plain local development) it falls back to `req.socket.remoteAddress`. Without trusted proxy configuration, direct `request.remote_addr` is used, so forwarded headers are ignored. `devCode` is omitted unless `ESTATEIQ_DEMO_RESET=1` is explicitly enabled for synthetic local/demo recovery.
 
 ### `POST /auth/register`
 
@@ -78,6 +78,10 @@ Public registration should create a restricted `agent` account only. Admin creat
 ### `GET /auth/me`
 
 Authenticated current-user response with safe serialized fields. Frontend uses it to refresh cached `role`, `name`, `email`, and profile information; backend authorization always re-reads current server-side user data.
+
+### `GET /bootstrap`
+
+One authenticated shell request returning `user` (same safe fields as `/auth/me`), `unreadCount`, and `followupCounts` (`today`, `overdue`). It synchronizes due reminder notifications exactly like `GET /notifications`, while follow-up counts use the same pending/due-date rules and agent scope as `GET /followups`. The frontend shell calls it once per page instead of separate `/auth/me`, `/notifications`, and two follow-up bucket requests; `/auth/me` remains available for explicit refreshes and older clients.
 
 ### `POST /auth/forgot`
 
@@ -130,7 +134,11 @@ The lead shape used by the UI:
 }
 ```
 
-The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. `POST /leads` and `PATCH /leads/{id}` reject unknown request fields with `400` (`invalid_request`) instead of silently ignoring typos. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. If a lead has a Deal, `PATCH /leads/{id}` changing `status` updates the Deal atomically and may only move to a Deal stage. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
+
+### `POST /leads/import`
+
+Bulk-creates up to 500 leads in one batch (`{ "rows": [ ... ] }`, where each row uses the same fields as `POST /leads`). Requires authentication; agents' rows are always assigned to themselves and duplicate detection is owner-scoped. Each row is validated independently: unknown fields, invalid values, duplicates (within the batch or existing records), and unavailable agents are skipped with an `{ index, reason }` entry rather than failing the whole batch. Returns `201` with `{ created, skipped, imported, skippedCount }`. Scoring runs once over the batch with the same trained model; if the model is unavailable, the whole import rolls back and returns `503`.
 
 ### `POST /ml/predict`
 
@@ -196,7 +204,7 @@ Creates one **Booking** per lead for an available property. `POST /deals` takes 
 
 ### `GET /deals`, `PATCH /deals/{id}`
 
-Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`, conflicting property ownership, invalid-stage atomic rollback, and concurrent updates are checked transactionally. Lead `status`, Deal `stage`, and property `status` stay synchronized; invalid Lead stages on a Deal are rejected and rolled back. A Deal-only lead can be removed only when no financial plan/payment history exists; removing its last active Deal releases property when no other active Deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact. Deal `agreedPrice`, `bookingAmount`, and notes can be created and edited; `bookingAmount` cannot exceed `agreedPrice`. They are PKR whole-number Deal fields, not automatic payments, and are not automatically converted into payment-plan or installment amounts. `Flat`, `Booking`, property/deal/payment linkage, and relative `imageUrl` / existing image paths remain supported.
+Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold` and is terminal: any later stage change to that deal (including `Closed Lost`, `Booking`, or `Negotiation`), directly or through the lead's `status`, returns `409` so sold inventory cannot be released by a stage edit. `Closed Lost` releases property when no other active deal remains. `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`, conflicting property ownership, invalid-stage atomic rollback, and concurrent updates are checked transactionally. Lead `status`, Deal `stage`, and property `status` stay synchronized; invalid Lead stages on a Deal are rejected and rolled back. A Deal-only lead can be removed only when no financial plan/payment history exists; removing its last active Deal releases property when no other active Deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact. Deal `agreedPrice`, `bookingAmount`, and notes can be created and edited; `bookingAmount` cannot exceed `agreedPrice`. They are PKR whole-number Deal fields, not automatic payments, and are not automatically converted into payment-plan or installment amounts. `Flat`, `Booking`, property/deal/payment linkage, and relative `imageUrl` / existing image paths remain supported.
 
 ## Public inquiries
 
@@ -208,7 +216,7 @@ Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budg
 
 - `GET /team` — list active + inactive users.
 - `POST /team` — `name`, `email`, `password`, `role`, `phone`, `title`, `active`. Role `admin` or `agent`.
-- `PATCH /team/{id}` — update `name`, `email`, `phone`, `title`, `role`, `active`, `newPassword`. Admin-generated password reset. At least one active admin remains. Deactivation revokes sessions. Duplicate emails rejected. Password hashes, plaintext passwords, and `newPassword` are never returned. Mock applies matching basic validation, duplicate/role/active checks, password reset checks, last-active-admin protection, session revocation, current-role reload, sanitized output, and per-user scope for development tests; it does not encrypt persisted synthetic demo data or replace Live server authorization.
+- `PATCH /team/{id}` — update `name`, `email`, `phone`, `title`, `role`, `active`, `newPassword`. Admin-generated password reset; `newPassword` is subject to the same configurable password policy (length, common-password denylist, and no reuse of the account's email or name) as self-service registration and reset. At least one active admin remains. Deactivation revokes sessions. Duplicate emails rejected. Password hashes, plaintext passwords, and `newPassword` are never returned. Mock applies matching basic validation, duplicate/role/active checks, password reset checks, last-active-admin protection, session revocation, current-role reload, sanitized output, and per-user scope for development tests; it does not encrypt persisted synthetic demo data or replace Live server authorization.
 
 ## Notifications
 
@@ -232,8 +240,9 @@ Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budg
 - `GET /ml/metrics` — returns model algorithm/version, training/test row counts, `accuracy`, `precision`, `recall`, `f1`, `rocAuc`, `trainedAt`, `evaluated`, and optional `featureImportance` array. Metric values are fractions from 0 to 1. The current rule baseline responds with `evaluated: false`, zero row counts, null metrics and no feature-importance ranking; it does **not** claim to be a trained model.
 - `POST /demo/reset` — local development only. It requires an authenticated admin and is disabled unless `ESTATEIQ_DEMO_RESET=1` is set. Never enable this in a deployed service.
 - `GET /health` is available at `/api/health` and reports service/database status; it does not require authentication.
+- `GET /backup` — admin-only download of a consistent SQLite snapshot, copied with SQLite's online backup API and checkpointed to a single file rather than streaming the live WAL database. The default filename is `estateiq-backup-<UTC timestamp>.sqlite3`.
 
-The dashboard and analytics pages currently aggregate lead data in the browser. A future version can replace those calculations with dedicated summary endpoints without changing the visible page contract.
+The dashboard, analytics, follow-ups, and payments pages currently aggregate lead/follow-up data in the browser by walking bounded pages via `fields=summary` where available. The walk continues until the server reports no next page (or an explicit caller-supplied `max` is reached), so totals are not silently truncated at a fixed row count. A future version can replace those calculations with dedicated summary endpoints without changing the visible page contract.
 
 ## Implemented backend security and storage notes
 

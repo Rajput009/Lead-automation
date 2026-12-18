@@ -638,6 +638,20 @@ test('mock Flat matching, real zero price, and relative image path are preserved
   assert.equal(saved.imageUrl, '/assets/img/prop-house.jpg');
 });
 
+test('mock bootstrap aggregates the shell user, follow-up badges and unread count', async () => {
+  const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
+  const bootstrap = await EQ.api.getBootstrap();
+  const today = await EQ.api.getFollowups({ bucket: 'today' });
+  const overdue = await EQ.api.getFollowups({ bucket: 'overdue' });
+  const notifications = await EQ.api.getNotifications();
+  assert.equal(bootstrap.user.id, 'u_admin');
+  assert.equal(bootstrap.followupCounts.today, today.length);
+  assert.equal(bootstrap.followupCounts.overdue, overdue.length);
+  assert.equal(bootstrap.unreadCount, notifications.unreadCount);
+  assert.ok(!Object.prototype.hasOwnProperty.call(bootstrap.user, 'password'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(bootstrap.user, 'passwordHash'));
+});
+
 test('mock matching summary aggregates up to 50 in one scoped request', async () => {
   const { EQ } = createApp(); await EQ.auth.login('admin@estateiq.com', 'Admin@123');
   const summary = await EQ.api.getMatchingSummary();
@@ -810,4 +824,40 @@ test('aggregate pages fetch leads and follow-ups in bounded pages, not one unbou
   assert.equal(followups.length, 250);
   assert.ok(followups.every((row) => row.id.startsWith('lead_')), 'follow-up rows come from the paged envelope');
   assert.equal(seen.filter((url) => url.includes('/followups')).length, 3);
+});
+
+test('aggregate walk is not silently truncated above 5,000 rows and still honours an explicit max', async () => {
+  const seen = [];
+  const total = 5001;
+  const fakeFetch = (url) => {
+    seen.push(String(url));
+    const page = Number(new URL(String(url), 'http://x').searchParams.get('page') || 1);
+    const pageSize = Number(new URL(String(url), 'http://x').searchParams.get('pageSize'));
+    const start = (page - 1) * pageSize;
+    const items = Array.from({ length: Math.max(0, Math.min(pageSize, total - start)) }, (_, index) => ({
+      id: `lead_${start + index}`
+    }));
+    return Promise.resolve({
+      ok: true,
+      text: () => Promise.resolve(JSON.stringify({
+        items,
+        pagination: { page, pageSize, totalItems: total, totalPages: Math.ceil(total / pageSize), hasNext: start + items.length < total }
+      }))
+    });
+  };
+  const { EQ, localStorage } = createApp(fakeFetch);
+  EQ.CONFIG.apiBaseUrl = '/api';
+  localStorage.setItem(EQ.CONFIG.storageKeys.session, JSON.stringify({
+    user: { id: 'u_admin', name: 'Admin', email: 'admin@example.com', role: 'admin' },
+    token: 'opaque-api-token', expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString()
+  }));
+
+  const leads = await EQ.api.getAllLeads({}, { summary: true, pageSize: 2500 });
+  assert.equal(leads.length, total, 'all rows are returned instead of stopping at 5,000');
+  assert.equal(seen.length, 3, 'the walk follows pagination to the last partial page');
+
+  seen.length = 0;
+  const bounded = await EQ.api.getAllLeads({}, { summary: true, pageSize: 1000, max: 1500 });
+  assert.equal(bounded.length, 1500, 'an explicit max remains available to callers that want a bound');
+  assert.equal(seen.length, 2);
 });

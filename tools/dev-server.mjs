@@ -27,6 +27,40 @@ const MIME = {
   '.md': 'text/markdown; charset=utf-8', '.pdf': 'application/pdf'
 };
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
+const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg', '.md', '.csv', '.txt']);
+const COMPRESSIBLE_TYPES = /^(?:application\/json|text\/|image\/svg\+xml|application\/javascript)/i;
+const compressionCache = new Map();
+
+function prefersGzip(req) {
+  return /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+}
+
+function appendVary(headers) {
+  const current = headers.vary;
+  if (!current) headers.vary = 'Accept-Encoding';
+  else if (!/\bAccept-Encoding\b/i.test(String(current))) headers.vary = `${current}, Accept-Encoding`;
+}
+
+function fileEtag(stat) {
+  return `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+}
+
+function isFresh(req, etag) {
+  const values = String(req.headers['if-none-match'] || '').split(',');
+  return values.some((value) => {
+    const tag = value.trim();
+    return tag === etag || tag === `W/${etag}` || tag === '*';
+  });
+}
+
+function gzippedFile(filePath, etag) {
+  const cached = compressionCache.get(filePath);
+  if (cached && cached.etag === etag) return cached.body;
+  const body = zlib.gzipSync(fs.readFileSync(filePath), { level: 6 });
+  compressionCache.set(filePath, { etag, body });
+  while (compressionCache.size > 32) compressionCache.delete(compressionCache.keys().next().value);
+  return body;
+}
 
 // Defence in depth for the browser surface. The UI ships no inline scripts and
 // no third-party origins, so a strict policy is affordable; 'unsafe-inline' is
@@ -52,36 +86,6 @@ const SECURITY_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Content-Security-Policy': CONTENT_SECURITY_POLICY
 };
-
-// Compressible payloads. JSON API responses at CRM scale are ~90% redundant,
-// and clients are usually on the far side of a network, so this is the single
-// largest user-visible latency win.
-const COMPRESSIBLE_TYPES = /^(?:application\/json|text\/|image\/svg\+xml|application\/javascript)/i;
-const SQUASH_DEFAULT_MIN_BYTES = 1024;
-const COMPRESSIBLE_EXTENSIONS = /\.(?:js|mjs|css|json|svg|html|csv|txt|md)$/i;
-
-function prefersGzip(req) {
-  return /\bgzip\b/i.test(req.headers['accept-encoding'] || '');
-}
-
-/** Stream-compress a buffer or upstream response when the client accepts gzip. */
-function squash(req, res, headers, statusCode, source, minBytes) {
-  const threshold = minBytes === undefined ? SQUASH_DEFAULT_MIN_BYTES : minBytes;
-  const type = headers['content-type'] || headers['Content-Type'] || '';
-  if (!prefersGzip(req) || !COMPRESSIBLE_TYPES.test(type)) return false;
-  if (source === null && Number(headers['content-length'] || 0) < threshold) return false;
-  const output = { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' };
-  delete output['content-length'];
-  delete output['Content-Length'];
-  res.writeHead(statusCode, output);
-  const gzip = zlib.createGzip({ level: zlib.constants.Z_BEST_SPEED });
-  if (source === null) {
-    res.end();
-    return true;
-  }
-  pipeline(source, gzip, res, () => {});
-  return true;
-}
 
 function send(res, status, type, body) {
   res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-store' });
@@ -115,10 +119,15 @@ function proxyApi(req, res, requestUrl) {
     if (!HOP_BY_HOP.has(lowerName) && lowerName !== 'x-forwarded-for' && lowerName !== 'x-real-ip') headers[name] = req.headers[name];
   });
 
-  // This proxy is the trusted hop for the local API. Replace any client-supplied
-  // forwarded address instead of trusting or concatenating it.
+  // Caddy is the trusted edge hop and replaces X-Forwarded-For with the client
+  // address before forwarding here. Preserve that value so Flask (configured
+  // with ESTATEIQ_TRUSTED_PROXY_COUNT=1) resolves the real client address.
+  // Without an upstream value - local development - fall back to the socket
+  // peer so the rate limiter still has a per-client key.
+  const forwardedFor = String(req.headers['x-forwarded-for'] || '').trim();
   const remoteAddress = req.socket.remoteAddress || '';
-  if (remoteAddress) headers['X-Forwarded-For'] = remoteAddress;
+  if (forwardedFor) headers['X-Forwarded-For'] = forwardedFor;
+  else if (remoteAddress) headers['X-Forwarded-For'] = remoteAddress;
   const hasAuthorization = Boolean(headers.authorization || headers.Authorization);
   const hasSessionCookie = String(headers.cookie || '').includes('estateiq_session=');
   console.log(
@@ -132,8 +141,19 @@ function proxyApi(req, res, requestUrl) {
       if (!HOP_BY_HOP.has(name.toLowerCase())) responseHeaders[name] = apiRes.headers[name];
     });
     Object.entries(SECURITY_HEADERS).forEach(([name, value]) => { responseHeaders[name] = value; });
-    if (squash(req, res, responseHeaders, apiRes.statusCode || 502, apiRes)) return;
-    res.writeHead(apiRes.statusCode || 502, responseHeaders);
+    const status = apiRes.statusCode || 502;
+    const contentType = String(responseHeaders['content-type'] || '');
+    const hasBody = req.method !== 'HEAD' && status !== 204 && status !== 304;
+    const negotiable = hasBody && !responseHeaders['content-encoding'] && COMPRESSIBLE_TYPES.test(contentType);
+    if (negotiable) appendVary(responseHeaders);
+    if (negotiable && prefersGzip(req)) {
+      delete responseHeaders['content-length'];
+      responseHeaders['content-encoding'] = 'gzip';
+      res.writeHead(status, responseHeaders);
+      pipeline(apiRes, zlib.createGzip({ level: 6 }), res, () => {});
+      return;
+    }
+    res.writeHead(status, responseHeaders);
     apiRes.pipe(res);
   });
   upstream.on('error', (error) => {
@@ -177,26 +197,36 @@ function serveStatic(req, res, requestUrl) {
     if (!isPublicFile(filePath)) throw new Error('File is outside the public asset allowlist');
     const finalStat = fs.statSync(filePath);
     if (!finalStat.isFile()) throw new Error('Not a file');
-    const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    const extension = path.extname(filePath).toLowerCase();
+    const type = MIME[extension] || 'application/octet-stream';
+    const etag = fileEtag(finalStat);
+    const compressible = COMPRESSIBLE.has(extension);
     const headers = {
       ...SECURITY_HEADERS,
       'Content-Type': type,
-      'Cache-Control': /\.(?:html|js|mjs|css)$/.test(filePath) ? 'no-cache' : 'public, max-age=3600'
+      'ETag': etag,
+      'Cache-Control': /^(?:\.html|\.js|\.mjs|\.css)$/.test(extension) ? 'no-cache' : 'public, max-age=3600'
     };
-    if (req.method === 'HEAD') {
-      headers['Content-Length'] = finalStat.size;
-      res.writeHead(200, headers);
+    if (compressible) headers['Vary'] = 'Accept-Encoding';
+    if (isFresh(req, etag)) {
+      res.writeHead(304, headers);
       res.end();
       return;
     }
-    // Compress text assets in flight; binary assets stream unchanged.
-    if (COMPRESSIBLE_EXTENSIONS.test(filePath) && prefersGzip(req) && finalStat.size >= SQUASH_DEFAULT_MIN_BYTES) {
-      squash(req, res, headers, 200, fs.createReadStream(filePath), 0);
+    if (compressible) {
+      const acceptsGzip = prefersGzip(req);
+      const body = acceptsGzip ? gzippedFile(filePath, etag) : fs.readFileSync(filePath);
+      if (acceptsGzip) headers['Content-Encoding'] = 'gzip';
+      headers['Content-Length'] = body.length;
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') res.end();
+      else res.end(body);
       return;
     }
     headers['Content-Length'] = finalStat.size;
     res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
+    if (req.method === 'HEAD') res.end();
+    else fs.createReadStream(filePath).pipe(res);
   } catch (error) {
     send(res, 404, 'text/plain; charset=utf-8', 'Not Found');
   }

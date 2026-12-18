@@ -61,6 +61,7 @@ makes each module testable and replaceable on its own.
 3. The handler opens a write transaction with `database.transaction()` **before** reading the records it authorises, so a stale owner cannot act on a reassigned record.
 4. `after_request` adds security headers and emits one structured JSON log line (method, path, status, duration, request id, user id).
 5. Any `ApiError`, integrity error, or unexpected exception becomes a JSON body with `message` + `code` and an appropriate status.
+6. The frontend shell calls `GET /api/bootstrap` once per page for the current user, unread count, and scoped follow-up badges. It and `GET /api/notifications` share `support.core.sync_due_notifications`, so due reminders are created/retired identically whichever endpoint runs first.
 
 ### Error contract
 
@@ -82,10 +83,10 @@ Clients branch on `code`; `message` stays human-readable and may change wording.
 ## Data layer
 
 - **Schema as code** (`backend/database/schema.py`): every check constraint, foreign key, index, and the delete-protection trigger live in one readable script.
-- **Versioned migrations** (`backend/database/migrations.py`): each migration runs once, inside `BEGIN IMMEDIATE`, and records its version with a description and timestamp. A failure rolls back the whole step and leaves the previous version intact and retryable.
-- **Legacy baseline**: a database created before this change (tables but no `schema_migrations` rows) is normalised and stamped at the current version instead of being re-created, so existing installs upgrade in place without data loss.
+- **Versioned migrations** (`backend/database/migrations.py`): each migration runs once, inside `BEGIN IMMEDIATE`, and records its version with a description and timestamp. A failure rolls back the whole step and leaves the previous version intact and retryable. A pre-`description` `schema_migrations` table is upgraded with an additive `ALTER TABLE` before any row is written, so existing databases created by the earlier implementation migrate instead of failing.
+- **Legacy baseline**: a database created before this change (tables but no `schema_migrations` rows) is normalised and stamped at the current version instead of being re-created, so existing installs upgrade in place without data loss. The idempotent `SCHEMA` runs before migration steps so newer tables (such as `password_resets`) exist before later migrations index them.
 - **Indexed hot paths**: migrations 3–4 add indexes for the read and write paths that scale with data — lead filters (agent/status/temperature/source), indexed `q` search (email prefix, `phone_key` equality), pending-first follow-ups, the notification sweep, and payment lists. `leads.phone_key` (last ten digits, written on insert and update) exists so duplicate detection is an index probe instead of a function-on-column scan.
-- **Bounded collections**: list endpoints return a `{items, pagination}` envelope when paginated and a legacy array otherwise; the legacy shape is capped by `MAX_UNBOUNDED_ROWS` and advertises truncation via `X-EQ-Result-Truncated`. Aggregate screens use `?fields=summary` and walk bounded pages (`EQ.api.getAllLeads`).
+- **Bounded collections**: list endpoints return a `{items, pagination}` envelope when paginated and a legacy array otherwise; the legacy shape is capped by `MAX_UNBOUNDED_ROWS` and advertises truncation via `X-EQ-Result-Truncated`. Aggregate screens use `?fields=summary` and walk pages (`EQ.api.getAllLeads`) until the server reports no next page, so totals are not silently truncated; callers may pass an explicit `max` when they want a hard bound.
 - **Batched scoring**: `scoring.predict_many()` scores a whole import in one `predict_proba` call; single-record paths keep `predict()`. Both share `predict()`'s thresholds and output shape.
 - **Compression**: the Node proxy gzips JSON and text assets. The Flask API does not compress (the proxy is the only client-facing hop in the shipped topology).
 - **Concurrency**: SQLite in WAL mode with `busy_timeout`; write paths take `BEGIN IMMEDIATE` first. Multiple gunicorn worker processes are safe, and `start.sh` uses the `gthread` worker so `--threads` is effective. If write volume grows past SQLite's single-writer ceiling, the connection factory and repositories are the only places that need to change for Postgres.

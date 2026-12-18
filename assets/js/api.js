@@ -27,16 +27,21 @@
   };
   var MOCK_PASSWORD_RESETS = {};
 
-  // Pages that aggregate client-side (dashboard, analytics, payments) used to
-  // fetch the entire lead collection in one unbounded array response. Fetching
-  // bounded pages keeps each response small and lets the server reuse the
-  // indexed page query. Cap matches the server's export ceiling.
-  var CLIENT_AGGREGATE_MAX_LEADS = 5000;
+  // Pages that aggregate client-side (dashboard, analytics, payments) must see
+  // every visible row. Bounded paging keeps each response small, but a silent
+  // row cap would understate totals; callers that want a hard bound can pass
+  // `max`, otherwise the walk continues until the server reports no next page.
+  var CLIENT_AGGREGATE_PAGE_SIZE = 5000;
+
+  function aggregateMaxRows(options) {
+    var requested = Number((options || {}).max);
+    return requested > 0 ? Math.floor(requested) : Infinity;
+  }
 
   function fetchAllPages(endpoint, filters, options) {
     var opts = options || {};
-    var pageSize = Math.min(1000, Math.max(50, Number(opts.pageSize) || 1000));
-    var maxRows = Math.min(CLIENT_AGGREGATE_MAX_LEADS, Math.max(1, Number(opts.max) || CLIENT_AGGREGATE_MAX_LEADS));
+    var pageSize = Math.min(CLIENT_AGGREGATE_PAGE_SIZE, Math.max(50, Number(opts.pageSize) || 1000));
+    var maxRows = aggregateMaxRows(opts);
     var rows = [];
     function next(page) {
       var params = Object.assign({}, filters || {}, { page: page, pageSize: pageSize });
@@ -54,9 +59,12 @@
 
   function fetchAllLeadPages(filters, options) {
     var opts = options || {};
-    var pageSize = Math.min(1000, Math.max(50, Number(opts.pageSize) || 1000));
-    var maxRows = Math.min(CLIENT_AGGREGATE_MAX_LEADS, Math.max(1, Number(opts.max) || CLIENT_AGGREGATE_MAX_LEADS));
     var summary = !!opts.summary;
+    var pageSize = Math.min(
+      CLIENT_AGGREGATE_PAGE_SIZE,
+      Math.max(50, Number(opts.pageSize) || (summary ? CLIENT_AGGREGATE_PAGE_SIZE : 1000))
+    );
+    var maxRows = aggregateMaxRows(opts);
     var rows = [];
 
     function next(page) {
@@ -1021,6 +1029,26 @@
         if (payload.newPassword) await setMockPassword(id, payload.newPassword);
         if (!active) revokeMockUserSessions(id);
         persist(); return publicUser(user);
+      });
+    },
+
+    getBootstrap: function () {
+      return request('GET', '/bootstrap', null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session) throw new Error('Your session is invalid or has expired.');
+        return EQ.api.getNotifications().then(function (result) {
+          var isAdmin = session.role === 'admin';
+          var rows = db().followups.filter(function (f) { return isAdmin || f.agentId === session.id; });
+          var followupCounts = {
+            today: rows.filter(function (f) { return f.status === 'Pending' && U.isToday(f.dueAt); }).length,
+            overdue: rows.filter(function (f) { return f.status === 'Pending' && U.followupStatus(f) === 'Overdue'; }).length
+          };
+          return {
+            user: publicUser(session),
+            unreadCount: Number(result.unreadCount || 0),
+            followupCounts: followupCounts
+          };
+        });
       });
     },
 

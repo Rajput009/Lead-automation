@@ -25,7 +25,7 @@ The prototype's *behaviour* was carefully built and tested: authorization, payme
 | Observability | ad-hoc log lines, no health detail | structured JSON request logs, liveness + readiness with schema status |
 | Backups | copied a live WAL file (risk of a torn snapshot) | SQLite backup API (consistent snapshot) in API and CLI |
 | Deployment | README "use gunicorn" | Dockerfile, compose + Caddy TLS, `.env.example`, CI pipeline, operator CLI |
-| Tests | 94 | **124** (74 backend, 50 frontend) |
+| Tests | 94 | **141** (88 backend, 53 frontend) |
 
 ---
 
@@ -79,13 +79,13 @@ routes/  →  services/  →  database/  →  support/
 ### F6 — High · "Migrations" were not migrations
 
 The schema was re-declared with `CREATE TABLE IF NOT EXISTS` on every start, with additive `ALTER`s applied unconditionally and a single hard-coded `SCHEMA_VERSION = 1`.
-**Change:** `backend/database/migrations.py` runs ordered, versioned migrations, each inside `BEGIN IMMEDIATE`, recording `(version, description, applied_at)`. Version 1 bootstraps (or baselines a legacy database) and version 2 adds session indexes in one atomic script. Concurrency is handled by re-checking under the write lock, and failures roll back to the previous version.
-**Verified:** `test_migration.py` (atomic rollback on a populated database, rollback of a brand-new schema, serialized concurrent initialization) plus `schema_status` surfaced on `/api/health`.
+**Change:** `backend/database/migrations.py` runs ordered, versioned migrations through schema version 4, each inside `BEGIN IMMEDIATE`, recording `(version, description, applied_at)`. A pre-`description` `schema_migrations` table is upgraded additively before any row is written, and a legacy database's baseline executes the idempotent `SCHEMA` before migration steps so newer tables (`password_resets`, `auth_rate_limits`) exist before their indexes are created. Concurrency is handled by re-checking under the write lock, and failures roll back to the previous version.
+**Verified:** `test_migration.py` (atomic rollback on a populated database, rollback of a brand-new schema, serialized concurrent initialization, upgrade from an older `schema_migrations` shape, and legacy database missing newer tables) plus `schema_status` surfaced on `/api/health`.
 
 ### F7 — Medium · Not deployable as shipped
 
 The only documented path was two terminal commands with the Flask development server; no WSGI entry point, container, proxy config, env template, or CI.
-**Change:** `backend/wsgi.py`, a multi-stage `Dockerfile` (non-root user, healthcheck, tini), `docker-compose.yml` + `deploy/Caddyfile` for automatic TLS, `tools/start.sh`, `.env.example`, and a CI pipeline (lint, tests, coverage gate, image build + health smoke test) shipped as `docs/ci-workflow.example.yml`; copy it to `.github/workflows/ci.yml` to enable GitHub Actions (it is kept out of the repository tree because the automation token used here cannot create workflow files).
+**Change:** `backend/wsgi.py`, a multi-stage `Dockerfile` (non-root user, healthcheck, tini) that ships `ml/pipeline.py` and `ml/__init__.py` beside the model artifact so scoring works inside the image, `docker-compose.yml` + `deploy/Caddyfile` for automatic TLS, `tools/start.sh`, `.env.example`, and a CI pipeline (lint, tests, coverage gate, image build + production-mode health and scoring smoke checks) shipped as `docs/ci-workflow.example.yml`; copy it to `.github/workflows/ci.yml` to enable GitHub Actions (it is kept out of the repository tree because the automation token used here cannot create workflow files). The example container smoke test runs with `ESTATEIQ_ENV=production`, `ESTATEIQ_SEED_DEMO_DATA=0`, and `ESTATEIQ_COOKIE_SECURE=1`.
 **Verified:** `docker-compose.yml` and the workflow parse as YAML; `start.sh` passes `sh -n`; the live app was started and exercised through the proxy in this environment.
 
 ### F8 — Medium · Backups could be inconsistent
@@ -145,9 +145,11 @@ detail), and the agent-facing message never includes the other record's name or 
 Patching a `Closed Won` deal to `Booking` (or the lead's status likewise) moved the
 property from `Sold` back to `Reserved`, allowing a second buyer to book a unit
 that had already been sold.
-**Change:** `apply_deal_stage` refuses to reopen a `Closed Won` deal (409), which also
-closes the lead-status path since both go through the same state machine.
-**Verified:** `test_closed_won_deal_cannot_be_reopened_or_unsell_the_property`.
+**Change:** `apply_deal_stage` treats `Closed Won` as terminal: moving a won deal to
+any other stage (including `Closed Lost`) returns 409. Both the deal route and the
+lead-status route go through the same service, so neither can release a sold unit.
+**Verified:** `test_closed_won_deal_cannot_be_reopened_or_unsell_the_property`
+(reopening to `Booking` or `Closed Lost` via either the deal or lead endpoint).
 
 ### B3 — High · Anyone who could reach the app received an authenticated agent seat
 
@@ -254,8 +256,10 @@ follow-up collections, then filtered in JavaScript. At 20,000 leads that is a
 
 * `GET /api/leads?fields=summary` returns a projection (no notes, factors or
   probability) — the fields those screens actually read.
-* `EQ.api.getAllLeads()` / `getAllFollowups()` walk bounded 1,000-row pages
-  instead of requesting everything, capping at 5,000 rows for aggregates.
+* `EQ.api.getAllLeads()` / `getAllFollowups()` walk bounded pages instead of
+  requesting everything. Lead aggregates use `fields=summary` pages of up to
+  5,000 rows and continue until `hasNext` is false — there is no silent
+  5,000-row cap; callers that need a hard bound can pass an explicit `max`.
 * The legacy array shape is capped by `MAX_UNBOUNDED_ROWS` (default 10,000) and
   reports `X-EQ-Result-Truncated: true`, so one request cannot exhaust a worker.
   `MAX_UNBOUNDED_ROWS` is an `ESTATEIQ_*` environment variable.
@@ -294,9 +298,10 @@ duplicates, summary projection, response ceiling, index presence) and
    fine; page 4,000 is not). Keyset pagination on `(created_at, id)` is the fix.
 2. **`COUNT(*)` per list request.** Cheap now, but a materialised counter or a
    cached total is the next step for large tenants.
-3. **Server-side aggregates.** Dashboard/analytics still compute totals in the
-   browser; a `/api/reports/summary` endpoint would make the 5,000-row cap
-   unnecessary.
+3. **Server-side aggregates.** Dashboard, analytics, follow-ups and payments
+   still compute totals in the browser by walking every page; a
+   `/api/reports/summary` endpoint would remove the multi-request walk and its
+   deep-offset latency.
 4. **Free-text search** is a table scan by nature. Full-text search
    (SQLite FTS5, or Postgres `tsvector`) is required for large datasets.
 
@@ -334,12 +339,12 @@ These are *not* done and are called out so nobody assumes they are.
 
 ```bash
 .venv/bin/python -m pyflakes backend ml        # clean
-.venv/bin/python -m unittest discover          # 83 tests, OK
-npm test                                       # 51 tests, pass 51
+.venv/bin/python -m unittest discover          # 88 tests, OK
+npm test                                       # 53 tests, pass 53
 ```
 
 Additionally, the assembled system was started (Flask API + Node proxy) and
-exercised: `/api/health` reported schema 2/2, login issued a session, an
+exercised: `/api/health` reported schema 4/4, login issued a session, an
 authenticated paginated `/api/leads` request succeeded through the proxy, static
 pages returned the CSP and hardening headers, and the operator CLI created an
 administrator against an empty production-style database, rejected a weak

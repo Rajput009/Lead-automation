@@ -33,15 +33,17 @@ def apply_deal_stage(conn: sqlite3.Connection, existing_deal: sqlite3.Row | dict
     property_id = existing_deal["property_id"]
     previous_stage = existing_deal["stage"]
 
-    # Sold inventory must not be re-reserved: reopening a won deal would make
-    # the property bookable by a second buyer while the first sale stands.
-    if previous_stage == "Closed Won" and stage in {"Negotiation", "Booking"}:
+    # A completed sale is terminal: moving it back to the pipeline - or marking
+    # it lost - would release inventory while the sale stands. Corrections need
+    # an explicit, separate workflow rather than an ordinary stage edit.
+    if previous_stage == "Closed Won":
+        if stage == "Closed Won":
+            return
         raise ApiError(
-            "A Closed Won deal cannot be reopened. Record a separate correction or create a new deal instead.",
+            "A Closed Won deal is final and cannot move to another stage. "
+            "Record a separate correction or create a new deal instead.",
             409,
         )
-    if previous_stage == "Closed Won" and stage == "Closed Won":
-        return
 
     if stage in CONFLICTING_PROPERTY_DEAL_STAGES:
         placeholders = ",".join("?" for _ in CONFLICTING_PROPERTY_DEAL_STAGES)

@@ -20,6 +20,7 @@ from ..support.core import (
     require_auth,
     serialize_notification,
     serialize_user,
+    sync_due_notifications,
 )
 
 
@@ -123,9 +124,13 @@ def register_team_routes(app: Flask) -> None:
 
             new_password = str(data.get("newPassword") or "")
             if new_password:
-                if len(new_password) < 8 or len(new_password) > 1024:
-                    raise ApiError("Password must be at least 8 characters and no more than 1024 characters.")
-
+                validate_password(
+                    new_password,
+                    email=email,
+                    name=name,
+                    min_length=int(current_app.config.get("PASSWORD_MIN_LENGTH", 8)),
+                    denylist_enabled=bool(current_app.config.get("PASSWORD_DENYLIST_ENABLED", True)),
+                )
                 conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), user_id))
                 # A password change revokes every existing session for that account.
                 conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
@@ -144,75 +149,35 @@ def register_team_routes(app: Flask) -> None:
 
 def register_notification_routes(app: Flask) -> None:
 
-    def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: bool) -> None:
-        now = iso_datetime()
+    @app.get("/api/bootstrap")
+    @require_auth
+    def bootstrap():
+        """One shell request for current user, unread badge and follow-up badges."""
+        user = current_user()
+        conn = get_db()
+        sync_due_notifications(conn, user["id"], user["role"] == "admin")
+        unread = conn.execute(
+            "SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL",
+            (user["id"],),
+        ).fetchone()[0]
         today = local_today().isoformat()
-
-        if is_admin:
-            followups = conn.execute(
-                """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
-                   WHERE f.status='Pending' AND f.due_at<=? ORDER BY f.due_at LIMIT 100""",
-                (now,),
-            ).fetchall()
-        else:
-            followups = conn.execute(
-                """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
-                   WHERE f.status='Pending' AND f.due_at<=? AND f.agent_id=? AND l.agent_id=?
-                   ORDER BY f.due_at LIMIT 100""",
-                (now, user_id, user_id),
-            ).fetchall()
-
-        for item in followups:
-            conn.execute(
-                """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
-                   VALUES (?,?,?,?,?,?,?,NULL)""",
-                (
-                    f"followup_due_{item['id']}", item["agent_id"], item["lead_id"], "followup",
-                    f"{item['type']} due", f"{item['lead_name']} · {item['notes'] or 'Follow-up scheduled'}", now,
-                ),
-            )
-
-        if is_admin:
-            payments = conn.execute(
-                """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
-                   FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
-                   WHERE i.status<>'Paid' AND i.due_date<=? ORDER BY i.due_date LIMIT 100""",
-                (today,),
-            ).fetchall()
-        else:
-            payments = conn.execute(
-                """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
-                   FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
-                   WHERE i.status<>'Paid' AND i.due_date<=? AND p.agent_id=? AND l.agent_id=?
-                   ORDER BY i.due_date LIMIT 100""",
-                (today, user_id, user_id),
-            ).fetchall()
-
-        for item in payments:
-            outstanding = max(0, int(item["amount"] or 0) - int(item["paid_amount"] or 0))
-            conn.execute(
-                """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
-                   VALUES (?,?,?,?,?,?,?,NULL)""",
-                (
-                    f"payment_due_{item['id']}", item["agent_id"], item["lead_id"], "payment",
-                    "Overdue payment" if item["due_date"] < today else "Payment due today",
-                    f"{item['lead_name']} · {item['property_title']} · PKR {outstanding:,}", now,
-                ),
-            )
-        # Retire due-date notifications that no longer apply. Reading the small
-        # set of unread due notifications and issuing one executemany beats both
-        # per-row UPDATEs and a NOT IN list sized by the user's workload.
-        active_ids = {f"followup_due_{item['id']}" for item in followups}
-        active_ids.update(f"payment_due_{item['id']}" for item in payments)
-        candidates = conn.execute(
-            """SELECT id FROM notifications WHERE user_id=? AND read_at IS NULL
-               AND (id LIKE 'followup_due_%' OR id LIKE 'payment_due_%')""",
-            (user_id,),
-        ).fetchall()
-        stale = [(now, row["id"]) for row in candidates if row["id"] not in active_ids]
-        if stale:
-            conn.executemany("UPDATE notifications SET read_at=? WHERE id=?", stale)
-        conn.commit()
+        scope = ""
+        scope_args: list[str] = []
+        if user["role"] != "admin":
+            scope = " AND f.agent_id=? AND EXISTS (SELECT 1 FROM leads owned WHERE owned.id=f.lead_id AND owned.agent_id=?)"
+            scope_args = [user["id"], user["id"]]
+        counts = conn.execute(
+            f"""SELECT
+                  COALESCE(SUM(CASE WHEN f.status='Pending' AND date(f.due_at,'+5 hours') < ? THEN 1 ELSE 0 END),0) AS overdue,
+                  COALESCE(SUM(CASE WHEN f.status='Pending' AND date(f.due_at,'+5 hours') = ? THEN 1 ELSE 0 END),0) AS today
+                FROM followups f WHERE 1=1{scope}""",
+            [today, today, *scope_args],
+        ).fetchone()
+        return jsonify({
+            "user": serialize_user(user),
+            "unreadCount": int(unread),
+            "followupCounts": {"today": int(counts["today"]), "overdue": int(counts["overdue"])},
+        })
 
     @app.get("/api/notifications")
     @require_auth

@@ -218,6 +218,7 @@ def register_lead_routes(app: Flask) -> None:
                 skipped.append({"index": index, "reason": "Row is not an object."})
                 continue
             try:
+                _reject_unknown_fields(raw, LEAD_REQUEST_FIELDS)
                 values = build_lead_values(raw)
             except ApiError as err:
                 skipped.append({"index": index, "reason": str(err)})

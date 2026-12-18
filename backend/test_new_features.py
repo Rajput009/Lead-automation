@@ -186,16 +186,14 @@ class NewFeatureIntegrationTests(unittest.TestCase):
         deal = created.get_json()
         self.assertEqual(deal["stage"], "Booking")
 
-        changed = self.client.patch(f"/api/leads/{lead['id']}", json={"status": "Closed Won"}, headers=self.agent)
+        changed = self.client.patch(f"/api/leads/{lead['id']}", json={"status": "Closed Lost"}, headers=self.agent)
         self.assertEqual(changed.status_code, 200, changed.get_data(as_text=True))
-        self.assertEqual(changed.get_json()["status"], "Closed Won")
+        self.assertEqual(changed.get_json()["status"], "Closed Lost")
         deals = self.client.get("/api/deals", headers=self.admin).get_json()
-        self.assertEqual(next(x for x in deals if x["id"] == deal["id"])["stage"], "Closed Won")
-        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Sold")
+        self.assertEqual(next(x for x in deals if x["id"] == deal["id"])["stage"], "Closed Lost")
+        self.assertEqual(self.client.get(f"/api/properties/{prop['id']}", headers=self.admin).get_json()["status"], "Available")
 
-        # Reopen this Deal, then prove another lead cannot take the property or reopen this one past its owner.
-        reopened = self.client.patch(f"/api/deals/{deal['id']}", json={"stage": "Closed Lost"}, headers=self.admin)
-        self.assertEqual(reopened.status_code, 200, reopened.get_data(as_text=True))
+        # A released property can be booked again, but the lost Deal cannot be revived past the new owner.
         other = self.client.post("/api/leads", json=self._lead_payload(agentId="u_ayesha", name="Other", email="other@example.com"), headers=self.admin).get_json()
         second_booking = self.client.post("/api/deals", json={"leadId": other["id"], "propertyId": prop["id"]}, headers=self.agent)
         self.assertEqual(second_booking.status_code, 201, second_booking.get_data(as_text=True))

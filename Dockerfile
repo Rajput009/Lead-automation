@@ -37,8 +37,10 @@ WORKDIR /app
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt
 
-# Application code
+# Application code. backend/scoring.py imports ml.pipeline to build model
+# inputs, so the pipeline module must ship beside the trained artifact.
 COPY backend ./backend
+COPY ml/__init__.py ml/pipeline.py ./ml/
 COPY ml/artifacts ./ml/artifacts
 COPY --from=frontend /app/assets ./assets
 COPY --from=frontend /app/pages ./pages

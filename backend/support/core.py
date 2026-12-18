@@ -574,6 +574,83 @@ def create_notification(
     )
 
 
+def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: bool) -> None:
+    """Create/retire due reminder notifications without duplicating them.
+
+    Shared by ``GET /api/notifications`` and the shell's ``GET /api/bootstrap``
+    so both entry points see the same reminders.
+    """
+    now = iso_datetime()
+    today = local_today().isoformat()
+
+    if is_admin:
+        followups = conn.execute(
+            """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
+               WHERE f.status='Pending' AND f.due_at<=? ORDER BY f.due_at LIMIT 100""",
+            (now,),
+        ).fetchall()
+    else:
+        followups = conn.execute(
+            """SELECT f.*,l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id
+               WHERE f.status='Pending' AND f.due_at<=? AND f.agent_id=? AND l.agent_id=?
+               ORDER BY f.due_at LIMIT 100""",
+            (now, user_id, user_id),
+        ).fetchall()
+
+    for item in followups:
+        conn.execute(
+            """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
+               VALUES (?,?,?,?,?,?,?,NULL)""",
+            (
+                f"followup_due_{item['id']}", item["agent_id"], item["lead_id"], "followup",
+                f"{item['type']} due", f"{item['lead_name']} · {item['notes'] or 'Follow-up scheduled'}", now,
+            ),
+        )
+
+    if is_admin:
+        payments = conn.execute(
+            """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
+               FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
+               WHERE i.status<>'Paid' AND i.due_date<=? ORDER BY i.due_date LIMIT 100""",
+            (today,),
+        ).fetchall()
+    else:
+        payments = conn.execute(
+            """SELECT i.*,p.agent_id,p.lead_id,p.property_title,l.name AS lead_name
+               FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id
+               WHERE i.status<>'Paid' AND i.due_date<=? AND p.agent_id=? AND l.agent_id=?
+               ORDER BY i.due_date LIMIT 100""",
+            (today, user_id, user_id),
+        ).fetchall()
+
+    for item in payments:
+        outstanding = max(0, int(item["amount"] or 0) - int(item["paid_amount"] or 0))
+        conn.execute(
+            """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
+               VALUES (?,?,?,?,?,?,?,NULL)""",
+            (
+                f"payment_due_{item['id']}", item["agent_id"], item["lead_id"], "payment",
+                "Overdue payment" if item["due_date"] < today else "Payment due today",
+                f"{item['lead_name']} · {item['property_title']} · PKR {outstanding:,}", now,
+            ),
+        )
+
+    # Retire due-date notifications that no longer apply. Reading the small set
+    # of unread due notifications and issuing one executemany beats per-row
+    # UPDATEs and a NOT IN list sized by the user's workload.
+    active_ids = {f"followup_due_{item['id']}" for item in followups}
+    active_ids.update(f"payment_due_{item['id']}" for item in payments)
+    candidates = conn.execute(
+        """SELECT id FROM notifications WHERE user_id=? AND read_at IS NULL
+           AND (id LIKE 'followup_due_%' OR id LIKE 'payment_due_%')""",
+        (user_id,),
+    ).fetchall()
+    stale = [(now, row["id"]) for row in candidates if row["id"] not in active_ids]
+    if stale:
+        conn.executemany("UPDATE notifications SET read_at=? WHERE id=?", stale)
+    conn.commit()
+
+
 def persist_property_matches(conn: sqlite3.Connection, lead_id: str, result: dict[str, Any]) -> None:
     conn.execute("DELETE FROM property_matches WHERE lead_id=?", (lead_id,))
     generated_at = iso_datetime()

@@ -70,11 +70,12 @@
       return value.user;
     },
 
-    refresh: function () {
+    refresh: function (prefetched) {
       if (EQ.api.mode() !== 'api') return Promise.resolve(EQ.auth.current());
       var session = EQ.storage.getSession(KEY, null);
       if (!session || !session.user) return Promise.resolve(null);
-      return EQ.api.getCurrentUser().then(function (result) {
+      var userRequest = prefetched ? Promise.resolve(prefetched) : EQ.api.getCurrentUser();
+      return userRequest.then(function (result) {
         var raw = result.user || result;
         var updated = safeUser(raw);
         if (!updated || !updated.id) return null;

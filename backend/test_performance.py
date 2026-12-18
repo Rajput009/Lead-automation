@@ -10,6 +10,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from .app import create_app
@@ -93,7 +94,7 @@ class PerformanceTests(unittest.TestCase):
         created = self.client.post(
             "/api/leads", headers=self.headers, json=self._lead(phone="+92 321 4440199")
         ).get_json()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             key = conn.execute("SELECT phone_key FROM leads WHERE id=?", (created["id"],)).fetchone()["phone_key"]
         self.assertEqual(key, "3214440199")
 
@@ -103,7 +104,7 @@ class PerformanceTests(unittest.TestCase):
             json={"phone": "0333 7770199"},
         )
         self.assertEqual(updated.status_code, 200, updated.get_data(as_text=True))
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             key = conn.execute("SELECT phone_key FROM leads WHERE id=?", (created["id"],)).fetchone()["phone_key"]
         self.assertEqual(key, "3337770199", "renumbering a lead must refresh its duplicate-detection key")
 
@@ -128,7 +129,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(body["imported"], 5)
         self.assertEqual(body["skippedCount"], 2)
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             scored = conn.execute(
                 f"SELECT score, temperature, model_version FROM leads WHERE id IN ({','.join('?' for _ in body['created'])})",
                 body["created"],
@@ -184,7 +185,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertIsNone(paged.headers.get("X-EQ-Result-Truncated"), "paged responses are already bounded")
 
     def test_indexes_for_hot_read_paths_exist(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             names = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         for expected in (
             "idx_leads_phone_key",

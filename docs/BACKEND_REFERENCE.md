@@ -1,7 +1,7 @@
 # Backend database schema and function reference
 
 **Applies to:** the Flask/SQLite backend in `backend/`  
-**Canonical implementation:** `backend/app.py` (`SCHEMA`, database helpers, and API handlers)  
+**Canonical implementation:** `backend/` (`app.py` factory; `database/`, `routes/`, `services/`, `support/`, `scoring.py`)  
 **Related references:** [`API_CONTRACT.md`](API_CONTRACT.md), [`CODE_REVIEW.md`](CODE_REVIEW.md)
 
 This guide describes the current database tables, constraints, relationships, supporting Python functions, and the Flask endpoint handlers. SQLite does not use stored procedures in this project; backend business logic lives in Python functions and the API route handlers.
@@ -10,10 +10,10 @@ This guide describes the current database tables, constraints, relationships, su
 
 - Default database file: `backend/instance/estateiq.sqlite3`.
 - Override with `ESTATEIQ_DATABASE=/absolute/path/to/estateiq.sqlite3`.
-- `create_app()` calls `initialize_database()` when the app is created. It executes the `SCHEMA` DDL, creates the default synthetic data if the `users` table is empty, repairs stale follow-up/plan ownership left by older transfers, and closes the initialization connection.
+- `create_app()` calls `initialize_database()` when the app is created. It upgrades the migration table if needed, runs pending versioned migrations (bootstrapping `SCHEMA` for new databases or legacy baselines), creates the default synthetic data if the `users` table is empty, repairs stale follow-up/plan ownership left by older transfers, and closes the initialization connection.
 - File-backed databases use SQLite WAL mode. Each request connection enables foreign keys and a 10-second busy timeout. Flask stores that connection in request-local `g`; `close_db()` closes it at request teardown.
 - The seed creates five fictional accounts, 60 synthetic leads, and associated follow-up/activity and sample payment-plan records. See [`../ml/README.md`](../ml/README.md) for the data notice.
-- Schema creation uses `CREATE TABLE IF NOT EXISTS`. `SCHEMA_VERSION = 1` and `schema_migrations` record an applied version. Startup uses `BEGIN IMMEDIATE`, applies additive `ensure_column` upgrades, indexes, schema version, optional synthetic seeding, and idempotent ownership repair in one atomic transaction; failures roll back, concurrent migrators are serialized, and retries are safe. Requests use WAL plus a 10-second busy timeout; migration uses a 30-second busy timeout. Schema, version, seed, and repairs are atomic for a given `initialize_database` call. This is a lightweight versioned forward-only migrator, not a general versioned migration-file framework; changing/removing existing columns or backfilling production data requires an explicit reviewed migration and backup.
+- Schema DDL uses `CREATE TABLE IF NOT EXISTS`. `schema_migrations` records applied versions through `SCHEMA_VERSION = 4` (initial schema/additive columns, session indexes, hot-path indexes, indexed normalised phone key). Startup upgrades a pre-`description` `schema_migrations` table before writing rows, baselines legacy databases by running the idempotent `SCHEMA` before replaying migration steps (so newer tables such as `password_resets` exist before their indexes), runs each pending migration inside `BEGIN IMMEDIATE`, and re-checks applied versions under the write lock. Failures roll back to the previous version, concurrent migrators are serialized, and retries are safe. Optional synthetic seeding and idempotent ownership repair follow migration. Requests use WAL plus a 10-second busy timeout; migration uses a 30-second busy timeout. This is a lightweight versioned forward-only migrator, not a general versioned migration-file framework; changing/removing existing columns or backfilling production data requires an explicit reviewed migration and backup.
 
 ### Data formats
 
@@ -352,15 +352,16 @@ The API returns only hashed session tokens in storage; the raw token is returned
 | `build_lead_values(data, existing=None)` | Merge create/update payloads and validate contact data, enums, budgets, and text fields. |
 | `save_prediction(conn, lead_id, now=None)` | Recompute the deterministic score and persist temperature, probability, factors, and model version. |
 | `record_activity(conn, lead_id, agent_id, event_type, text, at=None)` | Insert an activity/audit event. |
+| `sync_due_notifications(conn, user_id, is_admin)` | Insert or ignore idempotent `followup_due_*`/`payment_due_*` reminders for the user's scope, then mark generated reminders read once no longer active. Shared by `/api/notifications` and `/api/bootstrap`. |
 | `ApiError` | Carry a user-safe API error message, HTTP status, and optional response headers (including `Retry-After`) to the error handler. |
 
 ### Response serializers
 
 `serialize_user`, `serialize_lead`, `serialize_followup`, `serialize_plan`, `serialize_installment`, `serialize_payment`, and `serialize_activity` map SQLite rows into JSON-friendly dictionaries. They translate `snake_case` database columns to the API's `camelCase` response fields and avoid returning password hashes or raw session tokens.
 
-## 7. Flask route handlers in `create_app()`
+## 7. Flask route handlers
 
-All routes below are registered under `/api`. Unless identified as public, handlers use `@require_auth`.
+All routes below are registered under `/api` by `register_all_routes(app)` from modules in `backend/routes/`. Unless identified as public, handlers use `@require_auth`.
 
 | Method and path | Handler | Purpose / key behavior |
 |---|---|---|
@@ -368,9 +369,12 @@ All routes below are registered under `/api`. Unless identified as public, handl
 | `POST /api/auth/login` | `login` | Public sign-in; throttles attempts, verifies password, creates a hashed session record with the selected TTL, and returns user, bearer token, and `expiresAt`. |
 | `POST /api/auth/register` | `register` | Public registration; throttles attempts, creates an `agent` account only, and starts a remembered session with `expiresAt`. |
 | `POST /api/auth/logout` | `logout` | Delete the current session hash. |
+| `GET /api/auth/me` | `current_session_user` | Return the safe serialized current user; permissions are always re-read server-side. |
+| `GET /api/bootstrap` | `bootstrap` | One authenticated shell payload: safe current user, unread notification count, and scoped pending `today`/`overdue` follow-up counts. Synchronizes due reminders like `GET /api/notifications`. |
 | `GET /api/users` | `users` | List active users; supports optional pagination. |
 | `GET /api/leads` | `leads` | List leads; agents see their own. Supports source/status/temperature/property/purpose/search filters, admin assignment filtering, whitelisted sort modes, and optional pagination with temperature counts. |
-| `POST /api/leads` | `create_lead` | Validate, assign owner, insert lead, score it, record activity. |
+| `POST /api/leads` | `create_lead` | Validate (rejecting unknown fields), assign owner, insert lead, score it, record activity. |
+| `POST /api/leads/import` | `import_leads` | Bulk-create up to 500 valid rows; per-row validation/duplicate failures are skipped with reasons; scores the batch once. |
 | `GET /api/leads/{lead_id}` | `get_lead` | Fetch a visible lead. |
 | `PATCH /api/leads/{lead_id}` | `update_lead` | Validate and update lead; admin reassignment also transfers follow-up/plan ownership atomically. |
 | `DELETE /api/leads/{lead_id}` | `delete_lead` | Delete a visible lead only when no installment plan exists; otherwise return `409`. |
@@ -387,14 +391,16 @@ All routes below are registered under `/api`. Unless identified as public, handl
 | `GET /api/payments` | `get_payments` | List payment history visible through the current plan/lead owner; supports optional pagination. |
 | `POST /api/payments` | `record_payment` | Require an idempotency key; validate outstanding balance and atomically update the installment, store the receipt, and save the replay response. |
 | `POST /api/demo/reset` | `reset_demo` | Admin-only synthetic data reset; unavailable unless the local reset flag is enabled. |
+| `GET /api/backup` | `backup_database` | Admin-only download of a consistent SQLite snapshot created with the SQLite backup API (temporary file removed after reading). |
+| `PATCH /api/team/{user_id}` | `team_update` | Admin-only user edit; `newPassword` uses the same password policy as registration/reset; deactivation revokes sessions; at least one active admin remains. |
 
-The route code is inside `create_app()` so each Flask app instance (including the test app) gets the same handlers with its own configuration.
+Route modules are registered by `register_all_routes(app)` so each Flask app instance (including the test app) gets the same handlers with its own configuration.
 
 Collection routes accept `page` (1-based) and `pageSize` (1–5,000). When either is supplied, the response contains `items` and `pagination` (`page`, `pageSize`, `totalItems`, `totalPages`, `hasNext`, `hasPrevious`); `/api/leads` also returns `temperatureCounts`. When both are omitted, the routes preserve their legacy array response. `/api/activities` keeps its prior `limit` parameter (1–1,000) for non-paginated calls.
 
 Auth rate limits are configured with `ESTATEIQ_AUTH_RATE_LIMIT_WINDOW_SECONDS` (default 900), `ESTATEIQ_LOGIN_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_REGISTER_RATE_LIMIT_ATTEMPTS` (default 5), `ESTATEIQ_FORGOT_RATE_LIMIT_ATTEMPTS` (default 10), `ESTATEIQ_RESET_RATE_LIMIT_ATTEMPTS` (default 10), and `ESTATEIQ_INQUIRY_RATE_LIMIT_ATTEMPTS` (default 10). Login only counts failed credentials; successful login clears the client’s failed-attempt bucket. Other public auth operations count each request. Over-limit requests return `429` + `Retry-After`. `ESTATEIQ_AUTH_RATE_LIMIT_HASH_SECRET` customizes the HMAC salt for stored client-address pseudonyms.
 
-Forwarded client addresses are ignored by default; set `ESTATEIQ_TRUSTED_PROXY_COUNT` only when that exact number of trusted reverse proxies replace `X-Forwarded-For` before forwarding. Never trust arbitrary client forwarding headers. Bundled local Node proxy replaces incoming `X-Forwarded-For` + `X-Real-IP`, then sends actual `req.socket.remoteAddress` in `X-Forwarded-For`.
+Forwarded client addresses are ignored by default; set `ESTATEIQ_TRUSTED_PROXY_COUNT` only when that exact number of trusted reverse proxies replace `X-Forwarded-For` before forwarding. Never trust arbitrary client forwarding headers. When the trusted edge (for example Caddy in `deploy/Caddyfile`) already supplies `X-Forwarded-For`, the bundled local Node proxy preserves that value and does not append or overwrite it; without an upstream value (plain local development) it sends `req.socket.remoteAddress` as `X-Forwarded-For`. `X-Real-IP` from the incoming request is still discarded. With one trusted hop, Flask resolves the preserved client address as the rate-limit key.
 
 ## 8. Scoring functions in `backend/scoring.py`
 

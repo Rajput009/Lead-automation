@@ -48,7 +48,7 @@ test('the dev server serves the frontend and forwards same-origin API requests',
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ method: req.method, url: req.url, authorization: req.headers.authorization || '', idempotencyKey: req.headers['idempotency-key'] || '', body: Buffer.concat(chunks).toString() }));
+      res.end(JSON.stringify({ method: req.method, url: req.url, authorization: req.headers.authorization || '', idempotencyKey: req.headers['idempotency-key'] || '', forwardedFor: req.headers['x-forwarded-for'] || '', body: Buffer.concat(chunks).toString() }));
     });
   });
   backend.listen(0, '127.0.0.1');
@@ -76,6 +76,16 @@ test('the dev server serves the frontend and forwards same-origin API requests',
   assert.match(await page.text(), /EstateIQ/);
   assert.equal((await fetch(base + '/assets/js/config.js')).status, 200);
   assert.equal((await fetch(base + '/pages/leads.html')).status, 200);
+
+  const compressed = await fetch(base + '/assets/js/config.js', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(compressed.status, 200);
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.match(await compressed.text(), /apiBaseUrl/);
+  const etag = compressed.headers.get('etag');
+  assert.ok(etag, 'static assets must expose an ETag');
+  const revalidated = await fetch(base + '/assets/js/config.js', { headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': etag } });
+  assert.equal(revalidated.status, 304);
+  assert.equal(await revalidated.text(), '');
   for (const pathName of ['/backend/app.py', '/backend/instance/estateiq.sqlite3', '/.gitignore', '/README.md', '/ml/data/leads_synthetic.csv']) {
     assert.equal((await fetch(base + pathName)).status, 404, pathName + ' must not be public');
   }
@@ -92,4 +102,22 @@ test('the dev server serves the frontend and forwards same-origin API requests',
   assert.equal(payload.authorization, 'Bearer test-token');
   assert.equal(payload.idempotencyKey, 'retry-key-001');
   assert.deepEqual(JSON.parse(payload.body), { source: 'Referral' });
+
+  // A trusted edge (Caddy) sets a single client address; the proxy must preserve
+  // it so rate limiting sees the real client. Without an upstream value it falls
+  // back to the socket peer rather than leaving the header empty.
+  const fromEdge = await fetch(base + '/api/whoami', { headers: { 'X-Forwarded-For': '203.0.113.9' } });
+  assert.equal((await fromEdge.json()).forwardedFor, '203.0.113.9');
+  const direct = await fetch(base + '/api/whoami');
+  assert.match((await direct.json()).forwardedFor, /127\.0\.0\.1$/, 'socket peer is forwarded when no edge value exists');
+
+  const compressedApi = await fetch(base + '/api/ping', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(compressedApi.status, 200);
+  assert.equal(compressedApi.headers.get('content-encoding'), 'gzip');
+  assert.equal(compressedApi.headers.get('vary'), 'Accept-Encoding');
+  assert.equal((await compressedApi.json()).method, 'GET');
+  const identityApi = await fetch(base + '/api/ping', { headers: { 'Accept-Encoding': 'identity' } });
+  assert.equal(identityApi.status, 200);
+  assert.equal(identityApi.headers.get('content-encoding'), null);
+  assert.equal(identityApi.headers.get('vary'), 'Accept-Encoding');
 });

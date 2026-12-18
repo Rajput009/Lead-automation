@@ -71,7 +71,7 @@ The screenshots below were captured from the running application using only its 
 - Contact information; schedule a site visit.
 - Select a property; create a **Booking**; save `agreedPrice`, `bookingAmount`, notes; track `Negotiation / Booking / Closed Won / Closed Lost`.
 - Link deal + property to installment plans and payments.
-- Mark a Booking `Closed Won` (property `Sold`) or `Closed Lost` (property released when appropriate).
+- Mark a Booking `Closed Won` (property `Sold`; terminal — later stage edits are rejected with `409`) or `Closed Lost` (property released when appropriate).
 - Ownership transfers carry follow-ups, deals, payment plans; historical activity actors are preserved.
 - Not every lead reaches a deal; explicit no-match / property-unavailable / not-interested outcomes are supported.
 
@@ -165,7 +165,7 @@ curl http://127.0.0.1:5000/api/health
 ESTATEIQ_API_TARGET=http://127.0.0.1:5000 npm run dev
 ```
 
-Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`.
+Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`. Text assets and proxied JSON are gzip-compressed; static assets are also revalidated with `ETag`s, so navigating between pages does not re-download unchanged JavaScript, CSS, or HTML. API payloads and response semantics are unchanged.
 
 To run only the frontend in mock mode, set `apiBaseUrl: null` in `assets/js/config.js` and run `npm run dev` without `ESTATEIQ_API_TARGET`.
 
@@ -212,8 +212,8 @@ Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enab
 ## Tests
 
 ```bash
-npm test                          # frontend, mock API, proxy and security-header tests (51)
-.venv/bin/python -m unittest discover   # backend suite: migrations, ops, bug-fix and performance tests (83)
+npm test                          # frontend, mock API, proxy and security-header tests (53)
+.venv/bin/python -m unittest discover   # backend suite: migrations, ops, bug-fix and performance tests (88)
 npm run verify                    # syntax checks + both suites (activate the venv first)
 ```
 

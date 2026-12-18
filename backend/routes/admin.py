@@ -1,6 +1,7 @@
 """Administrator operations: database backup, active-user directory, and demo data reset."""
 from __future__ import annotations
 
+import io
 import os
 import sqlite3
 import tempfile
@@ -30,8 +31,32 @@ def register_admin_routes(app: Flask) -> None:
         db_path = current_app.config["DATABASE"]
         if not os.path.exists(db_path):
             raise ApiError("Database file not found.", 404)
+        # Copy through SQLite's backup API instead of streaming the live file.
+        # A raw send_file can capture a write in progress (or miss WAL pages)
+        # and produce a corrupt or stale snapshot.
+        file_descriptor, snapshot_path = tempfile.mkstemp(prefix="estateiq-backup-", suffix=".sqlite3")
+        os.close(file_descriptor)
+        try:
+            target = sqlite3.connect(snapshot_path)
+            try:
+                get_db().backup(target)
+                target.execute("PRAGMA journal_mode = DELETE")
+            finally:
+                target.close()
+            with open(snapshot_path, "rb") as handle:
+                payload = handle.read()
+        finally:
+            try:
+                os.unlink(snapshot_path)
+            except OSError:
+                pass
         stamp = utc_now().strftime("%Y%m%d-%H%M%S")
-        return send_file(db_path, as_attachment=True, download_name=f"estateiq-backup-{stamp}.sqlite3")
+        return send_file(
+            io.BytesIO(payload),
+            as_attachment=True,
+            download_name=f"estateiq-backup-{stamp}.sqlite3",
+            mimetype="application/vnd.sqlite3",
+        )
 
     @app.get("/api/users")
     @require_auth

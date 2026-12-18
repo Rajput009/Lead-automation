@@ -7,7 +7,7 @@ from typing import Any
 from flask import Flask, jsonify, request
 import json
 
-from ..matching import match_properties
+from ..matching import build_match_response, match_properties
 from ..scoring import ModelUnavailableError
 from ..support.constants import PROPERTY_STATUSES, PROPERTY_TYPES, PURPOSES
 from ..services.deals import (
@@ -66,7 +66,12 @@ def _stored_matches(conn, lead_id: str, rows: list[Any]) -> dict[str, Any]:
                 "matchType": row["match_type"],
             }
         )
-    return {"status": "exact" if matches else "no_match", "matches": matches, "generatedAt": rows[0]["generated_at"]}
+    exact_items = [item for item in matches if item["matchType"] != "alternative"]
+    alternative_items = [item for item in matches if item["matchType"] == "alternative"]
+    status = "exact_match" if exact_items else "alternatives" if alternative_items else "no_match"
+    result = build_match_response(status, items=exact_items, alternatives=alternative_items)
+    result["generatedAt"] = rows[0]["generated_at"]
+    return result
 
 
 

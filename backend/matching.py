@@ -161,6 +161,33 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
     }
 
 
+MATCH_MESSAGES = {
+    "exact_match": "Suitable available properties found.",
+    "alternatives": "No exact match; showing closest available properties.",
+    "no_match": "No available property currently satisfies these requirements.",
+}
+
+
+def build_match_response(
+    status: str,
+    *,
+    items: Iterable[dict[str, Any]] = (),
+    alternatives: Iterable[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Build the stable match envelope used by live and persisted results."""
+    if status not in MATCH_MESSAGES:
+        raise ValueError(f"Unknown match status: {status}")
+    exact_items = list(items)
+    alternative_items = list(alternatives)
+    return {
+        "status": status,
+        "items": exact_items,
+        "alternatives": alternative_items,
+        "matches": exact_items + alternative_items,
+        "message": MATCH_MESSAGES[status],
+    }
+
+
 def match_properties(lead: dict[str, Any], properties: Iterable[dict[str, Any]], *, limit: int = 5) -> dict[str, Any]:
     """Return ranked exact matches, clearly labelled alternatives, or no-match."""
     available = [prop for prop in properties if _text(prop.get("status", "Available")) == "Available"]
@@ -170,32 +197,13 @@ def match_properties(lead: dict[str, Any], properties: Iterable[dict[str, Any]],
 
     exact = [item for item in scored if not item["unmetRequirements"]]
     if exact:
-        items = exact[:safe_limit]
-        return {
-            "status": "exact_match",
-            "items": items,
-            "alternatives": [],
-            "matches": items,
-            "message": "Suitable available properties found.",
-        }
+        return build_match_response("exact_match", items=exact[:safe_limit])
 
     alternatives = [item for item in scored if int(item["matchScore"]) > 0]
     if alternatives:
         shown = alternatives[:safe_limit]
         for item in shown:
             item["matchType"] = "alternative"
-        return {
-            "status": "alternatives",
-            "items": [],
-            "alternatives": shown,
-            "matches": shown,
-            "message": "No exact match; showing closest available properties.",
-        }
+        return build_match_response("alternatives", alternatives=shown)
 
-    return {
-        "status": "no_match",
-        "items": [],
-        "alternatives": [],
-        "matches": [],
-        "message": "No available property currently satisfies these requirements.",
-    }
+    return build_match_response("no_match")

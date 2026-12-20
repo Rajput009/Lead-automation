@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "EstateIQ Lead-to-Deal Workflow",
+    "quality_profile": "showcase"
+  },
+  "lanes": [
+    { "id": "intake", "label": "Lead Intake" },
+    { "id": "intelligence", "label": "Scoring + Matching" },
+    { "id": "engagement", "label": "Agent Engagement" },
+    { "id": "deal", "label": "Booking + Closure" },
+    { "id": "exceptions", "label": "Drop-off + Errors", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "capture", "label": "Capture", "fromCol": 0, "toCol": 1 },
+    { "id": "qualify", "label": "Score + Match", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "convert", "label": "Follow-up + Close", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": [
+    "public_inquiry",
+    "agent_capture",
+    "ml_score",
+    "property_match",
+    "followup_visit",
+    "booking",
+    "closed_won"
+  ],
+  "nodes": [
+    { "id": "public_inquiry", "lane": "intake", "col": 0, "type": "external", "label": "Public Inquiry", "sublabel": "POST /inquiries", "width": 112 },
+    { "id": "agent_capture", "lane": "intake", "col": 1, "type": "frontend", "label": "Lead Record", "sublabel": "POST /leads", "width": 108 },
+    { "id": "ml_score", "lane": "intelligence", "col": 2, "type": "backend", "label": "ML Score", "sublabel": "ml-ensemble-v1.0", "tag": "Hot / Warm / Cold", "width": 118 },
+    { "id": "property_match", "lane": "intelligence", "col": 3, "type": "backend", "label": "Property Match", "sublabel": "matchScore 0-100", "tag": "Available only", "width": 124 },
+    { "id": "followup_visit", "lane": "engagement", "col": 4, "type": "frontend", "label": "Follow-up", "sublabel": "PATCH /complete", "width": 112 },
+    { "id": "booking", "lane": "deal", "col": 4, "type": "cloud", "label": "Deal / Booking", "sublabel": "POST /deals", "tag": "Property Reserved", "width": 124 },
+    { "id": "closed_won", "lane": "deal", "col": 5, "type": "database", "label": "Closed Won", "sublabel": "Property Sold", "width": 108 },
+    { "id": "model_error", "lane": "exceptions", "col": 2, "type": "security", "label": "503 Error", "sublabel": "No fallback score", "width": 114 },
+    { "id": "no_match", "lane": "engagement", "col": 3, "type": "messagebus", "label": "No Match", "sublabel": "Alternatives logged", "width": 114 },
+    { "id": "closed_lost", "lane": "exceptions", "col": 5, "type": "security", "label": "Closed Lost", "sublabel": "Release property", "width": 114 }
+  ],
+  "edges": [
+    { "from": "public_inquiry", "to": "agent_capture", "label": "assign agent" },
+    { "from": "agent_capture", "to": "ml_score", "label": "score", "variant": "emphasis" },
+    { "from": "ml_score", "to": "property_match", "label": "rank inventory", "variant": "emphasis" },
+    { "from": "property_match", "to": "followup_visit", "label": "exact / alt", "variant": "emphasis" },
+    { "from": "followup_visit", "to": "booking", "label": "select property", "variant": "emphasis" },
+    { "from": "booking", "to": "closed_won", "label": "won", "variant": "emphasis" },
+    { "from": "ml_score", "to": "model_error", "label": "missing artifact", "variant": "security", "role": "error" },
+    { "from": "property_match", "to": "no_match", "label": "no fit", "variant": "dashed", "role": "branch" },
+    { "from": "booking", "to": "closed_lost", "label": "lost", "variant": "security", "role": "error" },
+    { "from": "followup_visit", "to": "ml_score", "label": "refresh score", "variant": "dashed", "role": "return" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Main Conversion Path", "items": ["Public inquiries auto-assign an active agent with Pending Response", "Leads are scored by the bundled Logistic Regression artifact", "Available inventory is ranked separately by matchScore (0-100)"] },
+    { "dot": "cyan", "title": "Synchronized State", "items": ["Creating a Booking sets lead to Booking and property to Reserved", "Closed Won marks the linked property as Sold", "Completing follow-ups updates recency and refreshes AI score"] },
+    { "dot": "rose", "title": "Fail-Closed Guards", "items": ["Missing or broken ML artifacts return HTTP 503 with no fallback", "No Match, Property Unavailable, and Not Interested are explicit outcomes", "Closed Lost releases the property if no other active deal remains"] }
+  ]
+}

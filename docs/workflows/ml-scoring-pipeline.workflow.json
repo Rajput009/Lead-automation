@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "EstateIQ ML Lead Scoring Pipeline",
+    "quality_profile": "showcase"
+  },
+  "lanes": [
+    { "id": "data", "label": "Dataset" },
+    { "id": "features", "label": "Feature Pipeline" },
+    { "id": "training", "label": "Training + Eval" },
+    { "id": "serving", "label": "Live Inference" },
+    { "id": "exceptions", "label": "Failure Guard", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "prepare", "label": "Data + Features", "fromCol": 0, "toCol": 1 },
+    { "id": "train", "label": "Select + Export", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "serve", "label": "Score + Monitor", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": [
+    "synthetic_csv",
+    "normalize_features",
+    "cv_select",
+    "export_artifacts",
+    "live_predict",
+    "crm_score"
+  ],
+  "nodes": [
+    { "id": "synthetic_csv", "lane": "data", "col": 0, "type": "database", "label": "Synthetic CSV", "sublabel": "5,000 rows (seed)", "width": 116 },
+    { "id": "normalize_features", "lane": "features", "col": 1, "type": "backend", "label": "Feature Pipe", "sublabel": "ml/pipeline.py", "tag": "13 columns", "width": 114 },
+    { "id": "cv_select", "lane": "training", "col": 2, "type": "cloud", "label": "5-Fold CV", "sublabel": "LogReg vs GB vs RF", "tag": "ROC-AUC 0.9801", "width": 118 },
+    { "id": "export_artifacts", "lane": "training", "col": 3, "type": "database", "label": "Artifacts", "sublabel": "joblib + metrics", "width": 112 },
+    { "id": "live_predict", "lane": "serving", "col": 4, "type": "backend", "label": "POST /ml/predict", "sublabel": "backend/scoring.py", "width": 124 },
+    { "id": "crm_score", "lane": "serving", "col": 5, "type": "frontend", "label": "Lead Priority", "sublabel": "Hot >=70 / Warm >=40", "width": 118 },
+    { "id": "heldout_eval", "lane": "data", "col": 3, "type": "frontend", "label": "GET /ml/metrics", "sublabel": "Test AUC 0.9851", "width": 118 },
+    { "id": "fail_503", "lane": "exceptions", "col": 4, "type": "security", "label": "HTTP 503", "sublabel": "model_unavailable", "width": 112 }
+  ],
+  "edges": [
+    { "from": "synthetic_csv", "to": "normalize_features", "label": "4500+500 rows", "variant": "emphasis" },
+    { "from": "normalize_features", "to": "cv_select", "label": "80/20 split", "variant": "emphasis" },
+    { "from": "cv_select", "to": "export_artifacts", "label": "LogReg L2", "variant": "emphasis" },
+    { "from": "export_artifacts", "to": "live_predict", "label": "load joblib", "variant": "emphasis" },
+    { "from": "live_predict", "to": "crm_score", "label": "0-100 score", "variant": "emphasis" },
+    { "from": "export_artifacts", "to": "heldout_eval", "label": "metrics.json", "variant": "dashed", "role": "branch" },
+    { "from": "live_predict", "to": "fail_503", "label": "load fail", "variant": "security", "role": "error" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Feature Hardening", "items": ["Unseen categories handled via OneHotEncoder(handle_unknown='ignore')", "Extreme budgets, follow-ups, and recency clipped to safe domain bounds", "Missing contact recency imputed with median plus has_last_contact flag"] },
+    { "dot": "cyan", "title": "Held-Out Results", "items": ["Logistic Regression (L2) selected over Gradient Boosting and Random Forest", "Test accuracy 96.10%, F1 0.9681, ROC-AUC 0.9851, Brier 0.0402", "Evaluated strictly on 1,000 held-out synthetic rows"] },
+    { "dot": "amber", "title": "Model Boundary", "items": ["Separate from property matching (matchScore 0-100)", "Flat leads explicitly map to trained Apartment category for scoring", "No rules-based fallback when artifact is missing (returns HTTP 503)"] }
+  ]
+}

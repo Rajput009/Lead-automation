@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "EstateIQ Payment & Installment Workflow",
+    "quality_profile": "showcase"
+  },
+  "lanes": [
+    { "id": "ui", "label": "Agent / Admin UI" },
+    { "id": "validation", "label": "API Validation" },
+    { "id": "ledger", "label": "SQLite Ledger" },
+    { "id": "alerts", "label": "Receipts + Alerts" },
+    { "id": "exceptions", "label": "Rejection + Replay", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "setup", "label": "Plan Setup", "fromCol": 0, "toCol": 1 },
+    { "id": "collect", "label": "Payment + Checks", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "record", "label": "Receipt + Notify", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": [
+    "eligible_lead",
+    "create_plan",
+    "gen_schedule",
+    "submit_payment",
+    "commit_ledger",
+    "receipt_notify"
+  ],
+  "nodes": [
+    { "id": "eligible_lead", "lane": "ui", "col": 0, "type": "frontend", "label": "Eligible Lead", "sublabel": "Qualified / Booking", "width": 116 },
+    { "id": "create_plan", "lane": "validation", "col": 1, "type": "backend", "label": "Create Plan", "sublabel": "POST /plans", "tag": "1 plan per lead", "width": 114 },
+    { "id": "gen_schedule", "lane": "ledger", "col": 2, "type": "database", "label": "Schedule Rows", "sublabel": "Monthly / Quarterly", "width": 120 },
+    { "id": "submit_payment", "lane": "validation", "col": 3, "type": "security", "label": "Pay Request", "sublabel": "Idempotency-Key", "tag": "Balance check", "width": 118 },
+    { "id": "commit_ledger", "lane": "ledger", "col": 4, "type": "database", "label": "Commit Payment", "sublabel": "Unique receiptNo", "width": 122 },
+    { "id": "receipt_notify", "lane": "alerts", "col": 5, "type": "cloud", "label": "Receipt & Sync", "sublabel": "201 + in-app alert", "width": 118 },
+    { "id": "dup_plan", "lane": "exceptions", "col": 1, "type": "security", "label": "409 Duplicate", "sublabel": "Plan already exists", "width": 116 },
+    { "id": "idempotent_replay", "lane": "exceptions", "col": 3, "type": "messagebus", "label": "200 Replay", "sublabel": "Same key + payload", "width": 116 },
+    { "id": "key_conflict", "lane": "exceptions", "col": 4, "type": "security", "label": "409 Conflict", "sublabel": "Key reused differently", "width": 116 }
+  ],
+  "edges": [
+    { "from": "eligible_lead", "to": "create_plan", "label": "plan terms", "variant": "emphasis" },
+    { "from": "create_plan", "to": "gen_schedule", "label": "transaction", "variant": "emphasis" },
+    { "from": "gen_schedule", "to": "submit_payment", "label": "installment due", "variant": "emphasis" },
+    { "from": "submit_payment", "to": "commit_ledger", "label": "valid balance", "variant": "emphasis" },
+    { "from": "commit_ledger", "to": "receipt_notify", "label": "persisted", "variant": "emphasis" },
+    { "from": "create_plan", "to": "dup_plan", "label": "exists", "variant": "security", "role": "error" },
+    { "from": "submit_payment", "to": "idempotent_replay", "label": "retry match", "variant": "dashed", "role": "branch" },
+    { "from": "submit_payment", "to": "key_conflict", "label": "payload mismatch", "variant": "security", "role": "error" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Plan Integrity", "items": ["Only Qualified, Site Visit, Negotiation, Booking, or Closed Won qualify", "Down payment (number 0) and installments generate in one transaction", "Optional propertyId and dealId link booked properties to schedules"] },
+    { "dot": "cyan", "title": "Safe Retries", "items": ["POST /payments requires an Idempotency-Key header (1-128 chars)", "Exact retries return 200 with Idempotent-Replay: true", "Keys are stored transactionally per user in payment_idempotency"] },
+    { "dot": "rose", "title": "Financial Guards", "items": ["Leads with payment plans or history cannot be deleted (409)", "Partial payments are validated against the remaining balance", "Reusing an Idempotency-Key with different details returns 409"] }
+  ]
+}

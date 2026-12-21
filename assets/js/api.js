@@ -109,6 +109,11 @@
   function db() { return EQ.db.get(); }
   function persist() { EQ.db.save(); }
   function leadById(id) { return db().leads.find(function (x) { return x.id === id; }); }
+  function activeStageNames() {
+    var stages = (db().pipelineStages || []).filter(function (s) { return s.isActive; });
+    if (stages.length) return stages.map(function (s) { return s.name; });
+    return C.options.statuses.slice();
+  }
   function agentName(id) {
     var user = db().users.find(function (x) { return x.id === id; });
     return user ? user.name : 'Unassigned';
@@ -211,6 +216,14 @@
       if (filters.propertyType && lead.propertyType !== filters.propertyType) return false;
       if (filters.agentId && lead.agentId !== filters.agentId) return false;
       if (filters.purpose && lead.purpose !== filters.purpose) return false;
+      if (filters.campaignId && lead.campaignId !== filters.campaignId) return false;
+      if (filters.priority && lead.priority !== filters.priority) return false;
+      if (filters.doNotContact === 'true' || filters.doNotContact === true) { if (!lead.doNotContact) return false; }
+      else if (filters.doNotContact === 'false' || filters.doNotContact === false) { if (lead.doNotContact) return false; }
+      if (filters.tagId) {
+        var tagged = (db().leadTags || []).some(function (t) { return t.leadId === lead.id && t.tagId === filters.tagId; });
+        if (!tagged) return false;
+      }
       if (!search) return true;
       var haystack = [lead.name, lead.email, lead.phone, lead.location, lead.propertyTitle, lead.source].join(' ').toLowerCase();
       return haystack.indexOf(search) !== -1;
@@ -394,8 +407,17 @@
           requiredBedrooms: payload.requiredBedrooms === '' || payload.requiredBedrooms == null ? null : Number(payload.requiredBedrooms),
           financingReadiness: payload.financingReadiness || 'Unknown',
           preferredContactTime: String(payload.preferredContactTime || '').trim(),
-          outcome: payload.outcome || '', lostReason: payload.status === 'Closed Lost' ? (payload.lostReason || '') : ''
+          outcome: payload.outcome || '', lostReason: payload.status === 'Closed Lost' ? (payload.lostReason || '') : '',
+          preferredChannel: payload.preferredChannel || '',
+          preferredLanguage: payload.preferredLanguage || '',
+          doNotContact: !!payload.doNotContact,
+          nextAction: String(payload.nextAction || '').trim(),
+          campaignId: payload.campaignId || '',
+          priority: payload.priority || 'Normal',
+          stageEnteredAt: new Date().toISOString(),
+          lastOutboundAt: null, lastInboundAt: null
         };
+        if (activeStageNames().indexOf(lead.status) === -1) throw new Error('Pipeline stage is invalid.');
         recalculate(lead);
         db().leads.unshift(lead);
         activity(lead.id, lead.agentId, 'lead_created', agentName(lead.agentId) + ' added lead ' + lead.name);
@@ -419,6 +441,7 @@
           if (payload[key] !== undefined && ['id', 'createdAt', 'score', 'temperature', 'probability', 'factors', 'modelVersion'].indexOf(key) === -1) lead[key] = payload[key];
         });
         if (session && session.role !== 'admin') lead.agentId = session.id;
+        if (activeStageNames().indexOf(lead.status) === -1) throw new Error('Pipeline stage is invalid.');
         if (lead.status !== 'Closed Lost') lead.lostReason = '';
         lead.budgetMin = Number(lead.budgetMin) || 0;
         lead.budgetMax = Number(lead.budgetMax) || 0;
@@ -427,6 +450,7 @@
         var statusChanged = payload.status != null && payload.status !== previousStatus;
         var leadDeal = null;
         if (statusChanged) {
+          lead.stageEnteredAt = new Date().toISOString();
           leadDeal = (db().deals || []).find(function (x) { return x.leadId === id; }) || null;
           if (leadDeal) {
             if (DEAL_STAGES.indexOf(lead.status) === -1) throw new Error('Leads with a Deal can only move to Negotiation, Booking, Closed Won, or Closed Lost.');
@@ -437,6 +461,7 @@
         var ownerChanged = lead.agentId !== previousOwner;
         if (ownerChanged) {
           db().followups.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
+          (db().tasks || []).filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           db().plans.filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           (db().deals || []).filter(function (item) { return item.leadId === lead.id; }).forEach(function (item) { item.agentId = lead.agentId; });
           activity(lead.id, session ? session.id : lead.agentId, 'lead_reassigned', 'Lead ownership transferred from ' + previousOwner + ' to ' + lead.agentId);
@@ -967,10 +992,47 @@
             today: rows.filter(function (f) { return f.status === 'Pending' && U.isToday(f.dueAt); }).length,
             overdue: rows.filter(function (f) { return f.status === 'Pending' && U.followupStatus(f) === 'Overdue'; }).length
           };
+          var myTasks = (db().tasks || []).filter(function (t) {
+            if (isAdmin) return true;
+            var lead = leadById(t.leadId);
+            return t.agentId === session.id && (!lead || lead.agentId === session.id);
+          });
+          var openTasks = myTasks.filter(function (t) { return t.status === 'Pending' || t.status === 'InProgress'; });
+          var taskCounts = {
+            today: openTasks.filter(function (t) { return U.isToday(t.dueAt); }).length,
+            overdue: openTasks.filter(function (t) { return new Date(t.dueAt).getTime() < Date.now(); }).length,
+            open: openTasks.length
+          };
+          var stages = (db().pipelineStages || []).filter(function (s) { return s.isActive; })
+            .sort(function (a, b) { return a.position - b.position; });
+          if (!stages.length) stages = EQ.CONFIG.options.statuses.map(function (name, idx) {
+            return { id: 'stage_' + (idx + 1), name: name, position: idx + 1, color: '', isWon: false, isLost: false, isActive: true };
+          });
+          var crm = {
+            stages: stages,
+            stageNames: stages.map(function (s) { return s.name; }),
+            tags: clone(db().tags || []),
+            campaigns: clone((db().campaigns || []).filter(function (c) { return c.status === 'Active'; })),
+            sla: clone((db().slaPolicies || []).find(function (p) { return p.isActive; }) || null),
+            options: {
+              preferredChannels: ['Call', 'Email', 'SMS', 'WhatsApp'],
+              preferredLanguages: ['English', 'English/Urdu', 'Urdu'],
+              priorities: ['High', 'Low', 'Normal', 'Urgent'],
+              taskTypes: ['Call', 'Document', 'Email', 'Escalation', 'General', 'Meeting', 'Site Visit', 'SMS', 'WhatsApp'],
+              taskStatuses: ['Cancelled', 'Completed', 'InProgress', 'Pending'],
+              communicationChannels: ['Call', 'Email', 'Meeting', 'Note', 'SMS', 'WhatsApp'],
+              communicationDirections: ['Inbound', 'Internal', 'Outbound'],
+              communicationStatuses: ['Draft', 'Delivered', 'Failed', 'Logged', 'Read', 'Received', 'Sent'],
+              consentChannels: ['Call', 'Email', 'SMS', 'WhatsApp'],
+              consentStatuses: ['Denied', 'Granted', 'OptedOut', 'Unknown']
+            }
+          };
           return {
             user: publicUser(session),
             unreadCount: Number(result.unreadCount || 0),
-            followupCounts: followupCounts
+            followupCounts: followupCounts,
+            taskCounts: taskCounts,
+            crm: crm
           };
         });
       });
@@ -1011,11 +1073,25 @@
           notifications.push(n);
         });
         var activePaymentIds = duePayments.map(function (i) { return 'payment_due_' + i.id; });
-        var activeIds = activeFollowupIds.concat(activePaymentIds);
+
+        // Phase 1 parity: overdue tasks surface as notifications too.
+        var dueTasks = (db().tasks || []).filter(function (t) {
+          if (t.status !== 'Pending' && t.status !== 'InProgress') return false;
+          if (new Date(t.dueAt) > new Date(nowMs)) return false;
+          return isAdmin || t.agentId === userId;
+        }).slice(0, 100);
+        dueTasks.forEach(function (t) {
+          var id = 'task_due_' + t.id; if (notifications.some(function (x) { return x.id === id; })) return;
+          var recipient = t.agentId || userId;
+          var n = { id: id, userId: recipient, leadId: t.leadId, type: 'task', title: 'Task overdue: ' + t.title, body: (leadMap[t.leadId] ? leadMap[t.leadId].name : 'Lead') + ' · ' + t.type + ' · ' + t.priority, createdAt: now, readAt: null, unread: true };
+          notifications.push(n);
+        });
+        var activeTaskIds = dueTasks.map(function (t) { return 'task_due_' + t.id; });
+        var activeIds = activeFollowupIds.concat(activePaymentIds).concat(activeTaskIds);
 
         notifications.forEach(function (n) {
           if (n.userId !== userId || n.readAt) return;
-          if ((n.id.indexOf('followup_due_') === 0 || n.id.indexOf('payment_due_') === 0) && activeIds.indexOf(n.id) === -1) { n.readAt = now; n.unread = false; }
+          if ((n.id.indexOf('followup_due_') === 0 || n.id.indexOf('payment_due_') === 0 || n.id.indexOf('task_due_') === 0) && activeIds.indexOf(n.id) === -1) { n.readAt = now; n.unread = false; }
         });
         persist();
         rows = notifications.filter(function (x) { return x.userId === userId; });
@@ -1126,6 +1202,586 @@
       });
       return chain.then(function () {
         return { created: created, skipped: skipped, imported: created.length, skippedCount: skipped.length };
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — pipeline settings (admin-configurable stages)
+       ------------------------------------------------------------------ */
+    getPipelineStages: function (includeInactive) {
+      return request('GET', '/pipeline/stages' + (includeInactive ? '?includeInactive=1' : ''), null, function () {
+        var stages = (db().pipelineStages || []).slice().sort(function (a, b) { return a.position - b.position; });
+        return includeInactive ? stages : stages.filter(function (s) { return s.isActive; });
+      });
+    },
+
+    createPipelineStage: function (payload) {
+      return request('POST', '/pipeline/stages', payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var stages = db().pipelineStages || (db().pipelineStages = []);
+        var name = String(payload.name || '').trim();
+        if (!name) throw new Error('Stage name is required.');
+        if (stages.some(function (s) { return s.name.toLowerCase() === name.toLowerCase(); })) throw new Error('A stage with that name already exists.');
+        var stage = {
+          id: U.uid('stage'), name: name, position: Number(payload.position) || stages.length + 1,
+          color: payload.color || '', isWon: !!payload.isWon, isLost: !!payload.isLost,
+          isActive: payload.isActive !== false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+        };
+        stages.push(stage); persist(); return stage;
+      });
+    },
+
+    updatePipelineStage: function (id, payload) {
+      return request('PATCH', '/pipeline/stages/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var stage = (db().pipelineStages || []).find(function (s) { return s.id === id; });
+        if (!stage) throw new Error('Stage not found.');
+        if (payload.isActive === false) {
+          var inUse = db().leads.filter(function (l) { return l.status === stage.name; }).length;
+          if (inUse) throw new Error("Cannot deactivate '" + stage.name + "': " + inUse + ' lead(s) are in this stage.');
+        }
+        var oldName = stage.name;
+        if (payload.name != null) {
+          var name = String(payload.name).trim();
+          if ((db().pipelineStages || []).some(function (s) { return s.id !== id && s.name.toLowerCase() === name.toLowerCase(); })) {
+            throw new Error('A stage with that name already exists.');
+          }
+          stage.name = name;
+        }
+        if (payload.position != null) stage.position = Number(payload.position) || stage.position;
+        if (payload.color != null) stage.color = payload.color;
+        if (payload.isWon != null) stage.isWon = !!payload.isWon;
+        if (payload.isLost != null) stage.isLost = !!payload.isLost;
+        if (payload.isActive != null) stage.isActive = !!payload.isActive;
+        if (stage.isWon && stage.isLost) throw new Error('A stage cannot be both Won and Lost.');
+        stage.updatedAt = new Date().toISOString();
+        if (stage.name !== oldName) db().leads.forEach(function (l) { if (l.status === oldName) l.status = stage.name; });
+        persist(); return stage;
+      });
+    },
+
+    deletePipelineStage: function (id) {
+      return request('DELETE', '/pipeline/stages/' + encodeURIComponent(id), null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var stages = db().pipelineStages || [];
+        var stage = stages.find(function (s) { return s.id === id; });
+        if (!stage) throw new Error('Stage not found.');
+        if (stages.length <= 1) throw new Error('The pipeline must keep at least one stage.');
+        var inUse = db().leads.filter(function (l) { return l.status === stage.name; }).length;
+        if (inUse) throw new Error("Cannot delete '" + stage.name + "': " + inUse + " lead(s) are in this stage. Deactivate it instead.");
+        db().pipelineStages = stages.filter(function (s) { return s.id !== id; });
+        persist(); return { deleted: true };
+      });
+    },
+
+    reorderPipelineStages: function (order) {
+      return request('POST', '/pipeline/stages/reorder', { order: order }, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var stages = db().pipelineStages || [];
+        if (!order || order.length !== stages.length) throw new Error('order must contain every stage id exactly once.');
+        order.forEach(function (stageId, idx) {
+          var stage = stages.find(function (s) { return s.id === stageId; });
+          if (!stage) throw new Error('order must contain every stage id exactly once.');
+          stage.position = idx + 1;
+          stage.updatedAt = new Date().toISOString();
+        });
+        persist();
+        return stages.slice().sort(function (a, b) { return a.position - b.position; });
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — general tasks (separate from legacy follow-ups)
+       ------------------------------------------------------------------ */
+    getTasks: function (filters) {
+      filters = filters || {};
+      return request('GET', '/tasks' + queryString(filters), null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        var isAdmin = !!session && session.role === 'admin';
+        var rows = (db().tasks || []).filter(function (t) {
+          if (!isAdmin && session && t.agentId !== session.id) return false;
+          var lead = leadById(t.leadId);
+          if (!isAdmin && session && lead && lead.agentId !== session.id) return false;
+          if (filters.leadId && t.leadId !== filters.leadId) return false;
+          if (filters.agentId && t.agentId !== filters.agentId) return false;
+          if (filters.priority && t.priority !== filters.priority) return false;
+          if (filters.type && t.type !== filters.type) return false;
+          if (filters.status === 'Overdue') {
+            if ((t.status !== 'Pending' && t.status !== 'InProgress') || new Date(t.dueAt).getTime() >= Date.now()) return false;
+          } else if (filters.status && t.status !== filters.status) return false;
+          if (filters.q) {
+            var hay = (t.title + ' ' + (t.notes || '')).toLowerCase();
+            if (hay.indexOf(String(filters.q).toLowerCase()) === -1) return false;
+          }
+          return true;
+        });
+        rows.sort(function (a, b) {
+          var rank = { Pending: 0, InProgress: 0, Completed: 1, Cancelled: 2 };
+          return (rank[a.status] - rank[b.status]) || (new Date(a.dueAt) - new Date(b.dueAt)) || String(a.id).localeCompare(String(b.id));
+        });
+        if (filters.page || filters.pageSize) return pageResult(rows, filters.page, filters.pageSize);
+        return rows;
+      });
+    },
+
+    createTask: function (payload) {
+      return request('POST', '/tasks', payload, function () {
+        var lead = leadById(payload.leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        var title = String(payload.title || '').trim();
+        if (!title) throw new Error('Title is required.');
+        if (!payload.dueAt) throw new Error('Due date must be a valid ISO 8601 date/time.');
+        var now = new Date().toISOString();
+        var task = {
+          id: U.uid('task'), leadId: lead.id, agentId: lead.agentId, title: title,
+          type: payload.type || 'General', priority: payload.priority || 'Normal',
+          status: payload.status || 'Pending', dueAt: new Date(payload.dueAt).toISOString(),
+          completedAt: null, notes: String(payload.notes || '').trim(), createdAt: now, updatedAt: now
+        };
+        db().tasks = db().tasks || [];
+        db().tasks.push(task);
+        activity(lead.id, session ? session.id : lead.agentId, 'task_created', 'Task created: ' + title);
+        persist(); return task;
+      });
+    },
+
+    updateTask: function (id, payload) {
+      return request('PATCH', '/tasks/' + encodeURIComponent(id), payload, function () {
+        var tasks = db().tasks || [];
+        var task = tasks.find(function (t) { return t.id === id; });
+        if (!task) throw new Error('Task not found.');
+        var lead = leadById(task.leadId);
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && (task.agentId !== session.id || (lead && lead.agentId !== session.id))) throw new Error('Task not found.');
+        var now = new Date().toISOString();
+        if (payload.title != null) task.title = String(payload.title).trim();
+        if (!task.title) throw new Error('Title is required.');
+        if (payload.type != null) task.type = payload.type;
+        if (payload.priority != null) task.priority = payload.priority;
+        if (payload.dueAt != null) task.dueAt = new Date(payload.dueAt).toISOString();
+        if (payload.notes != null) task.notes = String(payload.notes || '').trim();
+        if (payload.status != null) {
+          var wasCompleted = task.status === 'Completed';
+          task.status = payload.status;
+          if (task.status === 'Completed' && !wasCompleted) {
+            task.completedAt = now;
+            activity(task.leadId, session ? session.id : task.agentId, 'task_completed', 'Task completed: ' + task.title);
+          } else if (task.status !== 'Completed') task.completedAt = null;
+        }
+        task.updatedAt = now;
+        persist(); return task;
+      });
+    },
+
+    completeTask: function (id) {
+      return request('PATCH', '/tasks/' + encodeURIComponent(id) + '/complete', null, function () {
+        var task = (db().tasks || []).find(function (t) { return t.id === id; });
+        if (!task) throw new Error('Task not found.');
+        var lead = leadById(task.leadId);
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && (task.agentId !== session.id || (lead && lead.agentId !== session.id))) throw new Error('Task not found.');
+        var now = new Date().toISOString();
+        task.status = 'Completed';
+        task.completedAt = now;
+        task.updatedAt = now;
+        activity(task.leadId, session ? session.id : task.agentId, 'task_completed', 'Task completed: ' + task.title);
+        persist(); return task;
+      });
+    },
+
+    deleteTask: function (id) {
+      return request('DELETE', '/tasks/' + encodeURIComponent(id), null, function () {
+        var task = (db().tasks || []).find(function (t) { return t.id === id; });
+        if (!task) throw new Error('Task not found.');
+        var lead = leadById(task.leadId);
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && (task.agentId !== session.id || (lead && lead.agentId !== session.id))) throw new Error('Task not found.');
+        db().tasks = db().tasks.filter(function (t) { return t.id !== id; });
+        activity(task.leadId, session ? session.id : task.agentId, 'task_deleted', 'Task deleted: ' + task.title);
+        persist(); return { deleted: true };
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — communications (manual logging + drafts, no sending)
+       ------------------------------------------------------------------ */
+    getCommunications: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/communications', null, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        return (db().communications || []).filter(function (c) { return c.leadId === leadId; })
+          .sort(function (a, b) { return new Date(b.occurredAt) - new Date(a.occurredAt) || String(b.id).localeCompare(String(a.id)); });
+      });
+    },
+
+    createCommunication: function (leadId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/communications', payload, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        var channel = payload.channel;
+        var direction = payload.direction || 'Outbound';
+        var status = payload.status || 'Logged';
+        if (['Call', 'WhatsApp', 'SMS', 'Email', 'Meeting', 'Note'].indexOf(channel) === -1) throw new Error('Channel is invalid.');
+        if (['Outbound', 'Inbound', 'Internal'].indexOf(direction) === -1) throw new Error('Direction is invalid.');
+        if (['Logged', 'Draft', 'Sent', 'Delivered', 'Read', 'Failed', 'Received'].indexOf(status) === -1) throw new Error('Status is invalid.');
+        if (status === 'Draft' && direction !== 'Outbound') throw new Error('Only outbound communications can be drafts.');
+        if (['Sent', 'Delivered', 'Read'].indexOf(status) !== -1 && direction !== 'Outbound') throw new Error('Only outbound communications can be marked Sent, Delivered or Read.');
+        if (status === 'Received' && direction !== 'Inbound') throw new Error('Only inbound communications can be marked Received.');
+        if (lead.doNotContact && direction === 'Outbound' && ['Call', 'WhatsApp', 'SMS', 'Email'].indexOf(channel) !== -1) {
+          throw new Error('This lead is set to Do Not Contact. Outbound messages and drafts are blocked.');
+        }
+        if (direction === 'Outbound' && ['WhatsApp', 'SMS', 'Email', 'Call'].indexOf(channel) !== -1 && ['Sent', 'Delivered', 'Read'].indexOf(status) !== -1) {
+          var consents = (db().consents || []).filter(function (c) { return c.leadId === leadId && c.channel === channel; })
+            .sort(function (a, b) { return new Date(b.recordedAt) - new Date(a.recordedAt); });
+          if (!consents.length || consents[0].status !== 'Granted') {
+            throw new Error('Recorded consent for ' + channel + ' is required before marking messages as sent.');
+          }
+        }
+        var now = new Date().toISOString();
+        var occurredAt = payload.occurredAt ? new Date(payload.occurredAt).toISOString() : now;
+        var comm = {
+          id: U.uid('comm'), leadId: leadId, agentId: session ? session.id : lead.agentId,
+          channel: channel, direction: direction, status: status,
+          subject: String(payload.subject || '').trim(), body: String(payload.body || '').trim(),
+          outcome: String(payload.outcome || '').trim(), occurredAt: occurredAt, createdAt: now, updatedAt: now
+        };
+        db().communications = db().communications || [];
+        db().communications.push(comm);
+        if (direction === 'Outbound') { lead.lastOutboundAt = occurredAt; lead.lastContactAt = occurredAt; }
+        else if (direction === 'Inbound') { lead.lastInboundAt = occurredAt; lead.lastContactAt = occurredAt; }
+        lead.updatedAt = now;
+        activity(leadId, comm.agentId, 'communication_logged', direction + ' ' + channel + ' (' + status + '): ' + (comm.subject || channel));
+        persist(); return comm;
+      });
+    },
+
+    updateCommunication: function (id, payload) {
+      return request('PATCH', '/communications/' + encodeURIComponent(id), payload, function () {
+        var comm = (db().communications || []).find(function (c) { return c.id === id; });
+        if (!comm) throw new Error('Communication not found.');
+        var lead = leadById(comm.leadId);
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && (!lead || lead.agentId !== session.id)) throw new Error('Communication not found.');
+        var merged = Object.assign({}, comm, payload);
+        var channel = merged.channel, direction = merged.direction, status = merged.status;
+        if (status === 'Draft' && direction !== 'Outbound') throw new Error('Only outbound communications can be drafts.');
+        if (['Sent', 'Delivered', 'Read'].indexOf(status) !== -1 && direction !== 'Outbound') throw new Error('Only outbound communications can be marked Sent, Delivered or Read.');
+        if (status === 'Received' && direction !== 'Inbound') throw new Error('Only inbound communications can be marked Received.');
+        if (lead && lead.doNotContact && direction === 'Outbound' && ['Call', 'WhatsApp', 'SMS', 'Email'].indexOf(channel) !== -1) {
+          throw new Error('This lead is set to Do Not Contact. Outbound messages and drafts are blocked.');
+        }
+        if (direction === 'Outbound' && ['WhatsApp', 'SMS', 'Email', 'Call'].indexOf(channel) !== -1 && ['Sent', 'Delivered', 'Read'].indexOf(status) !== -1) {
+          var consents = (db().consents || []).filter(function (c) { return c.leadId === comm.leadId && c.channel === channel; })
+            .sort(function (a, b) { return new Date(b.recordedAt) - new Date(a.recordedAt); });
+          if (!consents.length || consents[0].status !== 'Granted') {
+            throw new Error('Recorded consent for ' + channel + ' is required before marking messages as sent.');
+          }
+        }
+        if (payload.channel != null) comm.channel = channel;
+        if (payload.direction != null) comm.direction = direction;
+        if (payload.status != null) comm.status = status;
+        if (payload.subject != null) comm.subject = String(payload.subject).trim();
+        if (payload.body != null) comm.body = String(payload.body).trim();
+        if (payload.outcome != null) comm.outcome = String(payload.outcome).trim();
+        if (payload.occurredAt != null) comm.occurredAt = new Date(payload.occurredAt).toISOString();
+        comm.updatedAt = new Date().toISOString();
+        persist(); return comm;
+      });
+    },
+
+    deleteCommunication: function (id) {
+      return request('DELETE', '/communications/' + encodeURIComponent(id), null, function () {
+        var comm = (db().communications || []).find(function (c) { return c.id === id; });
+        if (!comm) throw new Error('Communication not found.');
+        var lead = leadById(comm.leadId);
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && (!lead || lead.agentId !== session.id)) throw new Error('Communication not found.');
+        db().communications = db().communications.filter(function (c) { return c.id !== id; });
+        activity(comm.leadId, session ? session.id : comm.agentId, 'communication_deleted', comm.channel + ' record deleted');
+        persist(); return { deleted: true };
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — consent / do-not-contact
+       ------------------------------------------------------------------ */
+    getConsents: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/consents', null, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        return (db().consents || []).filter(function (c) { return c.leadId === leadId; })
+          .sort(function (a, b) { return new Date(b.recordedAt) - new Date(a.recordedAt); });
+      });
+    },
+
+    recordConsent: function (leadId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/consents', payload, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        var channel = payload.channel, status = payload.status;
+        if (['WhatsApp', 'SMS', 'Email', 'Call'].indexOf(channel) === -1) throw new Error('Channel is invalid.');
+        if (['Granted', 'Denied', 'OptedOut', 'Unknown'].indexOf(status) === -1) throw new Error('Consent status is invalid.');
+        var now = new Date().toISOString();
+        var consent = {
+          id: U.uid('consent'), leadId: leadId, channel: channel, status: status,
+          source: String(payload.source || 'Manual').trim() || 'Manual',
+          recordedBy: session ? session.id : null, recordedAt: now, notes: String(payload.notes || '').trim()
+        };
+        db().consents = db().consents || [];
+        db().consents.push(consent);
+        if ((status === 'OptedOut' || status === 'Denied') && !lead.doNotContact) {
+          lead.doNotContact = true; lead.updatedAt = now;
+          activity(leadId, consent.recordedBy, 'consent_changed', channel + ' consent: ' + status + ' — do-not-contact enabled');
+        } else if (status === 'Granted' && lead.doNotContact) {
+          lead.doNotContact = false; lead.updatedAt = now;
+          activity(leadId, consent.recordedBy, 'consent_changed', channel + ' consent: ' + status + ' — do-not-contact cleared');
+        } else {
+          activity(leadId, consent.recordedBy, 'consent_changed', channel + ' consent recorded: ' + status);
+        }
+        persist(); return consent;
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — tags
+       ------------------------------------------------------------------ */
+    getTags: function () {
+      return request('GET', '/tags', null, function () {
+        return clone(db().tags || []);
+      });
+    },
+
+    createTag: function (payload) {
+      return request('POST', '/tags', payload, function () {
+        var name = String(payload.name || '').trim();
+        if (!name) throw new Error('Tag name is required.');
+        var tags = db().tags || (db().tags = []);
+        if (tags.some(function (t) { return t.name.toLowerCase() === name.toLowerCase(); })) throw new Error("Tag '" + name + "' already exists.");
+        var tag = { id: U.uid('tag'), name: name, color: payload.color || '', createdBy: (EQ.auth.current() || {}).id || null, createdAt: new Date().toISOString() };
+        tags.push(tag); persist(); return tag;
+      });
+    },
+
+    deleteTag: function (id) {
+      return request('DELETE', '/tags/' + encodeURIComponent(id), null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        db().tags = (db().tags || []).filter(function (t) { return t.id !== id; });
+        db().leadTags = (db().leadTags || []).filter(function (t) { return t.tagId !== id; });
+        persist(); return { deleted: true };
+      });
+    },
+
+    attachLeadTag: function (leadId, tagId) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/tags', { tagId: tagId }, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        if (!(db().tags || []).some(function (t) { return t.id === tagId; })) throw new Error('Tag not found.');
+        db().leadTags = db().leadTags || [];
+        if (!db().leadTags.some(function (t) { return t.leadId === leadId && t.tagId === tagId; })) {
+          db().leadTags.push({ leadId: leadId, tagId: tagId, createdAt: new Date().toISOString() });
+          persist();
+        }
+        return EQ.api.getLeadTagsSync(leadId);
+      });
+    },
+
+    detachLeadTag: function (leadId, tagId) {
+      return request('DELETE', '/leads/' + encodeURIComponent(leadId) + '/tags/' + encodeURIComponent(tagId), null, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        db().leadTags = (db().leadTags || []).filter(function (t) { return !(t.leadId === leadId && t.tagId === tagId); });
+        persist();
+        return EQ.api.getLeadTagsSync(leadId);
+      });
+    },
+
+    getLeadTags: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/tags', null, function () {
+        var lead = leadById(leadId);
+        if (!lead) throw new Error('Lead not found.');
+        var session = EQ.auth && EQ.auth.current();
+        if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
+        return EQ.api.getLeadTagsSync(leadId);
+      });
+    },
+
+    getLeadTagsSync: function (leadId) {
+      var tags = db().tags || [];
+      return (db().leadTags || []).filter(function (t) { return t.leadId === leadId; }).map(function (t) {
+        return tags.find(function (x) { return x.id === t.tagId; });
+      }).filter(Boolean);
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — campaigns
+       ------------------------------------------------------------------ */
+    getCampaigns: function (filters) {
+      filters = filters || {};
+      return request('GET', '/campaigns' + queryString(filters), null, function () {
+        var rows = (db().campaigns || []).slice();
+        if (filters.status) rows = rows.filter(function (c) { return c.status === filters.status; });
+        rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
+        return rows.map(function (c) {
+          return Object.assign({}, c, {
+            leadCount: db().leads.filter(function (l) { return l.campaignId === c.id; }).length
+          });
+        });
+      });
+    },
+
+    createCampaign: function (payload) {
+      return request('POST', '/campaigns', payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var name = String(payload.name || '').trim();
+        if (!name) throw new Error('Campaign name is required.');
+        var now = new Date().toISOString();
+        var campaign = {
+          id: U.uid('camp'), name: name, source: payload.source || '',
+          status: payload.status || 'Active', notes: String(payload.notes || '').trim(),
+          createdBy: session.id, createdAt: now, updatedAt: now
+        };
+        db().campaigns = db().campaigns || [];
+        db().campaigns.push(campaign); persist(); return campaign;
+      });
+    },
+
+    updateCampaign: function (id, payload) {
+      return request('PATCH', '/campaigns/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var campaign = (db().campaigns || []).find(function (c) { return c.id === id; });
+        if (!campaign) throw new Error('Campaign not found.');
+        if (payload.name != null) campaign.name = String(payload.name).trim();
+        if (!campaign.name) throw new Error('Campaign name is required.');
+        if (payload.status != null) campaign.status = payload.status;
+        if (payload.notes != null) campaign.notes = String(payload.notes).trim();
+        campaign.updatedAt = new Date().toISOString();
+        persist(); return campaign;
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — automation rules & runs (stored, never executed yet)
+       ------------------------------------------------------------------ */
+    getAutomationRules: function () {
+      return request('GET', '/automation/rules', null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        return clone(db().automationRules || []).map(function (r) {
+          r.executionEnabled = false; // Phase 1 stores rules but never executes them
+          return r;
+        });
+      });
+    },
+
+    createAutomationRule: function (payload) {
+      return request('POST', '/automation/rules', payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var name = String(payload.name || '').trim();
+        if (!name) throw new Error('Rule name is required.');
+        if (!payload.action || typeof payload.action !== 'object') throw new Error('An action object is required.');
+        var now = new Date().toISOString();
+        var rule = {
+          id: U.uid('rule'), name: name, triggerType: String(payload.triggerType || '').trim(),
+          condition: payload.condition || {}, action: payload.action, isActive: !!payload.isActive,
+          createdBy: session.id, createdAt: now, updatedAt: now, executionEnabled: false
+        };
+        db().automationRules = db().automationRules || [];
+        db().automationRules.push(rule); persist(); return rule;
+      });
+    },
+
+    updateAutomationRule: function (id, payload) {
+      return request('PATCH', '/automation/rules/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var rule = (db().automationRules || []).find(function (r) { return r.id === id; });
+        if (!rule) throw new Error('Rule not found.');
+        if (payload.name != null) rule.name = String(payload.name).trim();
+        if (!rule.name) throw new Error('Rule name is required.');
+        if (payload.triggerType != null) rule.triggerType = String(payload.triggerType).trim();
+        if (payload.condition != null) rule.condition = payload.condition;
+        if (payload.action != null) rule.action = payload.action;
+        if (!rule.action || typeof rule.action !== 'object') throw new Error('An action object is required.');
+        if (payload.isActive != null) rule.isActive = !!payload.isActive;
+        rule.updatedAt = new Date().toISOString();
+        rule.executionEnabled = false;
+        persist(); return rule;
+      });
+    },
+
+    getAutomationRuns: function (filters) {
+      return request('GET', '/automation/runs' + queryString(filters || {}), null, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var rows = (db().automationRuns || []).slice();
+        if (filters && filters.leadId) rows = rows.filter(function (r) { return r.leadId === filters.leadId; });
+        if (filters && filters.ruleId) rows = rows.filter(function (r) { return r.ruleId === filters.ruleId; });
+        return rows.sort(function (a, b) { return new Date(b.createdAt) - new Date(a.createdAt); }).slice(0, 200);
+      });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 1 — SLA policies
+       ------------------------------------------------------------------ */
+    getSLAPolicies: function () {
+      return request('GET', '/sla/policies', null, function () {
+        return clone(db().slaPolicies || []);
+      });
+    },
+
+    createSLAPolicy: function (payload) {
+      return request('POST', '/sla/policies', payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var name = String(payload.name || '').trim();
+        if (!name) throw new Error('Policy name is required.');
+        var policies = db().slaPolicies || (db().slaPolicies = []);
+        if (policies.some(function (p) { return p.name.toLowerCase() === name.toLowerCase(); })) throw new Error("An SLA policy named '" + name + "' already exists.");
+        var now = new Date().toISOString();
+        var policy = {
+          id: U.uid('sla'), name: name,
+          firstResponseHours: Number(payload.firstResponseHours) || 24,
+          followupOverdueHours: Number(payload.followupOverdueHours) || 24,
+          escalateToAdmin: payload.escalateToAdmin !== false, isActive: payload.isActive !== false,
+          createdAt: now, updatedAt: now
+        };
+        policies.push(policy); persist(); return policy;
+      });
+    },
+
+    updateSLAPolicy: function (id, payload) {
+      return request('PATCH', '/sla/policies/' + encodeURIComponent(id), payload, function () {
+        var session = EQ.auth && EQ.auth.current();
+        if (!session || session.role !== 'admin') throw new Error('Administrator access is required for this action.');
+        var policy = (db().slaPolicies || []).find(function (p) { return p.id === id; });
+        if (!policy) throw new Error('SLA policy not found.');
+        if (payload.name != null) policy.name = String(payload.name).trim();
+        if (payload.firstResponseHours != null) policy.firstResponseHours = Number(payload.firstResponseHours) || policy.firstResponseHours;
+        if (payload.followupOverdueHours != null) policy.followupOverdueHours = Number(payload.followupOverdueHours) || policy.followupOverdueHours;
+        if (payload.escalateToAdmin != null) policy.escalateToAdmin = !!payload.escalateToAdmin;
+        if (payload.isActive != null) policy.isActive = !!payload.isActive;
+        policy.updatedAt = new Date().toISOString();
+        persist(); return policy;
       });
     },
 

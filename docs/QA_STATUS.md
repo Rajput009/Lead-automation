@@ -69,3 +69,19 @@ The following manual integration results predate the current remediation pass an
 2. In the UI, edit a lead, change its stage, reschedule a follow-up, and record a final payment in addition to the previously live-verified creation/completion/partial-payment flow.
 3. Check the lead, payment, and analytics CSV exports in spreadsheet software.
 4. Re-run held-out evaluation against an approved model + dataset before making production or real-market claims; current metrics are synthetic.
+
+## Test strategy for Phases 2–5
+
+Baseline today: **57 backend** (`unittest discover`, incl. 3 migration-atomicity tests) + **61 frontend** (`npm test`) green. Each later phase extends both sides:
+
+| Phase | Backend suite | Frontend suite | Key assertions |
+|---|---|---|---|
+| 2 — Sending | `backend/test_phase2.py` | `tests/phase2-api.test.cjs` | DNC/consent re-check at send site (`403`), `Draft→Queued→Sent` state machine, webhook signature rejection, STOP keyword → `OptedOut` + DNC, mock adapter used when no keys |
+| 3 — AI replies | `backend/test_phase3.py` | `tests/phase3-api.test.cjs` | Suggest-reply requires lead access, template fallback without API key, audit activity written, **no status change** (never writes `Sent`) |
+| 4 — AI calling | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as `communications` on the timeline, transcript shape |
+| 5 — Automation | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, rule-sent message to DNC lead **impossible**, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
+
+Regression invariants that must hold through every phase:
+1. `backend/test_migration.py` stays green (additive-only, atomic, retry-safe, concurrency-safe).
+2. Existing suites (57 + 61) stay green — no gate/DNC/consent behavior changes without an explicit contract update in `API_CONTRACT.md`.
+3. Mock-mode parity: every live endpoint has a mock implementation; keyless demo still works.

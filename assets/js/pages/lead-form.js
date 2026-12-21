@@ -135,7 +135,9 @@
     });
   }
 
-  Promise.all([id ? EQ.api.getLead(id) : Promise.resolve(null), EQ.api.getUsers()]).then(function (result) {
+  EQ.app.ready.then(function () {
+    return Promise.all([id ? EQ.api.getLead(id) : Promise.resolve(null), EQ.api.getUsers()]);
+  }).then(function (result) {
     existing = result[0];
     if (id && !existing) throw new Error('This lead could not be found.');
     if (id && user.role !== 'admin' && existing.agentId !== user.id) throw new Error('You can only edit leads assigned to your account.');

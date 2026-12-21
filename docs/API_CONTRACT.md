@@ -79,7 +79,7 @@ Authenticated current-user response with safe serialized fields. Frontend uses i
 
 ### `GET /bootstrap`
 
-One authenticated shell request returning `user` (same safe fields as `/auth/me`), `unreadCount`, and `followupCounts` (`today`, `overdue`). It synchronizes due reminder notifications exactly like `GET /notifications`, while follow-up counts use the same pending/due-date rules and agent scope as `GET /followups`. The frontend shell calls it once per page instead of separate `/auth/me`, `/notifications`, and two follow-up bucket requests; `/auth/me` remains available for explicit refreshes and older clients.
+One authenticated shell request returning `user` (same safe fields as `/auth/me`), `unreadCount`, `followupCounts` (`today`, `overdue`), `taskCounts` (`today`, `overdue`, `open`), and `crm`. It synchronizes due reminder, overdue-task, and SLA notifications exactly like `GET /notifications`, while follow-up/task counts use the same pending/due-date rules and agent scope as `GET /followups` and `GET /tasks`. The `crm` object carries the admin-configurable `stages` (and `stageNames`), `tags`, active `campaigns`, the active `sla` policy, and `options` enum lists (`preferredChannels`, `preferredLanguages`, `priorities`, `taskTypes`, `taskStatuses`, `communicationChannels`, `communicationDirections`, `communicationStatuses`, `consentChannels`, `consentStatuses`). The frontend shell calls it once per page instead of separate `/auth/me`, `/notifications`, and bucket requests; `/auth/me` remains available for explicit refreshes and older clients.
 
 ### `POST /auth/forgot`
 
@@ -97,7 +97,7 @@ Returns active users as an array or paginated envelope, with at least `id`, `nam
 
 ### `GET /leads`
 
-Returns lead records as an array or paginated envelope. Optional filters: `q`, `temperature`, `status`, `source`, `propertyType`, `agentId`, and `purpose`; optional `sort`: `newest`, `score`, `score-asc`, or `budget`. The paginated response includes `temperatureCounts` for the user's full visible scope. The lead pipeline UI requests server-filtered pages and exports up to 5,000 matching rows.
+Returns lead records as an array or paginated envelope. Optional filters: `q`, `temperature`, `status`, `source`, `propertyType`, `agentId`, `purpose`, plus Phase 1 filters `campaignId`, `priority` (`Low`/`Normal`/`High`/`Urgent`), `doNotContact` (`true`/`false`), and `tagId`; optional `sort`: `newest`, `score`, `score-asc`, or `budget`. The paginated response includes `temperatureCounts` for the user's full visible scope. The lead pipeline UI requests server-filtered pages and exports up to 5,000 matching rows.
 
 ### `POST /leads`, `GET /leads/{id}`, `PATCH /leads/{id}`, `DELETE /leads/{id}`
 
@@ -128,7 +128,16 @@ The lead shape used by the UI:
   "createdAt": "2026-12-02T08:30:00.000Z",
   "updatedAt": "2026-12-02T08:30:00.000Z",
   "lastContactAt": null,
-  "followupsDone": 0
+  "followupsDone": 0,
+  "preferredChannel": "WhatsApp",
+  "preferredLanguage": "English/Urdu",
+  "doNotContact": false,
+  "nextAction": "Send brochure",
+  "campaignId": "camp_winter",
+  "priority": "High",
+  "stageEnteredAt": "2026-12-01T10:00:00.000Z",
+  "lastOutboundAt": null,
+  "lastInboundAt": null
 }
 ```
 
@@ -175,6 +184,78 @@ The probability and 0–100 score come from the trained model artifact. `factors
 - `GET /activities` — recent CRM events; optional `leadId`, `agentId`, and `limit` query parameters; supports pagination.
 
 A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`Pending` or `Completed`), `completedAt`, `outcome`, `customerResponse`, `notes`, and `createdAt`.
+
+## Phase 1 CRM foundation (schema version 2)
+
+Phase 1 adds CRM foundation only: manual communication logging, message drafts, consent/do-not-contact, general tasks, tags, campaigns, configurable pipeline stages, stored-but-not-executed automation rules, and SLA policies. **No outbound WhatsApp/SMS/email is ever sent by the system** — `Sent`/`Delivered`/`Read` statuses only mark records an operator entered manually. AI replies, AI calling, and automation execution belong to Phases 2–5 — the planned endpoints and schema deltas for those phases are documented in `docs/ROADMAP.md`.
+
+### Pipeline settings (admin)
+
+- `GET /pipeline/stages` — active stages ordered by `position`; `?includeInactive=1` includes deactivated stages. Each stage: `id`, `name`, `position`, `color`, `isWon`, `isLost`, `isActive`, timestamps.
+- `POST /pipeline/stages` (admin) — `{ "name": "...", "position": 4, "color": "#4d8de8", "isWon": false, "isLost": false, "isActive": true }`. Stage names are unique (case-insensitive) and become valid `leads.status` values.
+- `PATCH /pipeline/stages/{id}` (admin) — rename/move/re-color/deactivate. Renaming a stage updates `leads.status` for every lead in it. Deactivation is rejected (409) while leads remain in the stage.
+- `DELETE /pipeline/stages/{id}` (admin) — rejected (409) while leads remain in the stage or if it is the last stage.
+- `POST /pipeline/stages/reorder` (admin) — `{ "order": ["stage_id", ...] }` must contain every stage id exactly once; rewrites `position` 1..n.
+
+### General tasks (separate from follow-ups)
+
+- `GET /tasks` — agent-scoped by default (admins see all); optional filters `leadId`, `agentId` (admin), `status` (`Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`), `priority`, `type`, `q`; supports pagination.
+- `POST /tasks` — `{ "leadId", "title", "type", "priority", "dueAt", "notes" }`; the task inherits the lead's owner. Types: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`.
+- `PATCH /tasks/{id}` — update fields; setting `status=Completed` stamps `completedAt`.
+- `PATCH /tasks/{id}/complete` — convenience completion.
+- `DELETE /tasks/{id}` — owner or admin.
+
+Task shape: `id`, `leadId`, `agentId`, `title`, `type`, `priority`, `status`, `dueAt`, `completedAt`, `notes`, `createdAt`, `updatedAt`. Overdue open tasks generate `task_due_*` notifications, and (with the active SLA policy's `escalateToAdmin`) `task_escal_*` admin escalations.
+
+### Communications (manual logging + drafts)
+
+- `GET /leads/{leadId}/communications` — newest-first timeline of communication records.
+- `POST /leads/{leadId}/communications` — `{ "channel", "direction", "status", "subject", "body", "outcome", "occurredAt" }`. Channels: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. Directions: `Outbound`, `Inbound`, `Internal`. Statuses: `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`.
+- `PATCH /communications/{id}` and `DELETE /communications/{id}` — owner or admin.
+
+Business rules enforced by the API:
+
+1. **DNC block:** if the lead has `doNotContact`, new outbound records on `Call`/`WhatsApp`/`SMS`/`Email` (including `Draft`) are rejected with 403. Inbound and `Note`/`Internal` records remain allowed so history stays complete.
+2. **Consent gate:** marking an outbound record on `WhatsApp`/`SMS`/`Email`/`Call` as `Sent`/`Delivered`/`Read` requires the latest recorded consent for that channel to be `Granted`, otherwise 403.
+3. Status/direction consistency: only outbound records can be `Draft`/`Sent`/`Delivered`/`Read`; only inbound records can be `Received`.
+
+Outbound records stamp `leads.last_outbound_at` (inbound stamps `last_inbound_at`), and both touch `last_contact_at`.
+
+### Consent / do-not-contact
+
+- `GET /leads/{leadId}/consents` — consent history, newest first: `id`, `leadId`, `channel`, `status`, `source`, `recordedBy`, `recordedAt`, `notes`.
+- `POST /leads/{leadId}/consents` — `{ "channel", "status", "source", "notes" }`. Channels: `WhatsApp`, `SMS`, `Email`, `Call`. Statuses: `Granted`, `Denied`, `OptedOut`, `Unknown`. `OptedOut`/`Denied` sets the lead's `doNotContact` flag; a fresh `Granted` clears it. Every record writes an activity entry.
+
+Lead profile fields added in Phase 1 (on every lead payload): `preferredChannel`, `preferredLanguage`, `doNotContact`, `nextAction`, `campaignId`, `priority`, `stageEnteredAt`, `lastOutboundAt`, `lastInboundAt`. `PATCH /leads/{id}` validates `status` against active pipeline stages, `priority` against the four priorities, and `campaignId` against existing campaigns; a stage change re-stamps `stageEnteredAt`.
+
+### Tags
+
+- `GET /tags` — all tags (`id`, `name`, `color`, `createdBy`, `createdAt`).
+- `POST /tags` — create (any authenticated user; unique name, case-insensitive).
+- `DELETE /tags/{id}` (admin) — cascades `lead_tags`.
+- `GET /leads/{leadId}/tags` — tags attached to a lead.
+- `POST /leads/{leadId}/tags` — `{ "tagId" }` attach (idempotent); returns the lead's tags.
+- `DELETE /leads/{leadId}/tags/{tagId}` — detach; returns the lead's tags.
+
+### Campaigns
+
+- `GET /campaigns` — optional `status` filter; each campaign includes `leadCount`.
+- `POST /campaigns` (admin) — `{ "name", "source", "status", "notes" }`.
+- `PATCH /campaigns/{id}` (admin) — update name/status/notes. Assign leads via `PATCH /leads/{id}` with `campaignId`.
+
+### Automation rules & runs (stored, never executed)
+
+- `GET /automation/rules` (admin), `POST /automation/rules` (admin), `PATCH /automation/rules/{id}` (admin). Rule: `id`, `name`, `triggerType`, `condition` (object), `action` (object, required), `isActive`, timestamps, and `executionEnabled` which is always `false` in Phase 1.
+- `GET /automation/runs` (admin) — audit records (`?leadId=`, `?ruleId=`); the table exists and stays empty until execution ships in a later phase.
+
+Starter rules seeded on migration (all inactive): new-lead first-contact task, high-score welcome draft, no-response follow-up, opt-out→DNC.
+
+### SLA policies
+
+- `GET /sla/policies` — `id`, `name`, `firstResponseHours`, `followupOverdueHours`, `escalateToAdmin`, `isActive`, timestamps. One active policy drives notification rules.
+- `POST /sla/policies` (admin), `PATCH /sla/policies/{id}` (admin) — unique name; hours 1–720.
+
+SLA evaluation runs during `GET /bootstrap`/`GET /notifications` synchronization: (1) leads with no outbound contact since `stage_entered_at` beyond `firstResponseHours` raise a `sla_first_*` notification for the owner (plus `sla_first_*_a{admin}` escalations when `escalateToAdmin`); (2) tasks overdue beyond `followupOverdueHours` raise `task_escal_*` admin notifications. Notification ids are deterministic, so repeats never duplicate them, and resolved breaches are retired automatically.
 
 ## Property inventory, matching and Booking
 

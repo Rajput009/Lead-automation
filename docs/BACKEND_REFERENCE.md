@@ -437,3 +437,16 @@ PATH="$PWD/.venv/bin:$PATH" npm run test:all
 ```
 
 For endpoint request/response examples and the payment idempotency header contract, see [`API_CONTRACT.md`](API_CONTRACT.md). The local Flask server defaults to `127.0.0.1:5000`; it is for development, not production deployment.
+
+## 7. Planned backend changes (Phases 2–5)
+
+Phase 1 additions (schema v2: `pipeline_stages`, `contact_consents`, `communications`, `tasks`, `tags`, `lead_tags`, `campaigns`, `automation_rules`, `automation_runs`, `sla_policies`) are documented in `DATABASE_DOCUMENTATION.md`. The later phases will extend this backend without reworking it:
+
+| Phase | Backend additions | Expected schema change |
+|---|---|---|
+| 2 — Sending | `backend/channels/` adapter package, `POST /api/communications/{id}/send`, `POST /api/webhooks/provider`, opt-out keyword handling | Additive `communications` columns (`provider`, `provider_message_id`, `queued_at`); `SCHEMA_VERSION 3` |
+| 3 — AI replies | `POST /api/leads/{id}/communications/{id}/suggest-reply` (LLM with template fallback; audit only) | Optional `communications.suggested_by_ai` |
+| 4 — AI calling | `POST /api/leads/{id}/calls` + voice adapter; transcript storage | Additive `communications.transcript`/`recording_url` or a `call_transcripts` table |
+| 5 — Automation | `backend/automation.py` engine hooked at `create_lead`, `update_lead`, `record_consent`, `sync_due_notifications`; `POST /automation/rules/{id}/dry-run` | Expected none — `automation_runs` already exists; `executionEnabled` flips to the real flag |
+
+Standing constraints for all phases: additive-only migrations guarded by `backend/test_migration.py`; consent/DNC gates (`403`) re-checked at every send site; provider/LLM keys via environment variables only; every new endpoint gets dual live/mock parity in `assets/js/api.js`. Full plan: `docs/ROADMAP.md`.

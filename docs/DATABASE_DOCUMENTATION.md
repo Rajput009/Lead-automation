@@ -13,7 +13,7 @@
 
 ## Abstract
 
-EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
+EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. Schema version 2 adds the Phase 1 CRM foundation: configurable pipeline stages, contact-preference and consent records with a do-not-contact flag, a unified manual communications timeline (including message drafts), general tasks, tags with many-to-many lead assignments, marketing campaigns, stored-but-not-executed automation rules with an empty runs audit table, and SLA policies that drive notification/escalation rules. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
 
 This report presents the system context, entity-relationship diagrams, relationship/cardinality explanations, a complete column-level data dictionary, integrity and deletion rules, indexes, example transaction workflows, design observations, and the complete current SQL schema. The included seed records are synthetic demonstration data; they are not real customer records and must not be used to support real-world model-performance claims.
 
@@ -30,6 +30,9 @@ The EstateIQ database is designed to:
 5. Prevent duplicate payment transactions when a client retries a request.
 6. Preserve financial history by blocking normal deletion of leads with installment plans.
 7. Support role-scoped access and common list queries with indexes and optional API pagination.
+8. Record contact preferences, consent and hard opt-out (do-not-contact) per lead, with a per-channel consent history that gates outbound records.
+9. Store a unified communications timeline, general tasks, tags, campaigns, and an admin-configurable pipeline whose stage names are the valid lead statuses.
+10. Keep SLA policies and automation-rule configuration as data so notification/escalation rules and (in later phases) automation execution can be tuned without code changes — automation execution itself is intentionally out of Phase 1.
 
 ### 1.2 Scope and exclusions
 
@@ -202,8 +205,17 @@ Admin lead reassignment occurs in a write transaction. It changes `leads.agent_i
 | `updated_at` | `TEXT` | NOT NULL | — | Last profile/feature update timestamp. |
 | `last_contact_at` | `TEXT` | NULL | — | Timestamp of the last completed contact. |
 | `followups_done` | `INTEGER` | NOT NULL, `0` | CHECK `>= 0` | Count used in lead follow-up history/scoring. |
+| `preferred_channel` | `TEXT` | NOT NULL, `''` | — | Preferred contact channel (Phase 1; validated against `Call`/`Email`/`SMS`/`WhatsApp`). |
+| `preferred_language` | `TEXT` | NOT NULL, `''` | — | Preferred language (`English`, `English/Urdu`, `Urdu`). |
+| `do_not_contact` | `INTEGER` | NOT NULL, `0` | CHECK `0` or `1` | Hard opt-out flag; blocks new outbound communication records. Set by `OptedOut`/`Denied` consents, cleared by `Granted`. |
+| `next_action` | `TEXT` | NOT NULL, `''` | — | Operator's next planned action for this lead. |
+| `campaign_id` | `TEXT` | NULL | FK → `campaigns.id`, SET NULL | Optional marketing/campaign attribution. |
+| `priority` | `TEXT` | NOT NULL, `Normal` | API enum validation | `Low`, `Normal`, `High`, `Urgent`. |
+| `stage_entered_at` | `TEXT` | NULL | — | Timestamp of the last pipeline-stage entry; drives the SLA first-response check. |
+| `last_outbound_at` | `TEXT` | NULL | — | Timestamp of the most recent outbound communication record. |
+| `last_inbound_at` | `TEXT` | NULL | — | Timestamp of the most recent inbound communication record. |
 
-The API validates the remaining lead enums and checks `budget_min <= budget_max`; most of those rules are not `CHECK` constraints in SQLite. A direct SQL writer must apply equivalent validation itself.
+The API validates the remaining lead enums (including `status` against active `pipeline_stages`, `priority`, and `campaign_id`) and checks `budget_min <= budget_max`; most of those rules are not `CHECK` constraints in SQLite. A direct SQL writer must apply equivalent validation itself.
 
 ### 4.4 `followups` — reminders and completed contact tasks
 
@@ -303,6 +315,108 @@ Composite primary key: `(user_id, idempotency_key)`. For an identical retry, the
 
 The table intentionally has no user foreign key. Raw client addresses and credentials are not stored in it. Expired rows are pruned during authentication requests.
 
+### 4.11 `pipeline_stages` — configurable pipeline (Phase 1, schema version 2)
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Stage identifier (`stage_…`). |
+| `name` | `TEXT` | NOT NULL | UNIQUE (case-insensitive) | Stage name; also the allowed value of `leads.status` while active. |
+| `position` | `INTEGER` | NOT NULL, `0` | Indexed | Pipeline order (1-based). |
+| `color` | `TEXT` | NOT NULL, `''` | — | UI accent color (hex). |
+| `is_won` | `INTEGER` | NOT NULL, `0` | CHECK `0` or `1` | Marks the Closed-Won-style stage. |
+| `is_lost` | `INTEGER` | NOT NULL, `0` | CHECK `0` or `1` | Marks the Closed-Lost-style stage. |
+| `is_active` | `INTEGER` | NOT NULL, `1` | CHECK `0` or `1` | Inactive stages stay listed but are not assignable; the API refuses to deactivate/delete a stage that still holds leads or is the last stage. |
+| `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Timestamps. |
+
+Migration v2 seeds the eight original stages (`New` → `Closed Lost`). Renaming a stage rewrites `leads.status` for leads in it.
+
+### 4.12 `contact_consents` — consent history and opt-out audit
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Consent record (`consent_…`). |
+| `lead_id` | `TEXT` | NOT NULL | FK → `leads.id`, CASCADE | Lead the consent belongs to. |
+| `channel` | `TEXT` | NOT NULL | Indexed | `WhatsApp`, `SMS`, `Email`, `Call`. |
+| `status` | `TEXT` | NOT NULL | Indexed | `Granted`, `Denied`, `OptedOut`, `Unknown`. |
+| `source` | `TEXT` | NOT NULL, `''` | — | Where the consent was captured (e.g. `Call`). |
+| `recorded_by` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT | User who recorded it. |
+| `recorded_at` | `TEXT` | NOT NULL | — | Record timestamp. |
+| `notes` | `TEXT` | NOT NULL, `''` | — | Optional context. |
+
+The API treats the latest record per lead+channel as authoritative: `OptedOut`/`Denied` sets `leads.do_not_contact`; a later `Granted` clears it.
+
+### 4.13 `communications` — unified timeline (manual logging + drafts)
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Communication record (`comm_…`). |
+| `lead_id` | `TEXT` | NOT NULL | FK → `leads.id`, CASCADE, indexed | Associated lead. |
+| `agent_id` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT | User who logged it. |
+| `channel` | `TEXT` | NOT NULL | — | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. |
+| `direction` | `TEXT` | NOT NULL | — | `Outbound`, `Inbound`, `Internal`. |
+| `status` | `TEXT` | NOT NULL | — | `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. |
+| `subject`, `body` | `TEXT` | NOT NULL, `''` | — | Optional subject and content. |
+| `outcome` | `TEXT` | NOT NULL, `''` | — | Optional call outcome. |
+| `occurred_at` | `TEXT` | NOT NULL | — | When the interaction happened (defaults to now). |
+| `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Record timestamps. |
+
+Phase 1 never sends anything: `Sent`/`Delivered`/`Read` are manual markers. The API enforces the DNC block, consent gate, and direction/status consistency described in `docs/API_CONTRACT.md`.
+
+### 4.14 `tasks` — general tasks (separate from `followups`)
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Task identifier (`task_…`). |
+| `lead_id` | `TEXT` | NOT NULL | FK → `leads.id`, CASCADE, indexed | Associated lead. |
+| `agent_id` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT, indexed | Current owner; transfers follow lead reassignment. |
+| `title` | `TEXT` | NOT NULL | — | Task title. |
+| `type` | `TEXT` | NOT NULL, `General` | — | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`. |
+| `priority` | `TEXT` | NOT NULL, `Normal` | — | `Low`, `Normal`, `High`, `Urgent`. |
+| `status` | `TEXT` | NOT NULL, `Pending` | Indexed | `Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue` (derived by sync). |
+| `due_at` | `TEXT` | NULL | Indexed | Due timestamp (UTC). |
+| `completed_at` | `TEXT` | NULL | — | Completion timestamp. |
+| `notes` | `TEXT` | NOT NULL, `''` | — | Optional notes. |
+| `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Record timestamps. |
+
+Follow-ups remain the lead-conversion reminder model with outcomes; tasks are the general CRM to-do list with priorities and escalation.
+
+### 4.15 `tags` and 4.16 `lead_tags`
+
+`tags` (`id`, `name` UNIQUE case-insensitive, `color`, `created_by` FK, `created_at`) are shared labels. `lead_tags` (`lead_id` FK CASCADE, `tag_id` FK CASCADE, `created_by` FK RESTRICT, `created_at`, PK `(lead_id, tag_id)`) attaches them many-to-many; deleting a tag cascades its assignments.
+
+### 4.17 `campaigns`
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Campaign identifier (`camp_…`). |
+| `name` | `TEXT` | NOT NULL | UNIQUE (case-insensitive) | Campaign name. |
+| `source` | `TEXT` | NOT NULL, `''` | — | Acquisition source attribution (optional). |
+| `status` | `TEXT` | NOT NULL, `Active` | — | `Active`, `Paused`, `Completed`. |
+| `notes` | `TEXT` | NOT NULL, `''` | — | Optional notes. |
+| `created_by`, `created_at`, `updated_at` | `TEXT` | NOT NULL | FK / — | Admin owner and timestamps. |
+
+Leads reference campaigns through `leads.campaign_id` (SET NULL).
+
+### 4.18 `automation_rules` and 4.19 `automation_runs` (stored, not executed)
+
+`automation_rules`: `id` (`rule_…`), `name`, `trigger_type`, `condition_json` (JSON text), `action_json` (JSON text, NOT NULL), `is_active`, `created_by` FK, `created_at`, `updated_at`. API serialization always reports `executionEnabled: false` in Phase 1 — the rows are configuration storage for Phases 2–5.
+
+`automation_runs`: `id` (`run_…`), `rule_id` FK SET NULL, `lead_id` FK SET NULL, `status`, `triggered_by`, `executed_at`, `details_json`, `created_at`. The audit table ships empty and gains rows only when execution is implemented.
+
+### 4.20 `sla_policies`
+
+| Column | SQLite type | Null / default | Key / constraint | Meaning |
+|---|---|---|---|---|
+| `id` | `TEXT` | NOT NULL | PK | Policy identifier (`sla_…`). |
+| `name` | `TEXT` | NOT NULL | UNIQUE (case-insensitive) | Policy name. |
+| `first_response_hours` | `INTEGER` | NOT NULL, `24` | CHECK 1–720 | Hours allowed before a stage entry without outbound contact raises an SLA notification. |
+| `followup_overdue_hours` | `INTEGER` | NOT NULL, `24` | CHECK 1–720 | Hours past a task's due time before admin escalation. |
+| `escalate_to_admin` | `INTEGER` | NOT NULL, `1` | CHECK `0` or `1` | Whether breaches also notify administrators. |
+| `is_active` | `INTEGER` | NOT NULL, `1` | CHECK `0` or `1` | Exactly one policy drives the sync rules. |
+| `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Timestamps. |
+
+The default policy (`Default SLA`, 24 h / 24 h) is seeded by migration v2.
+
 ## 5. Domain rules and validation
 
 SQLite enforces the constraints written in DDL. The API adds rules that are intentionally not duplicated as SQL `CHECK` constraints.
@@ -314,7 +428,13 @@ SQLite enforces the constraints written in DDL. The API adds rules that are inte
 | Property type | `Apartment`, `House`, `Villa`, `Plot`, `Commercial`. |
 | Lead purpose | `Buy`, `Invest`, `Rent`. |
 | Lead timeline | `Immediate`, `1-3 Months`, `3-6 Months`, `6+ Months`. |
-| Lead stage | `New`, `Contacted`, `Qualified`, `Site Visit`, `Negotiation`, `Closed Won`, `Closed Lost`. |
+| Lead stage | Must match an active row in `pipeline_stages` (seeded: `New`, `Contacted`, `Qualified`, `Site Visit`, `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`). |
+| Lead priority | `Low`, `Normal`, `High`, `Urgent`. |
+| Task type / priority / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General` / `Low`, `Normal`, `High`, `Urgent` / `Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`. |
+| Communication channel / direction / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note` / `Outbound`, `Inbound`, `Internal` / `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. Outbound-only statuses: `Draft`, `Sent`, `Delivered`, `Read`; inbound-only: `Received`. |
+| Consent status | `Granted`, `Denied`, `OptedOut`, `Unknown` for `WhatsApp`, `SMS`, `Email`, `Call`. `OptedOut`/`Denied` set `do_not_contact`; `Granted` clears it. |
+| Outbound communication guard | New outbound records are rejected while `do_not_contact = 1`; `Sent`/`Delivered`/`Read` require the latest per-channel consent to be `Granted`. No outbound sending occurs in Phase 1. |
+| Automation execution | `automation_rules` are stored configuration only; `execution_enabled` is reported as `false` and `automation_runs` stays empty until Phases 2–5. |
 | Plan eligibility | `Qualified`, `Site Visit`, `Negotiation`, or `Closed Won`. |
 | Follow-up type | `Call`, `WhatsApp`, `Email`, `Meeting`, `Site Visit`. |
 | Payment method | `Bank Transfer`, `Cash`, `Card`, `Cheque`. |
@@ -418,11 +538,10 @@ The current EstateIQ database contains all implemented tables organized around u
 
 ## Appendix A — Complete current SQL schema
 
-The following DDL is transcribed from `SCHEMA` in `backend/app.py`. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
+The following DDL is generated directly from `SCHEMA` in `backend/app.py` (schema version 2). The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
 
 ```sql
 PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -434,14 +553,35 @@ CREATE TABLE IF NOT EXISTS users (
     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
     created_at TEXT NOT NULL
 );
-
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
-
+CREATE TABLE IF NOT EXISTS password_resets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS properties (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    location TEXT NOT NULL,
+    property_type TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'Buy',
+    price INTEGER NOT NULL CHECK(price >= 0),
+    size REAL,
+    size_unit TEXT NOT NULL DEFAULT 'sqft',
+    bedrooms INTEGER,
+    features_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'Available' CHECK(status IN ('Available','Reserved','Sold')),
+    image_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS leads (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -466,9 +606,23 @@ CREATE TABLE IF NOT EXISTS leads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_contact_at TEXT,
-    followups_done INTEGER NOT NULL DEFAULT 0 CHECK(followups_done >= 0)
+    followups_done INTEGER NOT NULL DEFAULT 0 CHECK(followups_done >= 0),
+    required_size REAL,
+    required_bedrooms INTEGER,
+    financing_readiness TEXT NOT NULL DEFAULT 'Unknown',
+    preferred_contact_time TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    lost_reason TEXT NOT NULL DEFAULT '',
+    preferred_channel TEXT NOT NULL DEFAULT '',
+    preferred_language TEXT NOT NULL DEFAULT '',
+    do_not_contact INTEGER NOT NULL DEFAULT 0 CHECK(do_not_contact IN (0,1)),
+    next_action TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT REFERENCES campaigns(id) ON DELETE SET NULL,
+    priority TEXT NOT NULL DEFAULT 'Normal' CHECK(priority IN ('Low','Normal','High','Urgent')),
+    stage_entered_at TEXT,
+    last_outbound_at TEXT,
+    last_inbound_at TEXT
 );
-
 CREATE TABLE IF NOT EXISTS followups (
     id TEXT PRIMARY KEY,
     lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
@@ -479,9 +633,42 @@ CREATE TABLE IF NOT EXISTS followups (
     completed_at TEXT,
     outcome TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    customer_response TEXT NOT NULL DEFAULT ''
 );
-
+CREATE TABLE IF NOT EXISTS property_matches (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    match_score INTEGER NOT NULL CHECK(match_score BETWEEN 0 AND 100),
+    matching_reasons_json TEXT NOT NULL DEFAULT '[]',
+    unmet_requirements_json TEXT NOT NULL DEFAULT '[]',
+    match_type TEXT NOT NULL DEFAULT 'exact' CHECK(match_type IN ('exact','alternative')),
+    generated_at TEXT NOT NULL,
+    UNIQUE(lead_id, property_id)
+);
+CREATE TABLE IF NOT EXISTS deals (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE RESTRICT,
+    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    stage TEXT NOT NULL DEFAULT 'Booking' CHECK(stage IN ('Negotiation','Booking','Closed Won','Closed Lost')),
+    agreed_price INTEGER NOT NULL CHECK(agreed_price >= 0),
+    booking_amount INTEGER NOT NULL DEFAULT 0 CHECK(booking_amount >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    read_at TEXT
+);
 CREATE TABLE IF NOT EXISTS activities (
     id TEXT PRIMARY KEY,
     lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
@@ -490,12 +677,13 @@ CREATE TABLE IF NOT EXISTS activities (
     text TEXT NOT NULL,
     at TEXT NOT NULL
 );
-
 CREATE TABLE IF NOT EXISTS installment_plans (
     id TEXT PRIMARY KEY,
     lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     property_title TEXT NOT NULL,
+    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
+    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
     total_amount INTEGER NOT NULL CHECK(total_amount > 0),
     down_payment INTEGER NOT NULL DEFAULT 0 CHECK(down_payment >= 0),
     installments_count INTEGER NOT NULL CHECK(installments_count BETWEEN 1 AND 60),
@@ -505,7 +693,6 @@ CREATE TABLE IF NOT EXISTS installment_plans (
     created_at TEXT NOT NULL,
     CHECK(down_payment < total_amount)
 );
-
 CREATE TABLE IF NOT EXISTS installments (
     id TEXT PRIMARY KEY,
     plan_id TEXT NOT NULL REFERENCES installment_plans(id) ON DELETE CASCADE,
@@ -518,12 +705,13 @@ CREATE TABLE IF NOT EXISTS installments (
     UNIQUE(plan_id, number),
     CHECK(paid_amount <= amount)
 );
-
 CREATE TABLE IF NOT EXISTS payments (
     id TEXT PRIMARY KEY,
     installment_id TEXT NOT NULL REFERENCES installments(id) ON DELETE CASCADE,
     plan_id TEXT NOT NULL REFERENCES installment_plans(id) ON DELETE CASCADE,
     lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
+    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
     amount INTEGER NOT NULL CHECK(amount > 0),
     date TEXT NOT NULL,
     method TEXT NOT NULL,
@@ -531,7 +719,6 @@ CREATE TABLE IF NOT EXISTS payments (
     receipt_no TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
 );
-
 CREATE TABLE IF NOT EXISTS payment_idempotency (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     idempotency_key TEXT NOT NULL,
@@ -540,19 +727,129 @@ CREATE TABLE IF NOT EXISTS payment_idempotency (
     created_at TEXT NOT NULL,
     PRIMARY KEY(user_id,idempotency_key)
 );
-
 CREATE TABLE IF NOT EXISTS auth_rate_limits (
     key_hash TEXT PRIMARY KEY,
     window_started INTEGER NOT NULL,
     request_count INTEGER NOT NULL CHECK(request_count >= 1)
 );
-
+CREATE TABLE IF NOT EXISTS campaigns (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active','Paused','Completed')),
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pipeline_stages (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    position INTEGER NOT NULL,
+    color TEXT NOT NULL DEFAULT '',
+    is_won INTEGER NOT NULL DEFAULT 0 CHECK(is_won IN (0,1)),
+    is_lost INTEGER NOT NULL DEFAULT 0 CHECK(is_lost IN (0,1)),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contact_consents (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email','Call')),
+    status TEXT NOT NULL CHECK(status IN ('Granted','Denied','OptedOut','Unknown')),
+    source TEXT NOT NULL DEFAULT '',
+    recorded_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    recorded_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS communications (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')),
+    direction TEXT NOT NULL CHECK(direction IN ('Outbound','Inbound','Internal')),
+    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Sent','Delivered','Read','Failed','Received')),
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    title TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('Call','WhatsApp','SMS','Email','Meeting','Site Visit','Document','Escalation','General')),
+    priority TEXT NOT NULL DEFAULT 'Normal' CHECK(priority IN ('Low','Normal','High','Urgent')),
+    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','InProgress','Completed','Cancelled')),
+    due_at TEXT NOT NULL,
+    completed_at TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    color TEXT NOT NULL DEFAULT '',
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lead_tags (
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(lead_id, tag_id)
+);
+CREATE TABLE IF NOT EXISTS automation_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    condition_json TEXT NOT NULL DEFAULT '{}',
+    action_json TEXT NOT NULL DEFAULT '{}',
+    is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0,1)),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id TEXT PRIMARY KEY,
+    rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
+    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('Queued','Executed','Skipped','Failed')),
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sla_policies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    first_response_hours INTEGER NOT NULL DEFAULT 24 CHECK(first_response_hours > 0),
+    followup_overdue_hours INTEGER NOT NULL DEFAULT 24 CHECK(followup_overdue_hours > 0),
+    escalate_to_admin INTEGER NOT NULL DEFAULT 1 CHECK(escalate_to_admin IN (0,1)),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_leads_agent_created ON leads(agent_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_followups_agent_due ON followups(agent_id, due_at);
+CREATE INDEX IF NOT EXISTS idx_property_matches_lead ON property_matches(lead_id, match_score DESC);
+CREATE INDEX IF NOT EXISTS idx_deals_property_stage ON deals(property_id, stage);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, read_at, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activities_lead_at ON activities(lead_id, at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_lead_date ON payments(lead_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window ON auth_rate_limits(window_started);
-
+CREATE INDEX IF NOT EXISTS idx_pipeline_stages_position ON pipeline_stages(position);
+CREATE INDEX IF NOT EXISTS idx_consents_lead ON contact_consents(lead_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_communications_lead_occurred ON communications(lead_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_agent_due ON tasks(agent_id, due_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_lead ON tasks(lead_id, due_at);
+CREATE INDEX IF NOT EXISTS idx_lead_tags_tag ON lead_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_lead ON automation_runs(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact);
 CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
 BEFORE DELETE ON leads
 WHEN EXISTS (SELECT 1 FROM installment_plans WHERE lead_id=OLD.id)

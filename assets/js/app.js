@@ -11,10 +11,18 @@
     { id: 'leads', label: 'Lead management', icon: 'people', href: 'leads.html', section: 'CRM' },
     { id: 'properties', label: 'Properties', icon: 'house-door-fill', href: 'properties.html', section: 'CRM' },
     { id: 'followups', label: 'Follow-ups', icon: 'calendar-check-fill', href: 'followups.html', section: 'CRM', badge: true },
+    { id: 'tasks', label: 'Tasks', icon: 'list-check', href: 'tasks.html', section: 'CRM', taskBadge: true },
+    { id: 'campaigns', label: 'Campaigns', icon: 'send-fill', href: 'campaigns.html', section: 'CRM' },
+    { id: 'pipeline', label: 'Pipeline settings', icon: 'kanban-fill', href: 'pipeline.html', section: 'CRM', adminOnly: true },
     { id: 'payments', label: 'Payments', icon: 'wallet2', href: 'payments.html', section: 'Operations' },
     { id: 'notifications', label: 'Notifications', icon: 'bell-fill', href: 'notifications.html', section: 'Operations' },
     { id: 'analytics', label: 'Analytics & reports', icon: 'bar-chart-fill', href: 'analytics.html', section: 'Insights' }
   ];
+
+  // Resolves once /api/bootstrap has applied (or failed) — pages that render
+  // admin-configurable stage lists should wait for this before their first paint.
+  var readyResolve;
+  var readyPromise = new Promise(function (resolve) { readyResolve = resolve; });
 
   function sectionLinks(user, active) {
     var currentSection = '';
@@ -27,6 +35,7 @@
       }
       var href = item.href || (user.role === 'admin' ? item.hrefAdmin : item.hrefAgent);
       var badge = item.badge ? '<span class="nav-badge" id="sidebarFollowupCount"></span>' : '';
+      if (item.taskBadge) badge = '<span class="nav-badge" id="sidebarTaskCount"></span>';
       out += '<a class="sidebar-link' + (active === item.id ? ' active' : '') + '" href="' + href + '"' + (active === item.id ? ' aria-current="page"' : '') + '>' +
         EQ.icon(item.icon) + '<span>' + U.esc(item.label) + '</span>' + badge + '</a>';
     });
@@ -114,16 +123,36 @@
       window.location.href = 'leads.html' + (q ? '?q=' + encodeURIComponent(q) : '');
     });
 
+    function applyCrmConfig(crm) {
+      if (!crm) return;
+      EQ.crm = crm;
+      // Keep the shared statuses array in place so every page that already
+      // rendered EQ.CONFIG.options.statuses picks up admin-configured stages.
+      var stageNames = (crm.stageNames || []).filter(Boolean);
+      if (stageNames.length) {
+        var statuses = EQ.CONFIG.options.statuses;
+        statuses.splice.apply(statuses, [0, statuses.length].concat(stageNames));
+      }
+    }
+
     EQ.api.getBootstrap().then(function (result) {
+      applyCrmConfig(result.crm);
       var counts = result.followupCounts || {};
       var followupCount = Number(counts.today || 0) + Number(counts.overdue || 0);
       var badge = document.getElementById('sidebarFollowupCount');
       if (badge && followupCount) { badge.textContent = followupCount > 99 ? '99+' : followupCount; badge.hidden = false; }
       if (badge && !followupCount) badge.hidden = true;
+      var taskCounts = result.taskCounts || {};
+      var taskCount = Number(taskCounts.today || 0) + Number(taskCounts.overdue || 0);
+      var taskBadge = document.getElementById('sidebarTaskCount');
+      if (taskBadge && taskCount) { taskBadge.textContent = taskCount > 99 ? '99+' : taskCount; taskBadge.hidden = false; }
+      if (taskBadge && !taskCount) taskBadge.hidden = true;
       var dot = document.getElementById('notificationDot');
       if (dot) dot.hidden = !Number(result.unreadCount || 0);
+      readyResolve(result);
       return result.user;
     }, function () {
+      readyResolve(null);
       return undefined;
     }).then(function (prefetched) {
       return EQ.auth.refresh(prefetched);
@@ -139,6 +168,7 @@
 
   EQ.app = {
     init: init,
+    ready: readyPromise,
     setHeading: function (title, subtitle, eyebrow) {
       if (title) document.getElementById('pageTitle').textContent = title;
       if (subtitle != null) document.getElementById('pageSubtitle').textContent = subtitle;

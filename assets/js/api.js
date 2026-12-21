@@ -1223,8 +1223,10 @@
         var name = String(payload.name || '').trim();
         if (!name) throw new Error('Stage name is required.');
         if (stages.some(function (s) { return s.name.toLowerCase() === name.toLowerCase(); })) throw new Error('A stage with that name already exists.');
+        var position = Math.min(Number(payload.position) || stages.length + 1, stages.length + 1);
+        stages.forEach(function (s) { if (s.position >= position) s.position += 1; });
         var stage = {
-          id: U.uid('stage'), name: name, position: Number(payload.position) || stages.length + 1,
+          id: U.uid('stage'), name: name, position: position,
           color: payload.color || '', isWon: !!payload.isWon, isLost: !!payload.isLost,
           isActive: payload.isActive !== false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
         };
@@ -1250,7 +1252,19 @@
           }
           stage.name = name;
         }
-        if (payload.position != null) stage.position = Number(payload.position) || stage.position;
+        if (payload.position != null) {
+          var stages = db().pipelineStages || [];
+          var oldPos = stage.position;
+          var newPos = Math.min(Number(payload.position) || oldPos, stages.length);
+          if (newPos !== oldPos) {
+            stages.forEach(function (s) {
+              if (s.id === stage.id) return;
+              if (newPos < oldPos && s.position >= newPos && s.position < oldPos) s.position += 1;
+              else if (newPos > oldPos && s.position > oldPos && s.position <= newPos) s.position -= 1;
+            });
+            stage.position = newPos;
+          }
+        }
         if (payload.color != null) stage.color = payload.color;
         if (payload.isWon != null) stage.isWon = !!payload.isWon;
         if (payload.isLost != null) stage.isLost = !!payload.isLost;
@@ -1336,7 +1350,7 @@
         if (session && session.role !== 'admin' && lead.agentId !== session.id) throw new Error('Lead not found.');
         var title = String(payload.title || '').trim();
         if (!title) throw new Error('Title is required.');
-        if (!payload.dueAt) throw new Error('Due date must be a valid ISO 8601 date/time.');
+        if (!payload.dueAt || !Number.isFinite(new Date(payload.dueAt).getTime())) throw new Error('Due date must be a valid ISO 8601 date/time.');
         var now = new Date().toISOString();
         var task = {
           id: U.uid('task'), leadId: lead.id, agentId: lead.agentId, title: title,
@@ -1364,7 +1378,11 @@
         if (!task.title) throw new Error('Title is required.');
         if (payload.type != null) task.type = payload.type;
         if (payload.priority != null) task.priority = payload.priority;
-        if (payload.dueAt != null) task.dueAt = new Date(payload.dueAt).toISOString();
+        if ('dueAt' in payload) {
+          // Parity with live: tasks.due_at is NOT NULL, so null/invalid is rejected.
+          if (!payload.dueAt || !Number.isFinite(new Date(payload.dueAt).getTime())) throw new Error('Due date must be a valid ISO 8601 date/time.');
+          task.dueAt = new Date(payload.dueAt).toISOString();
+        }
         if (payload.notes != null) task.notes = String(payload.notes || '').trim();
         if (payload.status != null) {
           var wasCompleted = task.status === 'Completed';

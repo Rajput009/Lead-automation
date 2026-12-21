@@ -373,7 +373,7 @@ Phase 1 never sends anything: `Sent`/`Delivered`/`Read` are manual markers. The 
 | `type` | `TEXT` | NOT NULL, `General` | — | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`. |
 | `priority` | `TEXT` | NOT NULL, `Normal` | — | `Low`, `Normal`, `High`, `Urgent`. |
 | `status` | `TEXT` | NOT NULL, `Pending` | Indexed | `Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue` (derived by sync). |
-| `due_at` | `TEXT` | NULL | Indexed | Due timestamp (UTC). |
+| `due_at` | `TEXT` | NOT NULL | Indexed | Due timestamp (UTC); required on create (`POST /api/tasks` rejects a missing/invalid `dueAt` with 400) and preserved by partial updates. |
 | `completed_at` | `TEXT` | NULL | — | Completion timestamp. |
 | `notes` | `TEXT` | NOT NULL, `''` | — | Optional notes. |
 | `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Record timestamps. |

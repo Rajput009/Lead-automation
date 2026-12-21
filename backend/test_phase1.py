@@ -338,6 +338,86 @@ class Phase1TestCase(unittest.TestCase):
         )
         self.assertEqual(duplicate.status_code, 409)
 
+    def test_task_due_date_is_required_and_preserved(self) -> None:
+        lead = self._first_lead(self.admin)
+        # tasks.due_at is NOT NULL: creating without a due date is rejected.
+        missing = self.client.post(
+            "/api/tasks",
+            json={"leadId": lead["id"], "title": "No due date", "type": "General"},
+            headers=self.admin,
+        )
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn("Due date", missing.get_json()["message"])
+
+        # Garbage is rejected too.
+        bad = self.client.post(
+            "/api/tasks",
+            json={"leadId": lead["id"], "title": "Bad due", "dueAt": "not-a-date"},
+            headers=self.admin,
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Valid create succeeds.
+        created = self.client.post(
+            "/api/tasks",
+            json={"leadId": lead["id"], "title": "Dated task", "dueAt": "2099-05-05T10:00:00Z"},
+            headers=self.admin,
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        task_id = created.get_json()["id"]
+        original_due = created.get_json()["dueAt"]
+        self.assertIsNotNone(original_due)
+
+        # A partial PATCH without dueAt keeps the stored value.
+        renamed = self.client.patch(f"/api/tasks/{task_id}", json={"title": "Renamed"}, headers=self.admin)
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.get_json()["dueAt"], original_due)
+
+        # Explicit null cannot clear a NOT NULL column.
+        cleared = self.client.patch(f"/api/tasks/{task_id}", json={"dueAt": None}, headers=self.admin)
+        self.assertEqual(cleared.status_code, 400)
+
+        self.client.delete(f"/api/tasks/{task_id}", headers=self.admin)
+
+    def test_stage_positions_stay_unique_on_create_and_update(self) -> None:
+        def positions():
+            rows = self.client.get(
+                "/api/pipeline/stages?includeInactive=1", headers=self.admin
+            ).get_json()
+            return sorted(row["position"] for row in rows), rows
+
+        # Seeded pipeline is uniquely positioned.
+        pos, _ = positions()
+        self.assertEqual(pos, list(range(1, len(pos) + 1)))
+
+        # Creating at an occupied position inserts into the list and shifts the rest.
+        created = self.client.post(
+            "/api/pipeline/stages",
+            json={"name": "Inserted Stage", "position": 2, "color": "#112233"},
+            headers=self.admin,
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        stage_id = created.get_json()["id"]
+        self.assertEqual(created.get_json()["position"], 2)
+        pos, rows = positions()
+        self.assertEqual(pos, list(range(1, len(pos) + 1)), "positions must stay unique and contiguous")
+        self.assertTrue(any(r["id"] == stage_id and r["position"] == 2 for r in rows))
+
+        # Moving it to another occupied slot keeps uniqueness (remove-and-insert).
+        moved = self.client.patch(
+            f"/api/pipeline/stages/{stage_id}", json={"position": 5}, headers=self.admin
+        )
+        self.assertEqual(moved.status_code, 200, moved.get_data(as_text=True))
+        self.assertEqual(moved.get_json()["position"], 5)
+        pos, rows = positions()
+        self.assertEqual(pos, list(range(1, len(pos) + 1)), "positions must stay unique after a move")
+
+        # Cleanup: the empty test stage can be deleted (delete may leave a gap).
+        deleted = self.client.delete(f"/api/pipeline/stages/{stage_id}", headers=self.admin)
+        self.assertEqual(deleted.status_code, 200)
+        pos, _ = positions()
+        self.assertEqual(len(pos), len(set(pos)), "positions must remain unique after delete")
+
     def test_lead_profile_new_fields_round_trip(self) -> None:
         lead = self._first_lead(self.admin)
         patched = self.client.patch(

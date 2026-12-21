@@ -131,9 +131,9 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | Function | Purpose |
 |---|---|
 | `create_app(config)` | Builds the Flask app: config, DB init, security headers, blueprint registration, all routes, error handlers, request logging. |
-| `_stage_payload(data)` | Validates pipeline-stage create/update payload (name, position, color, won/lost/active flags). |
+| `_stage_payload(data, *, existing=None)` | Validates pipeline-stage create/update payload (name, position, color, won/lost/active flags); merges an existing row on PATCH. |
 | `_task_values(data, existing=None)` | Merges+validates a task payload (handles both camelCase `dueAt` and stored `due_at`). |
-| `_communication_values(data, existing=None)` | Merges+validates a communication payload (channel, direction, status, subject, body, outcome, occurredAt). |
+| `_communication_values(data)` | Validates a communication payload (channel, direction, status, subject, body, outcome, occurredAt); the PATCH route merges the existing row (via its serializer) at the call site before calling this. |
 | `add_months(value, months)` | Calendar-safe month addition for installment schedules. |
 | `scrub_log_path(value)` | Redacts credentials/query strings from request paths before logging. |
 | `main()` | Development entrypoint (`host`/`port` from env, optional auto-reload). |

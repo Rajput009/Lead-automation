@@ -2550,10 +2550,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             values = _stage_payload(parse_json_object())
             now = iso_datetime()
             stage_id = make_id("stage")
+            # Insert-into-list semantics keep positions unique: clamp to the end,
+            # then shift every stage at/after the target position one slot up.
+            total = conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0]
+            position = min(values["position"], total + 1)
+            conn.execute(
+                "UPDATE pipeline_stages SET position=position+1, updated_at=? WHERE position>=?",
+                (now, position),
+            )
             conn.execute(
                 """INSERT INTO pipeline_stages (id,name,position,color,is_won,is_lost,is_active,created_at,updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (stage_id, values["name"], values["position"], values["color"], values["is_won"], values["is_lost"], values["is_active"], now, now),
+                (stage_id, values["name"], position, values["color"], values["is_won"], values["is_lost"], values["is_active"], now, now),
             )
             row = conn.execute("SELECT * FROM pipeline_stages WHERE id=?", (stage_id,)).fetchone()
             record_activity(conn, None, current_user()["id"], "pipeline_updated", f"Pipeline stage created: {values['name']}", at=now)
@@ -2583,9 +2591,25 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                     raise ApiError(f"Cannot deactivate '{existing['name']}': {in_use} lead(s) are in this stage.", 409)
             now = iso_datetime()
             old_name = existing["name"]
+            # Moving a stage repositions its neighbours so positions stay unique:
+            # everything strictly between the old and new slot shifts one step.
+            total = conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0]
+            new_position = min(values["position"], total)
+            old_position = existing["position"]
+            if new_position != old_position:
+                if new_position < old_position:
+                    conn.execute(
+                        "UPDATE pipeline_stages SET position=position+1, updated_at=? WHERE id<>? AND position>=? AND position<?",
+                        (now, stage_id, new_position, old_position),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE pipeline_stages SET position=position-1, updated_at=? WHERE id<>? AND position>? AND position<=?",
+                        (now, stage_id, old_position, new_position),
+                    )
             conn.execute(
                 """UPDATE pipeline_stages SET name=?,position=?,color=?,is_won=?,is_lost=?,is_active=?,updated_at=? WHERE id=?""",
-                (values["name"], values["position"], values["color"], values["is_won"], values["is_lost"], values["is_active"], now, stage_id),
+                (values["name"], new_position, values["color"], values["is_won"], values["is_lost"], values["is_active"], now, stage_id),
             )
             if values["name"] != old_name:
                 # Keep existing leads on the renamed stage.
@@ -2714,7 +2738,11 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         priority = enum_value(merged.get("priority", "Normal"), "Priority", TASK_PRIORITIES, default="Normal")
         status = enum_value(merged.get("status", "Pending"), "Status", TASK_STATUSES, default="Pending")
         # Existing rows carry snake_case due_at; payloads use camelCase dueAt.
-        due_at = parse_timestamp(merged.get("dueAt", merged.get("due_at")), "Due date")
+        # tasks.due_at is NOT NULL, so a due date is required on create; a partial
+        # PATCH (no dueAt key) falls back to the stored row value. Explicit null or
+        # an unparseable value is rejected by parse_timestamp.
+        raw_due = merged.get("dueAt") if "dueAt" in merged else merged.get("due_at")
+        due_at = parse_timestamp(raw_due, "Due date")
         notes = clean_text(merged.get("notes"), "Notes", max_length=2000)
         return {"title": title, "type": task_type, "priority": priority, "status": status, "due_at": due_at, "notes": notes}
 

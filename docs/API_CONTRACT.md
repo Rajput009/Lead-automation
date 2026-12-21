@@ -200,7 +200,7 @@ Phase 1 adds CRM foundation only: manual communication logging, message drafts, 
 ### General tasks (separate from follow-ups)
 
 - `GET /tasks` — agent-scoped by default (admins see all); optional filters `leadId`, `agentId` (admin), `status` (`Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`), `priority`, `type`, `q`; supports pagination.
-- `POST /tasks` — `{ "leadId", "title", "type", "priority", "dueAt", "notes" }`; the task inherits the lead's owner. Types: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`.
+- `POST /tasks` — `{ "leadId", "title", "dueAt", "type", "priority", "notes" }`; the task inherits the lead's owner. **`dueAt` is required** (`tasks.due_at` is `NOT NULL` — a missing or invalid value returns 400); a partial `PATCH` without `dueAt` keeps the stored value. Types: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`.
 - `PATCH /tasks/{id}` — update fields; setting `status=Completed` stamps `completedAt`.
 - `PATCH /tasks/{id}/complete` — convenience completion.
 - `DELETE /tasks/{id}` — owner or admin.

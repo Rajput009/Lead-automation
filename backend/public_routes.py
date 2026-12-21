@@ -62,6 +62,7 @@ def register_public_inquiry_routes(app: Flask) -> None:
             raise ApiError("Minimum budget must be between zero and maximum budget.")
 
         property_title = clean_text(data.get("propertyTitle"), "Property title", max_length=200) or f"{property_type} · {location}"
+        conn = get_db()
         lead_values = build_lead_values(
             {
                 "name": name,
@@ -75,14 +76,14 @@ def register_public_inquiry_routes(app: Flask) -> None:
                 "budgetMax": budget_max,
                 "purpose": purpose,
                 "timeline": timeline,
-                "status": "New",
                 "notes": clean_text(data.get("notes"), "Notes", max_length=4000),
                 "requiredSize": data.get("requiredSize"),
                 "requiredBedrooms": data.get("requiredBedrooms"),
                 "financingReadiness": data.get("financingReadiness", "Unknown"),
                 "preferredContactTime": data.get("preferredContactTime", ""),
                 "outcome": "Pending Response",
-            }
+            },
+            conn=conn,
         )
 
         from .scoring import MODEL_VERSION

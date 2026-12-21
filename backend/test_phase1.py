@@ -439,5 +439,252 @@ class Phase1TestCase(unittest.TestCase):
         self.assertEqual(bad.status_code, 400)
 
 
+    # ------------------------------------------------------------------
+    # Review fixes — contact clocks, configurable pipeline, SLA parity
+    # ------------------------------------------------------------------
+
+    def test_drafts_never_move_contact_clocks_and_edits_resync(self) -> None:
+        lead = self._first_lead(self.admin)
+        lead_id = lead["id"]
+
+        def clocks() -> tuple:
+            data = self.client.get(f"/api/leads/{lead_id}", headers=self.admin).get_json()
+            return data["lastOutboundAt"], data["lastInboundAt"], data["lastContactAt"]
+
+        draft_stamp = "2099-01-01T00:00:00.000Z"
+
+        # A draft must never move any clock — the SLA first-response query
+        # reads last_outbound_at, so a draft would silently stop breaches.
+        # (The first recompute may also heal stale seeded clocks, so assert
+        # the draft's own stamp never lands rather than exact equality.)
+        draft = self.client.post(
+            f"/api/leads/{lead_id}/communications",
+            json={"channel": "Note", "direction": "Outbound", "status": "Draft",
+                  "subject": "Draft", "body": "Unsent", "occurredAt": draft_stamp},
+            headers=self.admin,
+        )
+        self.assertEqual(draft.status_code, 201, draft.get_data(as_text=True))
+        out, inbound, contact = clocks()
+        self.assertNotEqual(out, draft_stamp)
+        self.assertNotEqual(contact, draft_stamp)
+        self.assertNotEqual(inbound, draft_stamp)
+
+        # Sending stamps the qualifying outbound time.
+        sent_stamp = "2098-06-01T00:00:00.000Z"
+        sent = self.client.patch(
+            f"/api/communications/{draft.get_json()['id']}",
+            json={"status": "Sent", "occurredAt": sent_stamp},
+            headers=self.admin,
+        )
+        self.assertEqual(sent.status_code, 200, sent.get_data(as_text=True))
+        out, _, contact = clocks()
+        self.assertEqual(out, sent_stamp)
+        self.assertEqual(contact, sent_stamp)
+
+        # Reverting to Draft recomputes from history: the stamp disappears.
+        reverted = self.client.patch(
+            f"/api/communications/{draft.get_json()['id']}",
+            json={"status": "Draft"},
+            headers=self.admin,
+        )
+        self.assertEqual(reverted.status_code, 200, reverted.get_data(as_text=True))
+        out, _, contact = clocks()
+        self.assertNotEqual(out, sent_stamp)
+        if out is not None:
+            self.assertLess(out, sent_stamp)
+
+        # Deleting the record recomputes too.
+        deleted = self.client.delete(
+            f"/api/communications/{draft.get_json()['id']}", headers=self.admin
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.get_data(as_text=True))
+        out, _, _ = clocks()
+        self.assertNotEqual(out, sent_stamp)
+
+        # Quick-log's completed follow-up stamp survives later record edits.
+        quick = self.client.post(
+            f"/api/leads/{lead_id}/quick-log",
+            json={"channel": "Call", "result": "Interested", "notes": "Callback"},
+            headers=self.admin,
+        )
+        self.assertEqual(quick.status_code, 201, quick.get_data(as_text=True))
+        quick_out, _, quick_contact = clocks()
+        self.assertIsNotNone(quick_out)
+        extra = self.client.post(
+            f"/api/leads/{lead_id}/communications",
+            json={"channel": "Note", "direction": "Outbound", "status": "Logged",
+                  "subject": "Later note", "body": "x", "occurredAt": "2097-01-01T00:00:00.000Z"},
+            headers=self.admin,
+        )
+        self.assertEqual(extra.status_code, 201, extra.get_data(as_text=True))
+        self.client.delete(f"/api/communications/{extra.get_json()['id']}", headers=self.admin)
+        out, _, contact = clocks()
+        self.assertEqual(out, quick_out)
+        self.assertIsNotNone(contact)
+
+    def test_default_lead_stage_follows_first_active_stage(self) -> None:
+        # Rename the shipped first stage: new leads and public inquiries must
+        # land on the configured first ACTIVE stage, never the literal "New".
+        stages = self.client.get("/api/pipeline/stages", headers=self.admin).get_json()
+        first = stages[0]
+        renamed = self.client.patch(
+            f"/api/pipeline/stages/{first['id']}", json={"name": "Fresh"}, headers=self.admin
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.get_data(as_text=True))
+
+        created = self.client.post(
+            "/api/leads",
+            json={"name": "Default Stage Lead", "email": "defaultstage@example.com",
+                  "phone": "+92 300 0000001", "source": "Referral", "propertyType": "House",
+                  "location": "Chakwal City", "budgetMin": 1_000_000, "budgetMax": 2_000_000,
+                  "purpose": "Buy", "timeline": "3-6 Months"},
+            headers=self.admin,
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        self.assertEqual(created.get_json()["status"], "Fresh")
+
+        inquiry = self.client.post(
+            "/api/inquiries",
+            json={"name": "Public Stage Tester", "phone": "+92 300 1234568",
+                  "email": "stagetester@example.com", "propertyType": "Flat",
+                  "location": "Chakwal City", "budgetMin": 5_000_000, "budgetMax": 9_000_000,
+                  "purpose": "Buy", "timeline": "1-3 Months", "consent": True},
+        )
+        self.assertEqual(inquiry.status_code, 201, inquiry.get_data(as_text=True))
+        lead = self.client.get(
+            f"/api/leads/{inquiry.get_json()['id']}", headers=self.admin
+        ).get_json()
+        self.assertEqual(lead["status"], "Fresh")
+
+    def test_pipeline_requires_at_least_one_active_stage(self) -> None:
+        import sqlite3
+
+        # Park every lead on one stage, then deactivate the rest.
+        with sqlite3.connect(self.db_path) as raw:
+            raw.execute("UPDATE leads SET status='Booking'")
+            raw.commit()
+
+        stages = self.client.get(
+            "/api/pipeline/stages?includeInactive=1", headers=self.admin
+        ).get_json()
+        for stage in stages:
+            if stage["name"] == "Booking":
+                continue
+            resp = self.client.patch(
+                f"/api/pipeline/stages/{stage['id']}", json={"isActive": False},
+                headers=self.admin,
+            )
+            self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+
+        booking = next(s for s in stages if s["name"] == "Booking")
+        blocked_patch = self.client.patch(
+            f"/api/pipeline/stages/{booking['id']}", json={"isActive": False},
+            headers=self.admin,
+        )
+        self.assertEqual(blocked_patch.status_code, 409, blocked_patch.get_data(as_text=True))
+        self.assertIn("at least one active stage", blocked_patch.get_data(as_text=True))
+
+        blocked_delete = self.client.delete(
+            f"/api/pipeline/stages/{booking['id']}", headers=self.admin
+        )
+        self.assertEqual(blocked_delete.status_code, 409, blocked_delete.get_data(as_text=True))
+        self.assertIn("at least one active stage", blocked_delete.get_data(as_text=True))
+
+        # With another ACTIVE stage present the guard no longer fires;
+        # deactivating an empty stage succeeds (occupied stages keep their
+        # own separate in-use protection).
+        extra = self.client.post(
+            "/api/pipeline/stages",
+            json={"name": "Overflow", "position": 9, "color": "#112233"},
+            headers=self.admin,
+        )
+        self.assertEqual(extra.status_code, 201, extra.get_data(as_text=True))
+        new_stage = next(s for s in stages if s["name"] == "New")
+        reactivated = self.client.patch(
+            f"/api/pipeline/stages/{new_stage['id']}", json={"isActive": True},
+            headers=self.admin,
+        )
+        self.assertEqual(reactivated.status_code, 200, reactivated.get_data(as_text=True))
+        allowed = self.client.patch(
+            f"/api/pipeline/stages/{extra.get_json()['id']}", json={"isActive": False},
+            headers=self.admin,
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.get_data(as_text=True))
+
+    def test_deal_sync_respects_configured_pipeline(self) -> None:
+        # Rename the lead stage that shares the Deal-stage name "Booking".
+        stages = self.client.get(
+            "/api/pipeline/stages?includeInactive=1", headers=self.admin
+        ).get_json()
+        booking = next(s for s in stages if s["name"] == "Booking")
+        renamed = self.client.patch(
+            f"/api/pipeline/stages/{booking['id']}", json={"name": "On Hold"},
+            headers=self.admin,
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.get_data(as_text=True))
+
+        prop = self.client.post(
+            "/api/properties",
+            json={"propertyTitle": "Resolver House", "location": "Chakwal City",
+                  "propertyType": "House", "purpose": "Buy", "price": 24_000_000,
+                  "size": 1200, "sizeUnit": "sqft", "bedrooms": 4, "features": ["Parking"],
+                  "status": "Available", "imageUrl": ""},
+            headers=self.admin,
+        ).get_json()
+        lead = self.client.post(
+            "/api/leads",
+            json={"name": "Resolver Lead", "email": "resolver@example.com",
+                  "phone": "+92 300 0000002", "source": "Referral", "propertyType": "House",
+                  "location": "Chakwal City", "budgetMin": 20_000_000, "budgetMax": 30_000_000,
+                  "purpose": "Buy", "timeline": "1-3 Months", "status": "Qualified",
+                  "agentId": "u_ayesha"},
+            headers=self.admin,
+        ).get_json()
+
+        deal = self.client.post(
+            "/api/deals",
+            json={"leadId": lead["id"], "propertyId": prop["id"], "agreedPrice": prop["price"]},
+            headers=self.agent,
+        )
+        self.assertEqual(deal.status_code, 201, deal.get_data(as_text=True))
+
+        # "Booking" no longer names a lead stage → the lead's stage is left
+        # untouched instead of being overwritten with a foreign name.
+        after_create = self.client.get(f"/api/leads/{lead['id']}", headers=self.admin).get_json()
+        self.assertEqual(after_create["status"], "Qualified")
+
+        # Closed Won falls back to the active won-marked stage's name.
+        won = next(s for s in stages if s["isWon"])
+        self.client.patch(
+            f"/api/pipeline/stages/{won['id']}", json={"name": "Victory"}, headers=self.admin
+        )
+        won_deal = self.client.patch(
+            f"/api/deals/{deal.get_json()['id']}", json={"stage": "Closed Won"},
+            headers=self.admin,
+        )
+        self.assertEqual(won_deal.status_code, 200, won_deal.get_data(as_text=True))
+        after_won = self.client.get(f"/api/leads/{lead['id']}", headers=self.admin).get_json()
+        self.assertEqual(after_won["status"], "Victory")
+
+    def test_task_created_as_completed_stamps_completed_at(self) -> None:
+        lead = self._first_lead(self.admin)
+        created = self.client.post(
+            "/api/tasks",
+            json={"leadId": lead["id"], "title": "Already done", "type": "General",
+                  "priority": "High", "dueAt": "2099-01-01T10:00:00Z", "status": "Completed"},
+            headers=self.admin,
+        )
+        self.assertEqual(created.status_code, 201, created.get_data(as_text=True))
+        task = created.get_json()
+        self.assertEqual(task["status"], "Completed")
+        self.assertIsNotNone(task.get("completedAt"))
+
+        activities = self.client.get(
+            f"/api/activities?leadId={lead['id']}", headers=self.admin
+        ).get_json()
+        items = activities["items"] if isinstance(activities, dict) else activities
+        self.assertTrue(any(a["type"] == "task_completed" for a in items))
+
+
 if __name__ == "__main__":
     unittest.main()

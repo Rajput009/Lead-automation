@@ -212,7 +212,7 @@ Admin lead reassignment occurs in a write transaction. It changes `leads.agent_i
 | `campaign_id` | `TEXT` | NULL | FK → `campaigns.id`, SET NULL | Optional marketing/campaign attribution. |
 | `priority` | `TEXT` | NOT NULL, `Normal` | API enum validation | `Low`, `Normal`, `High`, `Urgent`. |
 | `stage_entered_at` | `TEXT` | NULL | — | Timestamp of the last pipeline-stage entry; drives the SLA first-response check. |
-| `last_outbound_at` | `TEXT` | NULL | — | Timestamp of the most recent outbound communication record. |
+| `last_outbound_at` | `TEXT` | NULL | — | Timestamp of the most recent QUALIFYING outbound contact: `Logged`/`Sent`/`Delivered`/`Read` communications or a completed follow-up (quick-log). Drafts/Failed never stamp it; recomputed from history on communication edit/delete. NULL = no qualifying outbound contact. |
 | `last_inbound_at` | `TEXT` | NULL | — | Timestamp of the most recent inbound communication record. |
 
 The API validates the remaining lead enums (including `status` against active `pipeline_stages`, `priority`, and `campaign_id`) and checks `budget_min <= budget_max`; most of those rules are not `CHECK` constraints in SQLite. A direct SQL writer must apply equivalent validation itself.

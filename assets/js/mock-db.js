@@ -294,6 +294,12 @@
         id: 'act_l' + i, leadId: lead.id, agentId: agentId, type: 'lead_created',
         text: (agent ? agent.name : 'Someone') + ' added lead ' + lead.name, at: lead.createdAt
       });
+      if (lead.status === 'Closed Won') {
+        activities.push({
+          id: 'act_w' + i, leadId: lead.id, agentId: agentId, type: 'deal_won',
+          text: 'Deal closed with ' + lead.name, at: lead.lastContactAt || lead.createdAt
+        });
+      }
 
       // Completed follow-ups spread between the lead creation date and the last contact.
       var startMs = createdAt.getTime();

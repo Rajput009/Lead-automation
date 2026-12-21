@@ -250,3 +250,56 @@ test('mock stage owner change reassigns tasks with the lead', async () => {
   const stored = EQ.db.get().tasks.find((t) => t.id === task.id);
   assert.equal(stored.agentId, otherAgent.id);
 });
+
+test('mock contact clocks: drafts never stamp, edits and deletes recompute', async () => {
+  const { EQ } = createApp();
+  const lead = await EQ.api.saveLead(leadPayload());
+  assert.equal(lead.lastOutboundAt, null);
+
+  const draft = await EQ.api.createCommunication(lead.id, {
+    channel: 'Note', direction: 'Outbound', status: 'Draft', body: 'unsent',
+    occurredAt: '2099-01-01T00:00:00.000Z'
+  });
+  let current = await EQ.api.getLead(lead.id);
+  assert.notEqual(current.lastOutboundAt, '2099-01-01T00:00:00.000Z', 'draft must not stamp the SLA clock');
+  assert.notEqual(current.lastContactAt, '2099-01-01T00:00:00.000Z');
+
+  const stamp = '2098-06-01T00:00:00.000Z';
+  await EQ.api.updateCommunication(draft.id, { status: 'Sent', occurredAt: stamp });
+  current = await EQ.api.getLead(lead.id);
+  assert.equal(current.lastOutboundAt, stamp, 'sent contact stamps the clock');
+
+  await EQ.api.updateCommunication(draft.id, { status: 'Draft' });
+  current = await EQ.api.getLead(lead.id);
+  assert.notEqual(current.lastOutboundAt, stamp, 'reverting to Draft recomputes the clock away');
+
+  await EQ.api.deleteCommunication(draft.id);
+  current = await EQ.api.getLead(lead.id);
+  assert.equal(current.lastOutboundAt, null, 'deleting the record recomputes to empty');
+  assert.equal(current.lastContactAt, null);
+});
+
+test('mock SLA notifications: breach raised for admins, contact retires the alert', async () => {
+  const { EQ } = createApp();
+  const breach = EQ.db.get().leads.find((l) =>
+    !l.doNotContact && l.stageEnteredAt &&
+    ['Closed Won', 'Closed Lost'].indexOf(l.status) === -1 &&
+    (!l.lastOutboundAt || l.lastOutboundAt < l.stageEnteredAt)
+  );
+  assert.ok(breach, 'seed must contain a first-response SLA breach');
+
+  const first = await EQ.api.getNotifications();
+  const alert = first.items.find((n) => n.id.indexOf('sla_first_' + breach.id) === 0);
+  assert.ok(alert, 'first-response breach must raise an sla_first_<lead> notification');
+  assert.equal(alert.type, 'sla');
+  assert.equal(alert.readAt, null);
+
+  await EQ.api.createCommunication(breach.id, {
+    channel: 'Note', direction: 'Outbound', status: 'Logged', body: 'reached out',
+    occurredAt: new Date().toISOString()
+  });
+  const second = await EQ.api.getNotifications();
+  const retired = second.items.find((n) => n.id.indexOf('sla_first_' + breach.id) === 0);
+  assert.ok(retired, 'retired alert stays visible with readAt set');
+  assert.ok(retired.readAt, 'stale SLA alert must be retired once qualifying contact exists');
+});

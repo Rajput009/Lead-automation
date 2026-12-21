@@ -14,6 +14,32 @@ DEAL_STAGES = {"Negotiation", "Booking", "Closed Won", "Closed Lost"}
 CONFLICTING_PROPERTY_DEAL_STAGES = ("Negotiation", "Booking", "Closed Won")
 
 
+def resolve_lead_stage(conn: sqlite3.Connection, deal_stage: str) -> str | None:
+    """Map a Deal stage onto the configurable lead pipeline.
+
+    Exact active stage name wins; otherwise Closed Won / Closed Lost fall
+    back to the active won/lost-marked stage. Returns None when nothing
+    matches so the write is skipped instead of smuggling a foreign name
+    (e.g. "Booking" or "Closed Won") into leads.status.
+    """
+    row = conn.execute(
+        "SELECT name FROM pipeline_stages WHERE is_active=1 AND name=?", (deal_stage,)
+    ).fetchone()
+    if row is not None:
+        return row["name"]
+    if deal_stage == "Closed Won":
+        row = conn.execute(
+            "SELECT name FROM pipeline_stages WHERE is_active=1 AND is_won=1 ORDER BY position LIMIT 1"
+        ).fetchone()
+    elif deal_stage == "Closed Lost":
+        row = conn.execute(
+            "SELECT name FROM pipeline_stages WHERE is_active=1 AND is_lost=1 ORDER BY position LIMIT 1"
+        ).fetchone()
+    else:
+        row = None
+    return row["name"] if row is not None else None
+
+
 def apply_deal_stage(conn: sqlite3.Connection, existing_deal: sqlite3.Row | dict, stage: str, *, now: str) -> None:
     """Synchronize Deal + property + lead state, rechecking conflicts under a write transaction."""
     from .app import ApiError
@@ -31,7 +57,9 @@ def apply_deal_stage(conn: sqlite3.Connection, existing_deal: sqlite3.Row | dict
         if conflict:
             raise ApiError("This property already has another active deal.", 409)
 
-    conn.execute("UPDATE leads SET status=?,updated_at=? WHERE id=?", (stage, now, lead_id))
+    lead_stage = resolve_lead_stage(conn, stage)
+    if lead_stage is not None:
+        conn.execute("UPDATE leads SET status=?,updated_at=? WHERE id=?", (lead_stage, now, lead_id))
     if stage == "Closed Won":
         conn.execute("UPDATE properties SET status='Sold',updated_at=? WHERE id=?", (now, property_id))
     elif stage == "Closed Lost":
@@ -420,7 +448,9 @@ def create_deal_record(
         (deal_id, lead["id"], property_id, lead["agent_id"], agreed, booking, cleaned_notes, now, now),
     )
     conn.execute("UPDATE properties SET status='Reserved',updated_at=? WHERE id=?", (now, property_id))
-    conn.execute("UPDATE leads SET status='Booking',updated_at=? WHERE id=?", (now, lead["id"]))
+    booking_stage = resolve_lead_stage(conn, "Booking")
+    if booking_stage is not None:
+        conn.execute("UPDATE leads SET status=?,updated_at=? WHERE id=?", (booking_stage, now, lead["id"]))
     save_prediction(conn, lead["id"])
     record_activity(conn, lead["id"], current_user_id, "deal_created", f"Created Booking for {prop['title']}", at=now)
     create_notification(

@@ -114,6 +114,53 @@
     if (stages.length) return stages.map(function (s) { return s.name; });
     return C.options.statuses.slice();
   }
+  function firstActiveStageName() {
+    var stages = (db().pipelineStages || []).filter(function (s) { return s.isActive; })
+      .slice().sort(function (a, b) { return a.position - b.position; });
+    return stages[0] ? stages[0].name : 'New';
+  }
+  function resolveMockLeadStage(dealStage) {
+    var stages = db().pipelineStages || [];
+    var hit = stages.find(function (s) { return s.isActive && s.name === dealStage; });
+    if (hit) return hit.name;
+    if (dealStage === 'Closed Won') {
+      var won = stages.find(function (s) { return s.isActive && s.isWon; });
+      if (won) return won.name;
+    }
+    if (dealStage === 'Closed Lost') {
+      var lost = stages.find(function (s) { return s.isActive && s.isLost; });
+      if (lost) return lost.name;
+    }
+    return null;
+  }
+  function syncMockContactClocks(leadId) {
+    var lead = leadById(leadId);
+    if (!lead) return;
+    var comms = (db().communications || []).filter(function (c) { return c.leadId === leadId; });
+    var latestComms = function (match) {
+      var best = null;
+      comms.forEach(function (c) {
+        if (!match(c)) return;
+        if (!best || String(c.occurredAt) > String(best)) best = c.occurredAt;
+      });
+      return best;
+    };
+    var outMax = latestComms(function (c) {
+      return c.direction === 'Outbound' && ['Logged', 'Sent', 'Delivered', 'Read'].indexOf(c.status) !== -1;
+    });
+    var inMax = latestComms(function (c) { return c.direction === 'Inbound'; });
+    var fuMax = null;
+    (db().followups || []).forEach(function (f) {
+      if (f.leadId !== leadId || f.status !== 'Completed' || !f.completedAt) return;
+      if (!fuMax || String(f.completedAt) > String(fuMax)) fuMax = f.completedAt;
+    });
+    var lastOut = null;
+    if (outMax && fuMax) lastOut = outMax > fuMax ? outMax : fuMax;
+    else lastOut = outMax || fuMax || null;
+    lead.lastOutboundAt = lastOut;
+    lead.lastInboundAt = inMax;
+    lead.lastContactAt = (lastOut && inMax) ? (lastOut > inMax ? lastOut : inMax) : (lastOut || inMax || null);
+  }
   function agentName(id) {
     var user = db().users.find(function (x) { return x.id === id; });
     return user ? user.name : 'Unassigned';
@@ -263,7 +310,10 @@
       var conflict = deals.some(function (x) { return x.id !== deal.id && x.propertyId === deal.propertyId && active.indexOf(x.stage || 'Booking') !== -1; });
       if (conflict) throw new Error('This property already has another active deal.');
     }
-    deal.stage = stage; deal.updatedAt = new Date().toISOString(); lead.status = stage; lead.updatedAt = deal.updatedAt;
+    deal.stage = stage; deal.updatedAt = new Date().toISOString();
+    var resolvedLeadStage = resolveMockLeadStage(stage);
+    if (resolvedLeadStage) lead.status = resolvedLeadStage;
+    lead.updatedAt = deal.updatedAt;
     if (prop) {
       if (stage === 'Closed Won') prop.status = 'Sold';
       else if (stage === 'Closed Lost') {
@@ -398,7 +448,7 @@
           phone: String(payload.phone || '').trim(), source: payload.source, propertyType: payload.propertyType,
           propertyTitle: String(payload.propertyTitle || '').trim(), location: String(payload.location || '').trim(),
           budgetMin: Number(payload.budgetMin) || 0, budgetMax: Number(payload.budgetMax) || 0,
-          purpose: payload.purpose, timeline: payload.timeline, status: payload.status || 'New',
+          purpose: payload.purpose, timeline: payload.timeline, status: payload.status || firstActiveStageName(),
           temperature: null, score: null, probability: null, factors: [], modelVersion: null,
           agentId: payload.agentId || (session && session.role === 'agent' ? session.id : (db().users.find(function (x) { return x.role === 'agent'; }) || {}).id),
           notes: String(payload.notes || '').trim(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
@@ -856,7 +906,10 @@
           stage: 'Booking', agreedPrice: agreedPrice, bookingAmount: bookingAmount, notes: String(payload.notes || '').trim(),
           createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
         };
-        db().deals.push(deal); prop.status = 'Reserved'; prop.updatedAt = deal.updatedAt; lead.status = 'Booking'; lead.updatedAt = deal.updatedAt;
+        db().deals.push(deal); prop.status = 'Reserved'; prop.updatedAt = deal.updatedAt;
+        var bookingLeadStage = resolveMockLeadStage('Booking');
+        if (bookingLeadStage) lead.status = bookingLeadStage;
+        lead.updatedAt = deal.updatedAt;
         activity(leadId, session ? session.id : lead.agentId, 'deal_created', 'Created Booking for ' + (prop.propertyTitle || prop.title));
         notify(lead.agentId, leadId, 'deal', 'Property booking created', prop.propertyTitle || prop.title, 'deal_created_' + deal.id);
         recalculate(lead); persist(); return deal;
@@ -1089,9 +1142,61 @@
         var activeTaskIds = dueTasks.map(function (t) { return 'task_due_' + t.id; });
         var activeIds = activeFollowupIds.concat(activePaymentIds).concat(activeTaskIds);
 
+        // Phase 1 parity — SLA breach + admin escalation, mirroring
+        // sync_due_notifications (backend app.py): first-response breach per
+        // the active SLA policy, overdue-task escalations for admins, and
+        // stale generated-id retirement below.
+        var slaPolicy = (db().slaPolicies || []).find(function (p) { return p.isActive; });
+        if (slaPolicy) {
+          var frCutoff = new Date(nowMs - (Number(slaPolicy.firstResponseHours) || 24) * 3600e3).toISOString();
+          var fuCutoff = new Date(nowMs - (Number(slaPolicy.followupOverdueHours) || 24) * 3600e3).toISOString();
+          var escalationAdmins = isAdmin && slaPolicy.escalateToAdmin
+            ? db().users.filter(function (u) { return u.role === 'admin' && u.active !== false; }).map(function (u) { return u.id; })
+            : [];
+          var wonLostNames = (db().pipelineStages || []).filter(function (s) { return s.isWon || s.isLost; }).map(function (s) { return s.name; });
+          var slaActive = [];
+          db().leads.forEach(function (l) {
+            if (!isAdmin && l.agentId !== userId) return;
+            if (l.doNotContact) return;
+            var stageBase = String(l.stageEnteredAt || l.createdAt || '');
+            if (!stageBase || stageBase >= frCutoff) return;
+            if (l.lastOutboundAt && String(l.lastOutboundAt) >= stageBase) return;
+            if (wonLostNames.indexOf(l.status) !== -1) return;
+            var ownerId = l.agentId;
+            slaActive.push({ id: 'sla_first_' + l.id, userId: ownerId, leadId: l.id });
+            escalationAdmins.forEach(function (adminId) {
+              if (adminId === ownerId) return;
+              slaActive.push({ id: 'sla_first_' + l.id + '_a' + adminId, userId: adminId, leadId: l.id });
+            });
+          });
+          if (escalationAdmins.length) {
+            (db().tasks || []).forEach(function (t) {
+              if (t.status !== 'Pending' && t.status !== 'InProgress') return;
+              if (!t.dueAt || String(t.dueAt) >= fuCutoff) return;
+              escalationAdmins.forEach(function (adminId) {
+                if (adminId === t.agentId) return;
+                slaActive.push({ id: 'task_escal_' + t.id + '_a' + adminId, userId: adminId, leadId: t.leadId });
+              });
+            });
+          }
+          slaActive.forEach(function (entry) {
+            activeIds.push(entry.id);
+            if (notifications.some(function (x) { return x.id === entry.id; })) return;
+            var isEscalation = entry.id.indexOf('task_escal_') === 0;
+            notifications.push({
+              id: entry.id, userId: entry.userId, leadId: entry.leadId, type: 'sla',
+              title: isEscalation ? 'Overdue task — admin escalation' : 'No first response yet',
+              body: isEscalation ? 'Follow-up task is past its due time.' : 'Lead has no outbound contact after entering the current stage.',
+              createdAt: now, readAt: null, unread: true
+            });
+          });
+        }
+
         notifications.forEach(function (n) {
           if (n.userId !== userId || n.readAt) return;
-          if ((n.id.indexOf('followup_due_') === 0 || n.id.indexOf('payment_due_') === 0 || n.id.indexOf('task_due_') === 0) && activeIds.indexOf(n.id) === -1) { n.readAt = now; n.unread = false; }
+          var generated = n.id.indexOf('followup_due_') === 0 || n.id.indexOf('payment_due_') === 0 || n.id.indexOf('task_due_') === 0
+            || n.id.indexOf('sla_first_') === 0 || n.id.indexOf('task_escal_') === 0;
+          if (generated && activeIds.indexOf(n.id) === -1) { n.readAt = now; n.unread = false; }
         });
         persist();
         rows = notifications.filter(function (x) { return x.userId === userId; });
@@ -1466,7 +1571,12 @@
           }
         }
         var now = new Date().toISOString();
-        var occurredAt = payload.occurredAt ? new Date(payload.occurredAt).toISOString() : now;
+        var occurredAt = now;
+        if (payload.occurredAt) {
+          var parsedOcc = new Date(payload.occurredAt);
+          if (!Number.isFinite(parsedOcc.getTime())) throw new Error('Occurred at must be a valid ISO 8601 date/time.');
+          occurredAt = parsedOcc.toISOString();
+        }
         var comm = {
           id: U.uid('comm'), leadId: leadId, agentId: session ? session.id : lead.agentId,
           channel: channel, direction: direction, status: status,
@@ -1475,8 +1585,7 @@
         };
         db().communications = db().communications || [];
         db().communications.push(comm);
-        if (direction === 'Outbound') { lead.lastOutboundAt = occurredAt; lead.lastContactAt = occurredAt; }
-        else if (direction === 'Inbound') { lead.lastInboundAt = occurredAt; lead.lastContactAt = occurredAt; }
+        syncMockContactClocks(leadId);
         lead.updatedAt = now;
         activity(leadId, comm.agentId, 'communication_logged', direction + ' ' + channel + ' (' + status + '): ' + (comm.subject || channel));
         persist(); return comm;
@@ -1511,8 +1620,13 @@
         if (payload.subject != null) comm.subject = String(payload.subject).trim();
         if (payload.body != null) comm.body = String(payload.body).trim();
         if (payload.outcome != null) comm.outcome = String(payload.outcome).trim();
-        if (payload.occurredAt != null) comm.occurredAt = new Date(payload.occurredAt).toISOString();
+        if (payload.occurredAt != null) {
+          var parsedUpdatedOcc = new Date(payload.occurredAt);
+          if (!Number.isFinite(parsedUpdatedOcc.getTime())) throw new Error('Occurred at must be a valid ISO 8601 date/time.');
+          comm.occurredAt = parsedUpdatedOcc.toISOString();
+        }
         comm.updatedAt = new Date().toISOString();
+        syncMockContactClocks(comm.leadId);
         persist(); return comm;
       });
     },
@@ -1526,6 +1640,7 @@
         if (session && session.role !== 'admin' && (!lead || lead.agentId !== session.id)) throw new Error('Communication not found.');
         db().communications = db().communications.filter(function (c) { return c.id !== id; });
         activity(comm.leadId, session ? session.id : comm.agentId, 'communication_deleted', comm.channel + ' record deleted');
+        syncMockContactClocks(comm.leadId);
         persist(); return { deleted: true };
       });
     },
@@ -1579,7 +1694,10 @@
        ------------------------------------------------------------------ */
     getTags: function () {
       return request('GET', '/tags', null, function () {
-        return clone(db().tags || []);
+        return clone(db().tags || []).sort(function (a, b) {
+          var an = String(a.name || '').toLowerCase(), bn = String(b.name || '').toLowerCase();
+          return an < bn ? -1 : an > bn ? 1 : 0;
+        });
       });
     },
 
@@ -1587,9 +1705,12 @@
       return request('POST', '/tags', payload, function () {
         var name = String(payload.name || '').trim();
         if (!name) throw new Error('Tag name is required.');
+        if (name.length > 40) throw new Error('Tag name must be 40 characters or fewer.');
+        var color = String(payload.color || '').trim();
+        if (color && !/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error('Color must be a hex value like #4d8de8.');
         var tags = db().tags || (db().tags = []);
         if (tags.some(function (t) { return t.name.toLowerCase() === name.toLowerCase(); })) throw new Error("Tag '" + name + "' already exists.");
-        var tag = { id: U.uid('tag'), name: name, color: payload.color || '', createdBy: (EQ.auth.current() || {}).id || null, createdAt: new Date().toISOString() };
+        var tag = { id: U.uid('tag'), name: name, color: color, createdBy: (EQ.auth.current() || {}).id || null, createdAt: new Date().toISOString() };
         tags.push(tag); persist(); return tag;
       });
     },
@@ -1624,6 +1745,8 @@
       return request('DELETE', '/leads/' + encodeURIComponent(leadId) + '/tags/' + encodeURIComponent(tagId), null, function () {
         var lead = leadById(leadId);
         if (!lead) throw new Error('Lead not found.');
+        var authSession = EQ.auth && EQ.auth.current();
+        if (authSession && authSession.role !== 'admin' && lead.agentId !== authSession.id) throw new Error('Lead not found.');
         db().leadTags = (db().leadTags || []).filter(function (t) { return !(t.leadId === leadId && t.tagId === tagId); });
         persist();
         return EQ.api.getLeadTagsSync(leadId);

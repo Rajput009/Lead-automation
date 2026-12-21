@@ -8,7 +8,7 @@ Every function in the codebase with a one-line description, organized by layer.
 
 ---
 
-## 1. Backend core — `backend/app.py` (138 functions)
+## 1. Backend core — `backend/app.py` (140 functions)
 
 ### 1.1 Error type and HTTP error handlers (7)
 
@@ -113,6 +113,8 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `active_agent(conn, agent_id)` | Validates a referenced user is an active agent (admin fallback allowed). |
 | `get_visible_lead(conn, lead_id)` | Role-scoped lead loader — agents only see owned leads, else 404. |
 | `active_stage_names(conn)` | Active pipeline stage names = the valid values of `leads.status`. |
+| `default_stage_name(conn)` | Default lead stage = first ACTIVE stage by position (never a hardcoded name; falls back to the shipped default only without a connection). |
+| `sync_lead_contact_clocks(conn, lead_id)` | Rebuilds `last_outbound_at`/`last_inbound_at`/`last_contact_at` from qualifying communications (Logged/Sent/Delivered/Read) + completed follow-ups; drafts/Failed excluded; called on communication create/edit/delete. |
 | `get_visible_plan(conn, plan_id)` | Role-scoped installment-plan loader. |
 
 ### 1.9 Lead domain logic (6)
@@ -297,7 +299,7 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 
 ---
 
-## 2. Backend modules — route registrars and domain modules (47 functions)
+## 2. Backend modules — route registrars and domain modules (48 functions)
 
 ### 2.1 `backend/matching.py` (9) — property matcher
 
@@ -335,11 +337,12 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 | `ensure_demo_users(conn, password_hasher, *, iterations)` | Inserts the 5 fictional demo accounts (idempotent). |
 | `seed_demo_data(conn, *, csv_path, password_hasher, iterations, …)` | Seeds 60 synthetic leads + linked records: follow-ups, activities, deals/plans/payments, plus Phase 1 data (campaign `camp_winter` on ~1/3 of leads, priorities/preferences, 93 communications, 20 tasks, consent grant + one DNC opt-out). Reproducible via fixed RNG seed. |
 
-### 2.4 `backend/property_routes.py` (15) — properties, matching, deals
+### 2.4 `backend/property_routes.py` (16) — properties, matching, deals
 
 | Function | Purpose |
 |---|---|
 | `apply_deal_stage(conn, existing_deal, stage)` | Transactional deal-stage transition: syncs lead status + property status, conflict checks, atomic rollback. |
+| `resolve_lead_stage(conn, deal_stage)` | Maps a Deal stage onto the configurable lead pipeline: exact active name → won/lost-flag fallback for Closed Won/Closed Lost → None (skip the lead write). |
 | `create_deal_record(conn)` | Builds and inserts a booking deal (lead `Booking`, property `Reserved`). |
 | `register_property_routes(app)` | Registers the 12 property/matching/deal routes (§1.11) on the app. |
 | `list_properties` · `create_property` · `get_property` · `update_property` · `delete_property` | Property CRUD (admin writes; delete blocked when linked to deal/payment; PATCH merges disjoint fields safely). |
@@ -371,9 +374,9 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 
 ---
 
-## 3. Backend tests (83 functions)
+## 3. Backend tests (90 functions)
 
-57 test cases + 26 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
+64 test cases + 26 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
 
 | Suite | Test cases | What it covers |
 |---|---|---|
@@ -382,11 +385,11 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 | `test_regressions.py` | 13 | Password-reset code secrecy/demo-mode disclosure, reset rate limiting, per-client failed-attempt counting, log-path credential redaction, `/auth/me` safe role, `lost_reason` blank unless Closed Lost, Closed-Won delete protection, reschedule keeps destination owner, matching-summary batching + agent scope, bootstrap shell counts in one request, half-score rounding parity with mock. Helpers: `make_app`, `auth`, `lead_payload`. |
 | `test_new_features.py` | 13 | Matching rules (Flat≠Apartment, real zero price valid, invalid prices never earn budget, optional size not penalized, ranking/ties), property↔booking↔payment↔deal lifecycle, deal/lead/property sync + conflicts + delete release, sold-lead delete protection, concurrent property PATCH, invalid deal-stage atomic rollback, public inquiry rules, team last-admin protection, in-app notifications + customer response. Helpers: `setUp`, `tearDown`, `_auth`, `_property_payload`, `_lead_payload`, `patch`. |
 | `test_migration.py` | 3 | Migration safety: failed migration on populated DB is atomic + retryable no-op; failed new migration rolls back all created schema on empty DB; concurrent initialization is serialized. Helpers: `make_app`, `snapshot`, `reject_column`, `run_migration`. |
-| `test_phase1.py` | 11 | Phase 1: migration seeds (stages/SLA/tags/rules), bootstrap `crm` + `taskCounts`, stage lifecycle (rename moves leads, used-stage 409, agent 403), reorder validation, task lifecycle + agent scoping, communications (draft/consent gate/DNC block/opt-out clears), tags attach-detach + filter, campaign admin + filters, automation stored-not-executed + empty runs, SLA CRUD, new lead fields round-trip. Helpers: `setUp`, `tearDown`, `_auth_headers`, `_first_lead`. |
+| `test_phase1.py` | 18 | Phase 1: migration seeds (stages/SLA/tags/rules), bootstrap `crm` + `taskCounts`, stage lifecycle (rename moves leads, used-stage 409, agent 403), reorder validation, task lifecycle + agent scoping, communications (draft/consent gate/DNC block/opt-out clears), tags attach-detach + filter, campaign admin + filters, automation stored-not-executed + empty runs, SLA CRUD, new lead fields round-trip; review fixes: draft-safe contact clocks + edit/delete recompute, default stage = first active stage (leads + public inquiries), ≥1 active stage guard, deal-stage → lead-stage resolver, task created Completed stamps `completedAt`. Helpers: `setUp`, `tearDown`, `_auth_headers`, `_first_lead`. |
 
 ---
 
-## 4. Frontend core — `assets/js/` (225 functions)
+## 4. Frontend core — `assets/js/` (228 functions)
 
 Script order on every page: `icons → config → storage → utils → mock-db → matching → api → auth → app → page script`.
 
@@ -452,7 +455,7 @@ Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a 
 
 **Request plumbing (8):** `mode` (live vs mock detection), `request(method, path, payload, mock, requestOptions)` (the single fetch/mock dispatcher), `queryString` (filter → query string), `pageResult` (pagination envelope), `wait` (mock delay), `clone` (deep copy), `db`/`persist` (mock DB handle + save).
 
-**Mock domain helpers (14):** `leadById`, `activeStageNames`, `applyLeadFilters` (all list filters incl. Phase 1), `sortLeadRows`/`sortNewest`, `recalculate` (score/temperature/probability), `predictionFeaturesFromLead`, `syncMockDeal` (lead↔deal↔property sync on stage change), `activity`, `notify`, `agentName`, `publicUser`, `restoreDb` (rollback on mock errors), `parseWholeAmount`.
+**Mock domain helpers (17):** `leadById`, `activeStageNames`, `firstActiveStageName` (default stage = first active by position), `resolveMockLeadStage` (Deal-stage → lead-pipeline mapping), `syncMockContactClocks` (mirror of backend contact-clock rebuild), `applyLeadFilters` (all list filters incl. Phase 1), `sortLeadRows`/`sortNewest`, `recalculate` (score/temperature/probability), `predictionFeaturesFromLead`, `syncMockDeal` (lead↔deal↔property sync on stage change), `activity`, `notify`, `agentName`, `publicUser`, `restoreDb` (rollback on mock errors), `parseWholeAmount`.
 
 **Mock auth (9):** `validMockEmail`, `validMockPassword`, `digestMockPassword`, `setMockPassword`, `verifyMockPassword`, `readMockPasswordRecords`, `writeMockPasswordRecords`, `randomMockSalt`, `revokeMockUserSessions`.
 
@@ -594,13 +597,13 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 
 | Layer | Files | Functions |
 |---|---|---|
-| Backend production (`backend/*.py`, excl. tests) | 7 | **185** (incl. 82 route handlers) |
-| Backend tests | 6 | **83** (57 cases + 26 helpers) |
-| **Backend total** | 13 | **268** |
-| Frontend core (`assets/js/*.js`) | 10 | **225** |
+| Backend production (`backend/*.py`, excl. tests) | 7 | **188** (incl. 82 route handlers) |
+| Backend tests | 6 | **90** (64 cases + 26 helpers) |
+| **Backend total** | 13 | **278** |
+| Frontend core (`assets/js/*.js`) | 10 | **228** |
 | Frontend page scripts (`assets/js/pages/*.js`) | 13 | **121** |
 | Frontend auth/public page scripts | 4 | **11** |
-| **Frontend total** | 27 | **357** |
-| **Grand total** | 40 | **625** |
+| **Frontend total** | 27 | **360** |
+| **Grand total** | 40 | **638** |
 
 Companion documents: `docs/API_CONTRACT.md` (request/response contracts), `docs/DATABASE_DOCUMENTATION.md` (schema and data dictionary).

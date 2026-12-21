@@ -571,18 +571,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (?,?)", (SCHEMA_VERSION, iso_datetime()))
         # Phase 1 seed data: configurable pipeline, default SLA, starter (disabled) automation rules, starter tags.
         _now = iso_datetime()
-        if conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
+        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
             for _name, _pos, _color, _won, _lost in DEFAULT_PIPELINE_STAGES:
                 conn.execute(
                     "INSERT OR IGNORE INTO pipeline_stages (id,name,position,color,is_won,is_lost,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (make_id("stage"), _name, _pos, _color, _won, _lost, 1, _now, _now),
                 )
-        if conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0] == 0:
+        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0] == 0:
             conn.execute(
                 "INSERT OR IGNORE INTO sla_policies (id,name,first_response_hours,followup_overdue_hours,escalate_to_admin,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
                 (make_id("sla"), "Default SLA", 24, 24, 1, 1, _now, _now),
             )
-        if conn.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0] == 0:
+        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0] == 0:
             _starter_rules = [
                 ("New lead → create first-contact task", "lead_created", {"stage": "New"}, {"action": "create_task", "taskType": "Call", "dueHours": 24}),
                 ("High-score lead → draft welcome message", "lead_created", {"minScore": 70}, {"action": "create_draft", "channel": "WhatsApp"}),
@@ -594,7 +594,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
                     "INSERT INTO automation_rules (id,name,trigger_type,condition_json,action_json,is_active,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (make_id("rule"), _rname, _trigger, json.dumps(_cond), json.dumps(_act), 0, None, _now, _now),
                 )
-        if conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0:
+        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0:
             for _tag, _color in [("Hot", "#e5484d"), ("VIP", "#7c3aed"), ("Investor", "#2563eb"), ("Ready to Buy", "#059669")]:
                 conn.execute(
                     "INSERT OR IGNORE INTO tags (id,name,color,created_by,created_at) VALUES (?,?,?,?,?)",
@@ -1422,6 +1422,63 @@ def property_values(data: dict[str, Any], *, existing: dict[str, Any] | None = N
     }
 
 
+def default_stage_name(conn: sqlite3.Connection | None) -> str:
+    """Default lead stage = the first ACTIVE pipeline stage by position.
+
+    Falls back to the shipped default only when the pipeline table is
+    unavailable (conn=None callers), never silently to the literal "New" —
+    an admin may rename that stage out of the pipeline.
+    """
+    if conn is not None:
+        row = conn.execute(
+            "SELECT name FROM pipeline_stages WHERE is_active=1 ORDER BY position LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return row["name"]
+    return DEFAULT_PIPELINE_STAGES[0][0]
+
+
+def sync_lead_contact_clocks(conn: sqlite3.Connection, lead_id: str) -> None:
+    """Recompute a lead's last-inbound / last-outbound / last-contact clocks
+    from history.
+
+    Qualifying outbound = communications that represent an actual contact
+    attempt (Logged/Sent/Delivered/Read — Draft and Failed never move the
+    clock) plus Completed follow-ups, so a quick-log stamp survives later
+    edits. Rebuilding from history means draft saves, record edits, status
+    reverts and deletions can never corrupt the SLA first-response clock.
+    Timestamps are canonical UTC ISO strings, so string comparison orders them.
+    """
+
+    def _latest(*values: str | None) -> str | None:
+        best: str | None = None
+        for value in values:
+            if value and (best is None or value > best):
+                best = value
+        return best
+
+    outbound = conn.execute(
+        """SELECT MAX(occurred_at) FROM communications
+           WHERE lead_id=? AND direction='Outbound'
+             AND status IN ('Logged','Sent','Delivered','Read')""",
+        (lead_id,),
+    ).fetchone()[0]
+    followups = conn.execute(
+        "SELECT MAX(completed_at) FROM followups WHERE lead_id=? AND status='Completed'",
+        (lead_id,),
+    ).fetchone()[0]
+    inbound = conn.execute(
+        "SELECT MAX(occurred_at) FROM communications WHERE lead_id=? AND direction='Inbound'",
+        (lead_id,),
+    ).fetchone()[0]
+    last_outbound = _latest(outbound, followups)
+    last_contact = _latest(last_outbound, inbound)
+    conn.execute(
+        "UPDATE leads SET last_outbound_at=?, last_inbound_at=?, last_contact_at=?, updated_at=? WHERE id=?",
+        (last_outbound, inbound, last_contact, iso_datetime(), lead_id),
+    )
+
+
 def build_lead_values(
     data: dict[str, Any], *, existing: sqlite3.Row | None = None, conn: sqlite3.Connection | None = None
 ) -> dict[str, Any]:
@@ -1455,7 +1512,9 @@ def build_lead_values(
     purpose = enum_value(merged.get("purpose"), "Purpose", PURPOSES)
     timeline = enum_value(merged.get("timeline"), "Timeline", TIMELINES)
     valid_stages = active_stage_names(conn) if conn is not None else set(LEAD_STATUSES)
-    status = enum_value(merged.get("status", "New"), "Pipeline stage", valid_stages)
+    # No explicit status (public inquiries, minimal creates) → first ACTIVE
+    # stage by position; never the literal "New", which may have been renamed.
+    status = enum_value(merged.get("status") or default_stage_name(conn), "Pipeline stage", valid_stages)
     budget_min = parse_integer(merged.get("budgetMin", 0), "Minimum budget", minimum=0, default=0)
     budget_max = parse_integer(merged.get("budgetMax"), "Maximum budget", minimum=1)
     if budget_min > budget_max:
@@ -2585,6 +2644,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             if existing is None:
                 raise ApiError("Stage not found.", 404)
             values = _stage_payload(parse_json_object(), existing=existing)
+            if not values["is_active"] and existing["is_active"]:
+                active_count = conn.execute(
+                    "SELECT COUNT(*) FROM pipeline_stages WHERE is_active=1"
+                ).fetchone()[0]
+                if active_count <= 1:
+                    raise ApiError("The pipeline must keep at least one active stage.", 409)
             if not values["is_active"]:
                 in_use = conn.execute("SELECT COUNT(*) FROM leads WHERE status=?", (existing["name"],)).fetchone()[0]
                 if in_use:
@@ -2637,6 +2702,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 raise ApiError("Stage not found.", 404)
             if conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] <= 1:
                 raise ApiError("The pipeline must keep at least one stage.", 409)
+            if existing["is_active"] and conn.execute(
+                "SELECT COUNT(*) FROM pipeline_stages WHERE is_active=1"
+            ).fetchone()[0] <= 1:
+                raise ApiError("The pipeline must keep at least one active stage.", 409)
             in_use = conn.execute("SELECT COUNT(*) FROM leads WHERE status=?", (existing["name"],)).fetchone()[0]
             if in_use:
                 raise ApiError(f"Cannot delete '{existing['name']}': {in_use} lead(s) are in this stage. Deactivate it instead.", 409)
@@ -2758,12 +2827,15 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             values = _task_values(data)
             now = iso_datetime()
             task_id = make_id("task")
+            completed_at = now if values["status"] == "Completed" else None
             conn.execute(
                 """INSERT INTO tasks (id,lead_id,agent_id,title,type,priority,status,due_at,completed_at,notes,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?)""",
-                (task_id, lead_id, lead["agent_id"], values["title"], values["type"], values["priority"], values["status"], values["due_at"], values["notes"], now, now),
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (task_id, lead_id, lead["agent_id"], values["title"], values["type"], values["priority"], values["status"], values["due_at"], completed_at, values["notes"], now, now),
             )
             record_activity(conn, lead_id, current_user()["id"], "task_created", f"Task created: {values['title']}", at=now)
+            if completed_at is not None:
+                record_activity(conn, lead_id, current_user()["id"], "task_completed", f"Task completed: {values['title']}", at=now)
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             conn.commit()
         except ApiError:
@@ -2904,7 +2976,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             # WP4 business rule: consent must not be revoked for this channel before recording an outbound send.
             if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
                 consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,id LIMIT 1""",
+                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
                     (lead_id, values["channel"]),
                 ).fetchone()
                 if consent is None or consent["status"] not in {"Granted"}:
@@ -2918,16 +2990,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 (comm_id, lead_id, current_user()["id"], values["channel"], values["direction"], values["status"],
                  values["subject"], values["body"], values["outcome"], values["occurred_at"], now, now),
             )
-            if values["direction"] == "Outbound":
-                conn.execute(
-                    "UPDATE leads SET last_outbound_at=?,last_contact_at=?,updated_at=? WHERE id=?",
-                    (values["occurred_at"], values["occurred_at"], now, lead_id),
-                )
-            elif values["direction"] == "Inbound":
-                conn.execute(
-                    "UPDATE leads SET last_inbound_at=?,last_contact_at=?,updated_at=? WHERE id=?",
-                    (values["occurred_at"], values["occurred_at"], now, lead_id),
-                )
+            # Rebuild the lead's contact clocks from history: drafts and
+            # Failed records never qualify, and a recompute (not a blind max)
+            # keeps the SLA first-response clock honest.
+            sync_lead_contact_clocks(conn, lead_id)
             label = values["subject"] or f"{values['channel']} {values['direction'].lower()}"
             record_activity(
                 conn, lead_id, current_user()["id"], "communication_logged",
@@ -2962,7 +3028,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 raise ApiError("This lead is set to Do Not Contact. Outbound messages and drafts are blocked.", 403)
             if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
                 consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,id LIMIT 1""",
+                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
                     (row["lead_id"], values["channel"]),
                 ).fetchone()
                 if consent is None or consent["status"] not in {"Granted"}:
@@ -2976,6 +3042,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                  values["outcome"], values["occurred_at"], now, comm_id),
             )
             saved = conn.execute("SELECT * FROM communications WHERE id=?", (comm_id,)).fetchone()
+            sync_lead_contact_clocks(conn, row["lead_id"])
             conn.commit()
         except ApiError:
             conn.rollback()
@@ -2997,6 +3064,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 raise ApiError("Communication not found.", 404)
             conn.execute("DELETE FROM communications WHERE id=?", (comm_id,))
             record_activity(conn, row["lead_id"], user["id"], "communication_deleted", f"{row['channel']} record deleted")
+            sync_lead_contact_clocks(conn, row["lead_id"])
             conn.commit()
         except ApiError:
             conn.rollback()
@@ -3013,7 +3081,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         conn = get_db()
         get_visible_lead(conn, lead_id)
         rows = conn.execute(
-            "SELECT * FROM contact_consents WHERE lead_id=? ORDER BY recorded_at DESC,id",
+            "SELECT * FROM contact_consents WHERE lead_id=? ORDER BY recorded_at DESC,rowid DESC",
             (lead_id,),
         ).fetchall()
         return jsonify([serialize_consent(row) for row in rows])

@@ -141,7 +141,7 @@ The lead shape used by the UI:
 }
 ```
 
-The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
+The server owns `id`, score/prediction values, `createdAt`, and permission checks. `POST /leads` obtains a score from the trained model artifact and returns the persisted lead with that prediction. If the model is missing or inference fails, scoring returns HTTP 503 and no alternate rules-based score is produced. `PATCH /leads/{id}` refreshes the prediction when profile fields change. Admin reassignment transfers linked follow-ups and installment-plan ownership atomically; the former agent loses access while historical activity actors remain unchanged. `DELETE /leads/{id}` returns `409` when the lead has an installment plan/payment history so collection records cannot be erased. A lead created without an explicit `status` — including every public inquiry — lands on the first ACTIVE pipeline stage by position; no code path defaults to a hardcoded stage name. No model retraining or replacement occurs. No real-world accuracy is claimed; retained metrics are held-out results on synthetic data, not evidence of real-market performance.
 
 ### `POST /ml/predict`
 
@@ -192,15 +192,15 @@ Phase 1 adds CRM foundation only: manual communication logging, message drafts, 
 ### Pipeline settings (admin)
 
 - `GET /pipeline/stages` — active stages ordered by `position`; `?includeInactive=1` includes deactivated stages. Each stage: `id`, `name`, `position`, `color`, `isWon`, `isLost`, `isActive`, timestamps.
-- `POST /pipeline/stages` (admin) — `{ "name": "...", "position": 4, "color": "#4d8de8", "isWon": false, "isLost": false, "isActive": true }`. Stage names are unique (case-insensitive) and become valid `leads.status` values.
-- `PATCH /pipeline/stages/{id}` (admin) — rename/move/re-color/deactivate. Renaming a stage updates `leads.status` for every lead in it. Deactivation is rejected (409) while leads remain in the stage.
-- `DELETE /pipeline/stages/{id}` (admin) — rejected (409) while leads remain in the stage or if it is the last stage.
+- `POST /pipeline/stages` (admin) — `{ "name": "...", "position": 4, "color": "#4d8de8", "isWon": false, "isLost": false, "isActive": true }`. Stage names are unique (case-insensitive) and become valid `leads.status` values. `position` is clamped to `total+1` and inserts into the list, shifting later stages down so positions stay unique.
+- `PATCH /pipeline/stages/{id}` (admin) — rename/move/re-color/deactivate. Renaming a stage updates `leads.status` for every lead in it. Moving a stage repositions its neighbours so positions stay unique. Deactivation is rejected (409) while leads remain in the stage, and also when it is the last ACTIVE stage — the pipeline always keeps at least one active stage.
+- `DELETE /pipeline/stages/{id}` (admin) — rejected (409) while leads remain in the stage, if it is the last stage, or if it is the last ACTIVE stage.
 - `POST /pipeline/stages/reorder` (admin) — `{ "order": ["stage_id", ...] }` must contain every stage id exactly once; rewrites `position` 1..n.
 
 ### General tasks (separate from follow-ups)
 
 - `GET /tasks` — agent-scoped by default (admins see all); optional filters `leadId`, `agentId` (admin), `status` (`Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`), `priority`, `type`, `q`; supports pagination.
-- `POST /tasks` — `{ "leadId", "title", "dueAt", "type", "priority", "notes" }`; the task inherits the lead's owner. **`dueAt` is required** (`tasks.due_at` is `NOT NULL` — a missing or invalid value returns 400); a partial `PATCH` without `dueAt` keeps the stored value. Types: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`.
+- `POST /tasks` — `{ "leadId", "title", "dueAt", "type", "priority", "notes", "status" }`; the task inherits the lead's owner. Creating with `status=Completed` stamps `completedAt` immediately and records a `task_completed` activity. **`dueAt` is required** (`tasks.due_at` is `NOT NULL` — a missing or invalid value returns 400); a partial `PATCH` without `dueAt` keeps the stored value. Types: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General`.
 - `PATCH /tasks/{id}` — update fields; setting `status=Completed` stamps `completedAt`.
 - `PATCH /tasks/{id}/complete` — convenience completion.
 - `DELETE /tasks/{id}` — owner or admin.
@@ -219,7 +219,7 @@ Business rules enforced by the API:
 2. **Consent gate:** marking an outbound record on `WhatsApp`/`SMS`/`Email`/`Call` as `Sent`/`Delivered`/`Read` requires the latest recorded consent for that channel to be `Granted`, otherwise 403.
 3. Status/direction consistency: only outbound records can be `Draft`/`Sent`/`Delivered`/`Read`; only inbound records can be `Received`.
 
-Outbound records stamp `leads.last_outbound_at` (inbound stamps `last_inbound_at`), and both touch `last_contact_at`.
+Contact clocks are rebuilt from history on every create, edit and delete: qualifying OUTBOUND records (`Logged`, `Sent`, `Delivered`, `Read`) plus completed follow-ups stamp `leads.last_outbound_at`, inbound records stamp `last_inbound_at`, and `last_contact_at` is the later of the two. `Draft` and `Failed` records never move any clock (a draft must not suppress the SLA first-response breach), and a NULL clock means no qualifying contact yet.
 
 ### Consent / do-not-contact
 
@@ -275,17 +275,17 @@ Returns `status` (`exact_match`, `alternatives`, or `no_match`), `items`, `alter
 
 ### `POST /leads/{leadId}/matches/{propertyId}/select`, `POST /deals`
 
-Creates one **Booking** per lead for an available property. `POST /deals` takes `leadId`, `propertyId`, `agreedPrice`, `bookingAmount`, `notes`. The shorter match-select route accepts `agreedPrice`, `bookingAmount`, `notes`. `agreedPrice`, `bookingAmount`, `id`, `stage`, timestamps. Booking sets lead `Booking`, property `Reserved`. Conflicting deals for a lead/property are rejected.
+Creates one **Booking** per lead for an available property. `POST /deals` takes `leadId`, `propertyId`, `agreedPrice`, `bookingAmount`, `notes`. The shorter match-select route accepts `agreedPrice`, `bookingAmount`, `notes`. `agreedPrice`, `bookingAmount`, `id`, `stage`, timestamps. Booking advances the lead to the lead-pipeline stage that maps from the Deal stage (exact active stage name; otherwise `Closed Won`/`Closed Lost` fall back to the active won/lost-marked stage; if nothing matches the lead's stage is left untouched), and sets property `Reserved`. Conflicting deals for a lead/property are rejected.
 
 ### `GET /deals`, `PATCH /deals/{id}`
 
-Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`, conflicting property ownership, invalid-stage atomic rollback, and concurrent updates are checked transactionally. Lead `status`, Deal `stage`, and property `status` stay synchronized; invalid Lead stages on a Deal are rejected and rolled back. A Deal-only lead can be removed only when no financial plan/payment history exists; removing its last active Deal releases property when no other active Deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact. Deal `agreedPrice`, `bookingAmount`, and notes can be created and edited; `bookingAmount` cannot exceed `agreedPrice`. They are PKR whole-number Deal fields, not automatic payments, and are not automatically converted into payment-plan or installment amounts. `Flat`, `Booking`, property/deal/payment linkage, and relative `imageUrl` / existing image paths remain supported.
+Admins see all; agents see their owned deals. Update `stage`, `agreedPrice`, `bookingAmount`, `notes`. `stage` is `Negotiation`, `Booking`, `Closed Won`, or `Closed Lost`. `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains. `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`, conflicting property ownership, invalid-stage atomic rollback, and concurrent updates are checked transactionally. Lead `status`, Deal `stage`, and property `status` stay synchronized through the same Deal-stage → lead-pipeline mapping (exact active name, won/lost fallback, else skip the lead write — a renamed pipeline never receives a foreign status value); invalid Lead stages on a Deal are rejected and rolled back. A Deal-only lead can be removed only when no financial plan/payment history exists; removing its last active Deal releases property when no other active Deal remains. Ownership transfers update `deal.agentId`; historical activity remains intact. Deal `agreedPrice`, `bookingAmount`, and notes can be created and edited; `bookingAmount` cannot exceed `agreedPrice`. They are PKR whole-number Deal fields, not automatic payments, and are not automatically converted into payment-plan or installment amounts. `Flat`, `Booking`, property/deal/payment linkage, and relative `imageUrl` / existing image paths remain supported.
 
 ## Public inquiries
 
 ### `POST /inquiries` (public; no agent registration)
 
-Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budgetMax`, `consent`. Optional `budgetMin`, `propertyTitle`, `purpose`, `timeline`, `requiredSize`, `requiredBedrooms`, `financingReadiness`, `preferredContactTime`, `notes`. `source` is `Website`; `outcome=Pending Response`; `status=New`. Honeypot `websiteUrl` or `companyWebsite`. Rate-limited with `INQUIRY_RATE_LIMIT_ATTEMPTS`. Assigns first active agent (or admin fallback); creates no customer/agent account.
+Requires `name`, contact (`phone` or `email`), `location`, `propertyType`, `budgetMax`, `consent`. Optional `budgetMin`, `propertyTitle`, `purpose`, `timeline`, `requiredSize`, `requiredBedrooms`, `financingReadiness`, `preferredContactTime`, `notes`. `source` is `Website`; `outcome=Pending Response`; the lead's `status` defaults to the first ACTIVE pipeline stage by position. Honeypot `websiteUrl` or `companyWebsite`. Rate-limited with `INQUIRY_RATE_LIMIT_ATTEMPTS`. Assigns first active agent (or admin fallback); creates no customer/agent account.
 
 ## Team management (admin)
 

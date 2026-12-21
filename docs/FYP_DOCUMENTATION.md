@@ -42,9 +42,10 @@
   - 4.1 Entity Relationship Diagram (ERD)
   - 4.2 Sequence Diagrams
   - 4.3 Architecture Design Diagram
-  - 4.4 System Modules & Code Structure
-  - 4.5 Database Design (26 Implemented SQLite Tables)
-  - 4.6 Interface Design & Screenshots
+  - 4.4 Class Diagram
+  - 4.5 System Modules & Code Structure
+  - 4.6 Database Design (26 Implemented SQLite Tables)
+  - 4.7 Interface Design & Screenshots
 - Chapter 5: Project Roadmap — Planned Phases 2–5
   - 5.1 Phase 2: Real WhatsApp/SMS/Email Sending
   - 5.2 Phase 3: AI-Powered Reply Drafts
@@ -691,7 +692,46 @@ flowchart TB
 
 *Figure 4.7: Implemented EstateIQ Layered System Architecture.*
 
-### 4.4 System Modules & Code Structure
+### 4.4 Class Diagram
+
+The application is function-based — Flask route handlers and module-level services in Python, and plain IIFE modules in the frontend — so the system's classes are the three exception/request-handler classes below, each shown with its real base class and how it is wired into the app.
+
+```mermaid
+classDiagram
+    class Exception {
+        <<builtin>>
+    }
+    class RuntimeError {
+        <<builtin>>
+    }
+    class WSGIRequestHandler {
+        <<Werkzeug>>
+    }
+    class ApiError {
+        <<error response>>
+        +message str
+        +status int
+        +headers dict
+        +__init__(message, status, headers)
+    }
+    class ModelUnavailableError {
+        <<error response>>
+    }
+    class RedactingWSGIRequestHandler {
+        <<log scrubbing>>
+        +log_request(code, size)
+    }
+    Exception <|-- ApiError : raised by route validators
+    RuntimeError <|-- ModelUnavailableError : raised when the model cannot predict
+    WSGIRequestHandler <|-- RedactingWSGIRequestHandler : overrides log_request
+    note for ApiError "status defaults to 400 and headers to an empty dict; app.errorhandler returns the message JSON with that status and any headers"
+    note for ModelUnavailableError "raised in scoring.py when the model file is missing, scoring fails, or the prediction is invalid; handled as HTTP 503 with code model_unavailable"
+    note for RedactingWSGIRequestHandler "passed to app.run as request_handler so query-string credentials never reach the local request logs"
+```
+
+*Figure 4.8: Class Diagram of the implemented classes — `ApiError` (`backend/app.py` line 436), `RedactingWSGIRequestHandler` (`backend/app.py` line 3732), and `ModelUnavailableError` (`backend/scoring.py` line 25), with their inheritance and Flask wiring (`errorhandler` registrations at lines 1671/1667, `request_handler=` at line 3760). The frontend defines no classes.*
+
+### 4.5 System Modules & Code Structure
 
 | Layer | Path | Responsibility |
 |---|---|---|
@@ -705,7 +745,7 @@ flowchart TB
 | ML Pipeline | `ml/generate_synthetic.py`, `ml/pipeline.py`, `ml/train.py`, `ml/artifacts/` | Reproducible synthetic CSV generation, preprocessing, CV selection, and exported model artifacts |
 | Automated Tests | `backend/test_*.py` (6 suites, 64 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
 
-### 4.5 Database Design (26 Implemented SQLite Tables)
+### 4.6 Database Design (26 Implemented SQLite Tables)
 
 All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initialize_database()`). Monetary amounts are stored as integer **PKR**; timestamps are UTC ISO 8601 strings; foreign keys are enforced per connection with `PRAGMA foreign_keys = ON`. Tables 17–26 were added with the Phase 1 migration (`SCHEMA_VERSION 2`): the `CREATE TABLE IF NOT EXISTS` statements and the `ensure_column` backfills for existing tables run inside the versioned, atomic, concurrency-safe transaction guarded by `schema_migrations` — verified by `backend/test_migration.py`.
 
@@ -744,7 +784,7 @@ All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initial
 
 **Phase 1 domain rules enforced in the API (not only in DDL):** `leads.status` must be an active `pipeline_stages.name` (renames migrate rows atomically); new leads without an explicit stage — including public inquiries — default to the first ACTIVE stage by position; the pipeline must keep at least one active stage (deactivating or deleting the last active stage → `409`); Deal stages map onto the lead pipeline through `resolve_lead_stage` (exact active name, won/lost fallback, else skip — foreign names such as `Booking` never reach `leads.status`); contact clocks are rebuilt from qualifying history on every communication create/edit/delete (drafts and failed records never move the SLA clock); `OptedOut`/`Denied` consents set `do_not_contact` and a fresh `Granted` clears it; new outbound `Call`/`WhatsApp`/`SMS`/`Email` records (including drafts) are rejected with `403` while `do_not_contact = 1`; marking such an outbound record `Sent`/`Delivered`/`Read` requires the latest per-channel consent to be `Granted`; stage changes stamp `stage_entered_at` (SLA first-response clock); and lead reassignment transfers all tasks, follow-ups, deals, and installment plans.
 
-### 4.6 Interface Design & Screenshots
+### 4.7 Interface Design & Screenshots
 
 All captures below are real screenshots from the running EstateIQ application using synthetic demo data (`docs/screenshots/`). Additional implemented screens include `pages/properties.html`, `pages/team.html`, `pages/notifications.html`, `pages/agent-dashboard.html`, `public-inquiry.html`, and the Phase 1 screens `pages/tasks.html` (task center), `pages/campaigns.html` (campaign cards), and `pages/pipeline.html` (admin stage/SLA/tag/automation settings), plus the expanded lead-detail panels (preferences/consent/DNC, tags, communications, tasks, unified timeline).
 

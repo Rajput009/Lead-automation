@@ -464,6 +464,8 @@ EstateIQ implements **26 SQLite tables** defined in `backend/app.py` (`SCHEMA` a
 
 ![EstateIQ CRM, Identity & Property ERD (Updated)](diagrams/estateiq_erd_crm.png)
 
+![EstateIQ Phase 1 CRM ERD (10 tables)](diagrams/estateiq_erd_phase1.png)
+
 ![EstateIQ Installment, Payment & Booking ERD (Updated)](diagrams/estateiq_erd_finance.png)
 
 ```mermaid

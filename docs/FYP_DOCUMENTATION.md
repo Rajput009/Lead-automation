@@ -76,9 +76,9 @@ The implemented scope covers the end-to-end real-estate lead-handling lifecycle 
    - Admin team management: create/edit/deactivate users, assign `admin`/`agent` roles, admin password resets, last-active-admin protection, and automatic session revocation on deactivation.
 2. **Public Customer Inquiry Intake (`public-inquiry.html`)**
    - Separate from agent registration; captures customer contact, location, property type, budget, requirements, and consent with honeypot spam protection (`websiteUrl`/`companyWebsite`) and per-client rate limiting (`POST /api/inquiries`).
-   - Automatically assigns an active sales agent, sets `source = Website` and `outcome = Pending Response`, and defaults `status` to the first active pipeline stage (never a hardcoded stage name) without creating a customer account.
+   - Automatically assigns the first active sales agent (falling back to an active admin), sets `source = Website`, `status` to the first active pipeline stage (seeded `New`), and `outcome = Pending Response` without creating a customer account.
 3. **Lead Management & Customer Requirements**
-   - Full CRUD, search, server-side pagination, multi-filter querying, sorting (newest, score, budget), and ownership transfers (carrying linked follow-ups, deals, and payment plans atomically).
+   - Full CRUD, search, server-side pagination, multi-filter querying, sorting (newest, score, budget), and ownership transfers (atomically reassigning linked follow-ups, tasks, deals, and installment plans while preserving activity/communication authorship as audit history).
    - Captures budget range, location, property type (`Flat`, `Apartment`, `House`, `Villa`, `Plot`, `Commercial`), purpose (`Buy`, `Invest`, `Rent`), timeline, required size/unit, required bedrooms, financing readiness, preferred contact time, and structured outcome.
    - CSV export capped at 5,000 rows with spreadsheet-formula injection protection.
 4. **AI-Based Lead Qualification (`backend/scoring.py`)**
@@ -94,9 +94,9 @@ The implemented scope covers the end-to-end real-estate lead-handling lifecycle 
    - Completing a follow-up records `customerResponse` (e.g., `Interested`, `Not Interested`, `Pending Response`, `Site Visit Scheduled`, `No Match`, `Property Unavailable`, `Information Only`), updates lead disposition, refreshes recency/follow-up counts, and refreshes the AI conversion score.
 7. **Deal / Booking Management**
    - One active Booking per lead linked to an available property with `agreedPrice`, `bookingAmount`, and notes (`Negotiation`, `Booking`, `Closed Won`, `Closed Lost`).
-   - Transactional synchronization: creating a Booking advances the lead to the pipeline stage mapped from the Deal stage (exact active stage name; otherwise the active won/lost-marked stage for `Closed Won`/`Closed Lost`; if nothing matches, the lead's stage is left untouched) and sets property to `Reserved`; `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains.
+   - Transactional synchronization: creating a Booking sets lead to `Booking` and property to `Reserved`; `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains.
 8. **Installment Plans & Idempotent Payment Tracking**
-   - Eligible stages: `Qualified`, `Site Visit`, `Negotiation`, `Booking`, or `Closed Won`; one plan per lead.
+   - Eligible stages: `Qualified`, `Site Visit`, `Negotiation`, `Booking`, or `Closed Won` (fixed API stage names; renaming these stages in the pipeline does not extend eligibility); one plan per lead.
    - Generates monthly or quarterly schedules (with installment `0` for down payments) in a single transaction, optionally linked to `propertyId` and `dealId`.
    - Partial and full payments with balance validation, unique server-side receipt numbers, and mandatory **`Idempotency-Key`** header (`201` created, `200` replay with `Idempotent-Replay: true`, `409` conflict on mismatched payload).
    - Database trigger blocks deleting any lead with an installment plan.
@@ -106,20 +106,20 @@ The implemented scope covers the end-to-end real-estate lead-handling lifecycle 
     - Role-scoped admin and agent dashboards with KPIs, priority leads, matching summaries (`GET /api/matching-summary`), pipeline funnel, source conversion, temperature distribution, model metrics (`GET /api/ml/metrics`), feature importance, and CSV exports.
 11. **Admin-Configurable Sales Pipeline (Phase 1)**
     - Eight seeded stages (`New → Contacted → Qualified → Site Visit → Negotiation → Booking → Closed Won / Closed Lost`) stored in `pipeline_stages`; admins create, rename, reorder, deactivate, and delete stages from `pages/pipeline.html`.
-    - Renaming a stage atomically migrates every lead in it; stages holding leads cannot be deactivated or deleted, and the pipeline's last ACTIVE stage can never be deactivated or deleted (`409`); active stage names are the only valid `leads.status` values everywhere (row dropdowns, detail page, forms) via the `GET /bootstrap` → `crm.stageNames` config path.
+    - Renaming a stage atomically migrates every lead in it; stages holding leads cannot be deactivated or deleted; active stage names are the only valid `leads.status` values everywhere (row dropdowns, detail page, forms) via the `GET /bootstrap` → `crm.stageNames` config path.
 12. **Unified Communications Timeline & Consent (Phase 1)**
     - Manual logging of `Call / WhatsApp / SMS / Email / Meeting / Note` records plus **message drafts** on each lead (`GET/POST /api/leads/{id}/communications`, `PATCH/DELETE /api/communications/{id}`), merged into one lead timeline with activity events.
-    - Per-channel consent history (`POST /api/leads/{id}/consents`): `Granted / Denied / OptedOut / Unknown`. `OptedOut`/`Denied` sets the lead's `doNotContact` flag; a fresh `Granted` clears it.
-    - **Hard guards:** new outbound records are rejected with `403` while DNC is set; marking an outbound record `Sent`/`Delivered`/`Read` requires the latest per-channel consent to be `Granted`. Inbound logging always remains available so history stays complete.
-    - Contact clocks (`lastOutboundAt`, `lastInboundAt`, `lastContactAt`) are rebuilt from history on every record create/edit/delete — qualifying outbound (`Logged`/`Sent`/`Delivered`/`Read` plus completed follow-ups) and inbound records only, so drafts and failed records never move the SLA first-response clock; **no message is ever sent by the system in Phase 1** — statuses are operator-entered markers.
+    - Per-channel consent history (`GET/POST /api/leads/{id}/consents`): `Granted / Denied / OptedOut / Unknown`. `OptedOut`/`Denied` sets the lead's `doNotContact` flag; a fresh `Granted` clears it.
+    - **Hard guards:** new outbound `Call`/`WhatsApp`/`SMS`/`Email` records (including drafts) are rejected with `403` while DNC is set; marking such a record `Sent`/`Delivered`/`Read` requires the latest per-channel consent to be `Granted`. Inbound, `Internal`, and non-contact `Meeting`/`Note` records remain available so history stays complete.
+    - Contact clocks (`lastOutboundAt`, `lastInboundAt`, `lastContactAt`) are recomputed from history by `sync_lead_contact_clocks` on every communication change or completed follow-up (qualifying outbound = `Logged/Sent/Delivered/Read` communications plus completed follow-ups; `Draft`/`Failed` never advance the clock) and feed the SLA engine; **no message is ever sent by the system in Phase 1** — statuses are operator-entered markers.
 13. **General Task Management (Phase 1)**
     - Separate from follow-ups: priority (`Low/Normal/High/Urgent`), type (`Call/WhatsApp/SMS/Email/Meeting/Site Visit/Document/Escalation/General`), due dates, completion, owner-scoped visibility (`pages/tasks.html`, sidebar badge, `taskCounts` in bootstrap).
-    - Overdue tasks raise `task` notifications and admin `task_escal_*` escalations per the active SLA policy; reassigning a lead transfers its open tasks atomically.
+    - Overdue tasks raise `task` notifications and admin `task_escal_*` escalations per the active SLA policy; reassigning a lead transfers all of its tasks (open and completed) atomically.
 14. **Tags & Campaign Attribution (Phase 1)**
     - Shared tags with attach/detach on leads and a `tagId` lead filter; admin-managed campaigns with `leadCount`, lead `campaignId` attribution, and a `campaignId` filter for campaign performance views (`pages/campaigns.html`).
 15. **Automation Rules (Stored) & SLA Policies (Phase 1)**
     - `automation_rules` seeded with four inactive starter rules and always reported `executionEnabled: false`; `automation_runs` audit table exists and stays empty until Phases 2–5 execute rules — configuration is end-to-end (create/edit/enable) but **nothing executes automatically**.
-    - One active `sla_policies` row (default 24 h first response / 24 h task overdue, admin escalation on) drives deterministic, de-duplicated breach notifications synchronized on every `GET /bootstrap` and `GET /notifications`.
+    - A seeded active `Default SLA` policy (24 h first response / 24 h task overdue, admin escalation on) drives deterministic, de-duplicated breach notifications synchronized on every `GET /bootstrap` and `GET /notifications`. The API does not enforce a single active row: consumers read the oldest active policy (`ORDER BY created_at LIMIT 1`).
 
 **Explicit Scope Exclusions:** Direct online payment gateway processing and external property portal scraping/sync are **not** included in this academic release. Real outbound WhatsApp/SMS/email delivery, AI-generated replies, AI calling, and automatic execution of automation rules are **deliberately deferred to Phases 2–5** (Chapter 5) so that consent, opt-out, and audit rails are proven first.
 
@@ -137,7 +137,7 @@ The purpose of EstateIQ is to reduce manual effort in real-estate lead handling 
 - Guarantee payment integrity using idempotency keys, unique receipt numbers, balance checks, and deletion-protection triggers.
 - Deliver honest analytics and reporting backed by real held-out evaluation metrics on clearly labeled synthetic data.
 - Provide an **admin-configurable pipeline** whose stage names drive every screen consistently, without hard-coded statuses.
-- Capture the **full engagement history** of each lead (manual communications, drafts, tasks) in one role-scoped timeline.
+- Capture the **full engagement history** of each lead in one role-scoped view: manual communications and drafts merged with activity events in a unified timeline, plus a per-lead task list.
 - Enforce **consent and hard opt-out (DNC)** before any future outbound messaging, with per-channel audit history.
 - Store **automation rules and SLA policies as data** so later-phase execution and thresholds can be tuned without code changes, with every future execution recorded in an audit table.
 
@@ -147,7 +147,7 @@ The purpose of EstateIQ is to reduce manual effort in real-estate lead handling 
 
 | Technology | Version / Source | Purpose |
 |---|---|---|
-| HTML5 & JavaScript (ES Modules) | Native (`pages/*.html`, `assets/js/*.js`) | Interactive multi-page CRM UI and live/mock API adapter |
+| HTML5 & Vanilla JavaScript (classic scripts / IIFE modules) | Native (`pages/*.html`, `assets/js/*.js`) | Interactive multi-page CRM UI and live/mock API adapter |
 | Bootstrap 5 | Bundled (`assets/vendor/bootstrap/`) | Responsive layout grid, forms, modals, tables, and navigation |
 | Custom CSS | `assets/css/app.css` | Theme variables, visual hierarchy, cards, and mobile polish |
 | Chart.js | Bundled (`assets/vendor/chartjs/chart.umd.js`) | Analytics charts (trends, funnel, temperature, feature importance) |
@@ -179,10 +179,10 @@ The purpose of EstateIQ is to reduce manual effort in real-estate lead handling 
 
 | Component | Minimum Requirement | Development Machine |
 |---|---|---|
-| Processor | Intel Core i5, minimum 2.4 GHz | `[Verify actual processor]` |
+| Processor | Intel Core i5, minimum 2.4 GHz | Intel Core i5-7200U @ 2.50 GHz |
 | RAM | 8 GB | 12 GB |
 | Storage | 20 GB available space | 512 GB SSD + 512 GB HDD |
-| Display | 1366 × 768 resolution | `[Verify actual display]` |
+| Display | 1366 × 768 resolution | 1920 × 1080 |
 | Input Devices | Keyboard and Mouse | Standard input devices |
 | Operating System | Windows 10/11 (64-bit) | Windows 10/11 (64-bit) |
 
@@ -211,7 +211,7 @@ EstateIQ connects every stage of the real-estate sales workflow in a single appl
 2. **ML Conversion Scoring:** `backend/scoring.py` loads `ml/artifacts/lead_scoring_model.joblib` and assigns `probability`, `score` (`0–100`), and `temperature` (`Hot / Warm / Cold`).
 3. **Property Matching:** `backend/matching.py` ranks only `Available` properties by `matchScore` (`0–100`) and saves snapshots to `property_matches`.
 4. **Follow-Up & Site Visit:** Agents schedule and complete follow-ups with structured `customerResponse`, refreshing recency and AI score.
-5. **Deal / Booking:** Creating a Booking maps the Deal stage onto the lead pipeline (exact active name, won/lost fallback, else skip the lead write) and sets property to `Reserved`; `Closed Won` marks property `Sold`; `Closed Lost` releases property.
+5. **Deal / Booking:** Creating a Booking sets lead to `Booking` and property to `Reserved`; `Closed Won` marks property `Sold`; `Closed Lost` releases property.
 6. **Installment & Payment Tracking:** Eligible leads receive one transactional plan (`Monthly` / `Quarterly`) with idempotent payment recording and unique receipt numbers.
 7. **Dashboard, Notifications & Reports:** Role-scoped KPIs, in-app reminders, model metrics, and formula-safe CSV exports.
 8. **CRM Engagement (Phase 1):** Agents log every touch (call/WhatsApp/SMS/email/meeting/note) and drafts on the lead's unified timeline, record per-channel consent (opt-out flips the DNC flag that hard-blocks outbound records), manage general tasks against SLA escalation rules, and segment with tags/campaigns — while admins reshape the pipeline stages, SLA thresholds, and stored (not yet executed) automation rules.
@@ -222,7 +222,7 @@ EstateIQ connects every stage of the real-estate sales workflow in a single appl
 
 ```mermaid
 flowchart LR
-    A[Public Inquiry / Agent Entry] --> B[POST /api/leads]
+    A[Public Inquiry / Agent Entry] --> B[POST /api/inquiries or /api/leads]
     B --> C[ML Score: ml-ensemble-v1.0]
     C -->|Hot / Warm / Cold| D[Property Match: Available Only]
     C -->|Artifact missing| E[HTTP 503 Fail-Closed]
@@ -248,7 +248,7 @@ flowchart LR
 | Feature | HubSpot CRM | Salesforce CRM | Zoho CRM | EstateIQ (Implemented) |
 |---|---|---|---|---|
 | Lead & Contact Management | Available | Available | Available | Available |
-| Sales Pipeline Stages | Available | Available | Available | `New → Contacted → Qualified → Site Visit → Negotiation → Booking → Closed Won/Lost` (configurable) |
+| Sales Pipeline Stages | Available | Available | Available | `New → Contacted → Qualified → Site Visit → Negotiation → Booking → Closed Won/Lost` |
 | AI Conversion Scoring | Configuration / paid tier | Configuration / paid tier | Configuration / paid tier | Integrated `Logistic Regression (L2)` (`ml-ensemble-v1.0`) |
 | `Hot / Warm / Cold` Bands | Configurable | Configurable | Configurable | Built-in (`≥70` / `≥40` / `<40`) |
 | Transparent Property Matching | Requires customization | Requires customization | Requires customization | Built-in `matchScore` (`0–100`), separate from AI score |
@@ -358,19 +358,19 @@ EstateIQ demonstrates how a lightweight, locally runnable full-stack application
 | FR-06 | Property Inventory | Admin-managed property catalog with `Available`/`Reserved`/`Sold` status (`GET/POST /api/properties`, `PATCH/DELETE /api/properties/{id}`) |
 | FR-07 | Property Matching | Transparent `matchScore` (`0–100`) ranking of available properties with reasons/unmet needs saved in `property_matches` (`GET /api/leads/{id}/matches`, `POST /refresh`, `GET /matching-summary`) |
 | FR-08 | Follow-Ups | Schedule, reschedule, filter buckets, complete with `customerResponse`, update disposition & refresh AI score (`GET/POST /api/followups`, `PATCH /api/followups/{id}/complete`) |
-| FR-09 | Deals / Bookings | One Booking per lead; synchronize `deal.stage` and `property.status` transactionally and advance `lead.status` through the Deal-stage → lead-pipeline mapping (exact active name, won/lost fallback, else skip) (`GET/POST /api/deals`, `PATCH /api/deals/{id}`) |
+| FR-09 | Deals / Bookings | One Booking per lead; synchronize `lead.status`, `deal.stage`, and `property.status` transactionally (`GET/POST /api/deals`, `PATCH /api/deals/{id}`) |
 | FR-10 | Installment Plans | One plan per eligible lead (`Monthly`/`Quarterly`), down payment `number=0`, linked `propertyId`/`dealId` (`GET/POST /api/installments/plans`, `GET /api/installments`) |
 | FR-11 | Idempotent Payments | Partial/full payments validated against remaining balance, unique receipt number, mandatory `Idempotency-Key` (`GET/POST /api/payments`) |
 | FR-12 | Notifications & Activity | In-app reminder sync (auto-clears resolved reminders), unread counts, read-all, and activity timeline (`GET /api/notifications`, `GET /api/activities`) |
 | FR-13 | Dashboard & Reports | Admin and agent dashboards, date-range analytics, CSV exports capped at 5,000 rows, admin SQLite backup (`GET /api/backup`) |
-| FR-14 | Configurable Pipeline | Admin CRUD + reorder of stages; rename migrates leads; used-stage and last-active-stage delete/deactivate blocked (409); stage names served to all screens via `GET /bootstrap` → `crm.stageNames` (`GET/POST /api/pipeline/stages`, `PATCH/DELETE /api/pipeline/stages/{id}`, `POST /reorder`) |
+| FR-14 | Configurable Pipeline | Admin CRUD + reorder of stages; rename migrates leads; used-stage delete/deactivate blocked (409); stage names served to all screens via `GET /bootstrap` → `crm.stageNames` (`GET/POST /api/pipeline/stages`, `PATCH/DELETE /api/pipeline/stages/{id}`, `POST /reorder`) |
 | FR-15 | Communications Timeline | Manual logging + drafts per lead with edit/delete; merged activity+communication timeline; direction/status consistency rules (`GET/POST /api/leads/{id}/communications`, `PATCH/DELETE /api/communications/{id}`) |
-| FR-16 | Consent & DNC | Per-channel consent history; `OptedOut`/`Denied` sets `doNotContact`, `Granted` clears it; DNC blocks new outbound records (`403`); `Sent`+ statuses require `Granted` consent (`GET/POST /api/leads/{id}/consents`) |
+| FR-16 | Consent & DNC | Per-channel consent history; `OptedOut`/`Denied` sets `doNotContact`, `Granted` clears it; DNC blocks new outbound `Call`/`WhatsApp`/`SMS`/`Email` records including drafts (`403`); marking such outbound records `Sent`/`Delivered`/`Read` requires the latest per-channel `Granted` consent (`GET/POST /api/leads/{id}/consents`) |
 | FR-17 | General Tasks | CRUD + completion with priority/type/due dates; owner-scoped visibility; overdue notifications + admin escalation; tasks reassign with the lead (`GET/POST /api/tasks`, `PATCH/DELETE /api/tasks/{id}`, `PATCH /complete`) |
-| FR-18 | Tags | Tag CRUD + attach/detach on leads + `tagId` lead filter (`GET/POST /api/tags`, `DELETE /api/tags/{id}`, lead tag sub-routes) |
-| FR-19 | Campaigns | Admin CRUD with `leadCount`; lead `campaignId` attribution + `campaignId` lead filter (`GET/POST /api/campaigns`, `PATCH /api/campaigns/{id}`) |
-| FR-20 | Automation Rules (Stored) | Admin CRUD of trigger/condition/action rules reported with `executionEnabled: false`; run-audit endpoint returns empty until execution ships (`GET/POST /api/automation/rules`, `PATCH /{id}`, `GET /api/automation/runs`) |
-| FR-21 | SLA Policies | Admin CRUD of first-response/overdue hours + escalation flag; active policy drives deterministic breach/escalation notifications on bootstrap/notification sync (`GET/POST /api/sla/policies`, `PATCH /{id}`) |
+| FR-18 | Tags | Tag create/list (authenticated users) and delete (admin) + attach/detach on leads + `tagId` lead filter (`GET/POST /api/tags`, `DELETE /api/tags/{id}`, `GET/POST /api/leads/{id}/tags`, `DELETE /api/leads/{id}/tags/{tagId}`) |
+| FR-19 | Campaigns | Admin create/list/edit (no delete endpoint) with `leadCount`; lead `campaignId` attribution + `campaignId` lead filter (`GET/POST /api/campaigns`, `PATCH /api/campaigns/{id}`) |
+| FR-20 | Automation Rules (Stored) | Admin create/list/edit (no delete endpoint) of trigger/condition/action rules reported with `executionEnabled: false`; run-audit endpoint returns empty until execution ships (`GET/POST /api/automation/rules`, `PATCH /{id}`, `GET /api/automation/runs`) |
+| FR-21 | SLA Policies | Admin create/list/edit (no delete endpoint) of first-response/overdue hours + escalation flag; the oldest active policy drives deterministic breach/escalation notifications on bootstrap/notification sync (`GET/POST /api/sla/policies`, `PATCH /{id}`) |
 
 ### 3.2 Non-Functional Requirements
 
@@ -407,7 +407,7 @@ flowchart LR
         UC11(Download Database Backup)
         UC12(Log Communications & Record Consent)
         UC13(Manage General Tasks)
-        UC14(Manage Tags & Campaigns)
+        UC14(Administer Tags & Campaigns)
         UC15(Configure Pipeline, SLA & Automation Rules)
     end
 
@@ -431,14 +431,13 @@ flowchart LR
     AD --> UC11
     AG --> UC12
     AG --> UC13
-    AG --> UC14
     AD --> UC12
     AD --> UC13
     AD --> UC14
     AD --> UC15
 ```
 
-*Figure 3.1: Use Case Diagram reflecting the actual actors (`Public Visitor`, `Sales Agent`, `Admin`).*
+*Figure 3.1: Use Case Diagram reflecting the actual actors (`Public Visitor`, `Sales Agent`, `Admin`). Agents can attach/detach shared tags on their own leads as part of UC3; tag deletion, campaign administration, and pipeline/SLA/automation configuration are admin-only.*
 
 ### 3.4 Methodology, Software Lifecycle & Testing
 
@@ -449,11 +448,11 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 4. Property inventory, transparent matching, and Deal/Booking synchronization.
 5. Follow-up completion lifecycle, notifications, installment schedules, and idempotent payments.
 6. Dashboards, analytics, CSV exports, backup endpoint, and regression tests.
-7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 64 backend + 63 frontend tests green.**
+7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 64 backend (6 suites) + 63 frontend (8 suites) tests green.**
 
 **Automated Test Suites:**
-- Frontend / proxy / mock API: `npm test` (`tests/*.test.cjs` — auth UI, CSV export/import, dev server proxy, pagination, payments form, mock API, **Phase 1 mock-API parity** — 63 tests).
-- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 64 tests, including 3 migration-atomicity tests that constrain every schema change).
+- Frontend / proxy / mock API: `npm test` (`node --test tests/*.test.cjs` — 8 suites: auth UI, CSV export, CSV import, dev-server proxy, mock API, pagination, payments form, **Phase 1 mock-API parity** — 63 tests).
+- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 64 tests, including 3 migration-atomicity tests that constrain every schema change).
 
 ---
 
@@ -461,7 +460,7 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 
 ### 4.1 Entity Relationship Diagram (ERD)
 
-EstateIQ implements **26 SQLite tables** defined in `backend/app.py` (`SCHEMA` at `SCHEMA_VERSION = 2` plus `schema_migrations`). The original 16 tables cover identity, leads, matching, deals, and finance; Phase 1 added 10 CRM-foundation tables (`pipeline_stages`, `contact_consents`, `communications`, `tasks`, `tags`, `lead_tags`, `campaigns`, `automation_rules`, `automation_runs`, `sla_policies`). Two standalone operational tables (`auth_rate_limits` and `schema_migrations`) have no foreign keys.
+EstateIQ implements **26 SQLite tables** defined in `backend/app.py` (`SCHEMA` at `SCHEMA_VERSION = 2` plus `schema_migrations`). The original 16 tables cover identity, leads, matching, deals, and finance; Phase 1 added 10 CRM-foundation tables (`pipeline_stages`, `contact_consents`, `communications`, `tasks`, `tags`, `lead_tags`, `campaigns`, `automation_rules`, `automation_runs`, `sla_policies`). Two standalone operational tables (`auth_rate_limits` and `schema_migrations`) have no foreign keys; Phase 1's `pipeline_stages` and `sla_policies` also carry no foreign-key columns (admin management is role-based).
 
 ![EstateIQ CRM, Identity & Property ERD (Updated)](diagrams/estateiq_erd_crm.png)
 
@@ -494,26 +493,24 @@ erDiagram
     DEALS o|--o{ PAYMENTS : references
     LEADS o|--o{ ACTIVITIES : logs
     LEADS o|--o{ NOTIFICATIONS : triggers
-    USERS ||--o{ PIPELINE_STAGES : administers
-    USERS ||--o{ CONTACT_CONSENTS : records
-    USERS ||--o{ COMMUNICATIONS : logs
+    USERS o|--o{ CONTACT_CONSENTS : records
+    USERS o|--o{ COMMUNICATIONS : logs
     USERS ||--o{ TASKS : owns
-    USERS ||--o{ TAGS : creates
-    USERS ||--o{ CAMPAIGNS : administers
-    USERS ||--o{ SLA_POLICIES : administers
-    USERS ||--o{ AUTOMATION_RULES : administers
-    PIPELINE_STAGES ||--o{ LEADS : stages
+    USERS o|--o{ TAGS : creates
+    USERS o|--o{ CAMPAIGNS : administers
+    USERS o|--o{ AUTOMATION_RULES : administers
+    PIPELINE_STAGES ||..o{ LEADS : classifies
     LEADS ||--o{ CONTACT_CONSENTS : consents
     LEADS ||--o{ COMMUNICATIONS : communicates
     LEADS ||--o{ TASKS : tasks
     LEADS ||--o{ LEAD_TAGS : tagged
     TAGS ||--o{ LEAD_TAGS : assigned
     CAMPAIGNS o|--o{ LEADS : attributes
-    AUTOMATION_RULES ||--o{ AUTOMATION_RUNS : audits
+    AUTOMATION_RULES o|--o{ AUTOMATION_RUNS : audits
     LEADS o|--o{ AUTOMATION_RUNS : triggers_runs
 ```
 
-*Figure 4.1: Implemented Entity Relationship Diagram (all relational tables in `backend/app.py`).*
+*Figure 4.1: Implemented Entity Relationship Diagram (all relational tables in `backend/app.py`). `leads.status` classifies a lead by matching an active `pipeline_stages.name` in API validation rather than a database FK; admin management of stages and SLA policies is role-based with no user FK column.*
 
 ### 4.2 Sequence Diagrams
 
@@ -558,12 +555,12 @@ sequenceDiagram
 
     Agent->>UI: Complete follow-up + customerResponse
     UI->>API: PATCH /api/followups/{id}/complete
-    API->>DB: Update followup status = Completed
-    API->>DB: Update lead outcome, last_contact_at, followups_done
+    API->>DB: Update followup status = Completed (completed_at)
+    API->>DB: Update lead outcome (if given), followups_done, then sync_lead_contact_clocks
     API->>ML: Re-score lead with updated recency
     ML-->>API: Refreshed score & temperature
     API->>DB: Persist refreshed score & activity
-    API-->>UI: 200 OK (updated followup + lead)
+    API-->>UI: 200 OK (updated followup)
 ```
 
 *Figure 4.3: Sequence Diagram for Follow-Up Completion and Score Refresh.*
@@ -607,25 +604,24 @@ sequenceDiagram
     participant API as Flask API
     participant DB as SQLite
 
-    Agent->>UI: Log outbound record (e.g. WhatsApp / Draft or Sent)
+    Agent->>UI: Log or draft a communication
     UI->>API: POST /api/leads/{id}/communications
     API->>DB: READ leads.do_not_contact
-    alt DNC set and direction = Outbound (Call/WhatsApp/SMS/Email)
+    alt DNC set and Outbound (Call/WhatsApp/SMS/Email), drafts included
         API-->>UI: 403 Do Not Contact (blocked)
-    else status in (Sent/Delivered/Read)
+    else Outbound contact channel with status Sent/Delivered/Read
         API->>DB: READ latest consent for channel
         alt consent != Granted
             API-->>UI: 403 consent required
         else Granted
-            API->>DB: INSERT communication
-            API->>DB: REBUILD lead contact clocks (sync_lead_contact_clocks)
+            API->>DB: INSERT communication + sync_lead_contact_clocks
             API-->>UI: 201 Created
         end
-    else Draft / Logged / Inbound / Note / Internal
-        API->>DB: INSERT communication + REBUILD contact clocks<br/>(qualifying outbound/inbound only — Draft/Failed never stamp)
+    else Draft/Logged/Failed, Meeting/Note, or Inbound/Internal
+        API->>DB: INSERT communication + sync_lead_contact_clocks
         API-->>UI: 201 Created
     end
-    Note over API,DB: OptedOut/Denied consent sets doNotContact;<br/>Granted clears it — enforced in POST /consents
+    Note over API,DB: Clocks are recomputed from history (qualifying outbound =<br/>Logged/Sent/Delivered/Read + completed follow-ups; Draft/Failed never count).<br/>PATCH re-runs both guards + clock sync; DELETE removes, re-syncs and logs activity.<br/>OptedOut/Denied consent sets doNotContact; Granted clears it.
 ```
 
 *Figure 4.5: Sequence Diagram for Communication Logging with Phase 1 Consent and DNC Guards.*
@@ -641,18 +637,16 @@ sequenceDiagram
 
     User->>UI: Open any authenticated page
     UI->>API: GET /api/bootstrap (or GET /api/notifications)
-    API->>DB: READ open tasks, leads.stage_entered_at, leads.last_outbound_at
-    API->>DB: READ active sla_policies row (24h first response / 24h task overdue)
-    alt First response breached (stage entered > threshold, no outbound contact)
-        API->>DB: INSERT deterministic sla_first_{lead} for owner
-        API->>DB: INSERT sla_first_{lead}_a{admin} escalation (if escalate_to_admin)
-    else Task overdue beyond threshold
-        API->>DB: INSERT deterministic task_due_{task} for owner
-        API->>DB: INSERT task_escal_{task}_a{admin} escalation
-    else Breach since resolved (qualifying outbound logged / task completed)
-        API->>DB: RETIRE deterministic notification (auto-mark read)
+    API->>DB: READ due follow-ups, due installments, open tasks, leads, and oldest active SLA policy
+    API->>DB: INSERT OR IGNORE followup_due_/payment_due_/task_due_ notifications
+    alt First-response breach (do_not_contact=0, not won/lost, stage_entered_at past first_response_hours, no outbound contact since stage entry)
+        API->>DB: INSERT OR IGNORE sla_first_{lead} for the lead owner
+        API->>DB: On an admin sync with escalate_to_admin=1: INSERT OR IGNORE sla_first_{lead}_a{admin} per active admin (excluding the owner)
+    else Overdue-task escalation (admin sync only, escalate_to_admin=1, task overdue beyond followup_overdue_hours)
+        API->>DB: INSERT OR IGNORE task_escal_{task}_a{admin} per active admin
     end
-    API-->>UI: 200 {user, followupCounts, taskCounts, crm}
+    API->>DB: Auto-mark stale sync-managed notifications read
+    API-->>UI: 200 {user, followupCounts, taskCounts, unreadCount, crm}
     Note over API,DB: Deterministic IDs guarantee no duplicates;<br/>resolved breaches retire automatically
 ```
 
@@ -663,7 +657,7 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     subgraph Client["Presentation Layer (Browser)"]
-        UI[HTML5 + Bootstrap 5 + Chart.js + ES Modules]
+        UI[HTML5 + Bootstrap 5 + Chart.js + classic JS IIFEs]
     end
     subgraph Proxy["Local Dev Proxy (Node.js >= 18)"]
         P[tools/dev-server.mjs: static allowlist + /api/* gzip proxy]
@@ -703,7 +697,7 @@ flowchart TB
 | Authenticated Screens | `pages/*.html` (14 pages) | Dashboards, leads, lead form/detail, properties, follow-ups, **tasks**, **campaigns**, **pipeline settings**, payments, notifications, analytics, team |
 | Frontend JS Modules | `assets/js/*.js`, `assets/js/pages/*.js` | Shared API adapter (`api.js`), matching helper, config, auth, and per-page controllers |
 | Same-Origin Proxy | `tools/dev-server.mjs` | Static allowlist server, `ETag`, gzip, and `/api/*` forwarding |
-| Backend Core | `backend/app.py` | Flask app factory, 26-table schema (`SCHEMA_VERSION 2`), atomic `ensure_column` migrations, trigger, 19 indexes, auth, leads, follow-ups, payments, **Phase 1 CRM routes (pipeline/tasks/communications/consents/tags/campaigns/automation/SLA)**, backup |
+| Backend Core | `backend/app.py` | Flask app factory, 26-table schema (`SCHEMA_VERSION 2`), atomic `ensure_column` migrations, trigger, 19 schema-defined indexes, auth, leads, follow-ups, payments, **Phase 1 CRM routes (pipeline/tasks/communications/consents/tags/campaigns/automation/SLA)**, backup |
 | Route Modules | `backend/property_routes.py`, `backend/public_routes.py`, `backend/team_routes.py` | Properties/matching/deals, public inquiries, and admin team endpoints |
 | Domain Services | `backend/scoring.py`, `backend/matching.py`, `backend/seed.py` | ML inference wrapper, transparent property matcher, synthetic data seeder |
 | ML Pipeline | `ml/generate_synthetic.py`, `ml/pipeline.py`, `ml/train.py`, `ml/artifacts/` | Reproducible synthetic CSV generation, preprocessing, CV selection, and exported model artifacts |
@@ -711,7 +705,7 @@ flowchart TB
 
 ### 4.5 Database Design (26 Implemented SQLite Tables)
 
-All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initialize_database()`). Monetary amounts are stored as integer **PKR**; timestamps are UTC ISO 8601 strings; foreign keys are enforced per connection with `PRAGMA foreign_keys = ON`. Tables 17–26 were added by the Phase 1 migration (`SCHEMA_VERSION 2`) through additive, atomic, concurrency-safe `ensure_column` steps guarded by `schema_migrations` — verified by `backend/test_migration.py`.
+All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initialize_database()`). Monetary amounts are stored as integer **PKR**; timestamps are UTC ISO 8601 strings; foreign keys are enforced per connection with `PRAGMA foreign_keys = ON`. Tables 17–26 were added with the Phase 1 migration (`SCHEMA_VERSION 2`): the `CREATE TABLE IF NOT EXISTS` statements and the `ensure_column` backfills for existing tables run inside the versioned, atomic, concurrency-safe transaction guarded by `schema_migrations` — verified by `backend/test_migration.py`.
 
 | # | Table | Primary Key | Key Foreign Keys / Constraints | Purpose |
 |---|---|---|---|---|
@@ -732,21 +726,21 @@ All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initial
 | 15 | `auth_rate_limits` | `key_hash` | `request_count >= 1` | SQLite-backed fixed-window rate-limit counters |
 | 16 | `schema_migrations` | version | Created in `initialize_database()` | Tracks applied incremental database migrations |
 | 17 | `pipeline_stages` | `id` | `name UNIQUE NOCASE`, `position`, `is_won/is_lost/is_active IN (0,1)` | Admin-configurable pipeline; seeded with the 8 default stages; rename migrates `leads.status` |
-| 18 | `contact_consents` | `id` | `lead_id -> leads(id)`, `channel IN ('WhatsApp','SMS','Email','Call')`, `status IN ('Granted','Denied','OptedOut','Unknown')` | Per-channel consent history; latest record drives the `do_not_contact` flag |
-| 19 | `communications` | `id` | `lead_id -> leads(id)`; DDL `CHECK`s on the `channel`/`direction`/`status` enums; cross-field direction/status consistency enforced in API | Unified timeline: manual logs, drafts, inbound replies (never auto-sent in Phase 1) |
-| 20 | `tasks` | `id` | `lead_id -> leads(id)`, `agent_id -> users(id)`, `priority`, `status IN ('Pending','InProgress','Completed','Cancelled')` | General tasks (separate from follow-ups) with due dates and escalation |
-| 21 | `tags` | `id` | `name UNIQUE NOCASE` | Shared lead labels |
-| 22 | `lead_tags` | `(lead_id, tag_id)` | Both FKs `ON DELETE CASCADE`, `created_by -> users(id)` | Many-to-many tag assignment |
-| 23 | `campaigns` | `id` | `name UNIQUE NOCASE`, `status IN ('Active','Paused','Completed')` | Campaign attribution target for `leads.campaign_id` |
-| 24 | `automation_rules` | `id` | `condition_json`, `action_json NOT NULL`, `is_active IN (0,1)` | Stored automation configuration — **never executed in Phase 1** (`executionEnabled: false`) |
-| 25 | `automation_runs` | `id` | `rule_id`/`lead_id` `ON DELETE SET NULL` | Execution audit table — ships **empty** until Phases 2–5 run rules |
-| 26 | `sla_policies` | `id` | `name UNIQUE NOCASE`, hours `CHECK(> 0)` in DDL (API validates 1..720), one `is_active` policy | First-response / overdue-task thresholds driving breach + admin-escalation notifications |
+| 18 | `contact_consents` | `id` | `lead_id -> leads(id) ON DELETE CASCADE`, `channel IN ('WhatsApp','SMS','Email','Call')`, `status IN ('Granted','Denied','OptedOut','Unknown')`, `recorded_by -> users(id) ON DELETE SET NULL` | Per-channel consent history; recording `OptedOut`/`Denied` sets the lead's `do_not_contact` flag and a fresh `Granted` clears it |
+| 19 | `communications` | `id` | `lead_id -> leads(id) ON DELETE CASCADE`, `agent_id -> users(id) ON DELETE SET NULL`, `channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')`, `direction IN ('Outbound','Inbound','Internal')`, `status IN ('Logged','Draft','Sent','Delivered','Read','Failed','Received')` | Unified timeline: manual logs, drafts, inbound replies (never auto-sent in Phase 1); direction/status consistency enforced in API |
+| 20 | `tasks` | `id` | `lead_id -> leads(id) ON DELETE CASCADE`, `agent_id -> users(id) ON DELETE RESTRICT`, `priority IN ('Low','Normal','High','Urgent')`, `status IN ('Pending','InProgress','Completed','Cancelled')` | General tasks (separate from follow-ups) with due dates and escalation; `Overdue` is a derived filter/notification state (open task past `due_at`), not a stored status |
+| 21 | `tags` | `id` | `name UNIQUE NOCASE`, `created_by -> users(id) ON DELETE SET NULL` | Shared lead labels |
+| 22 | `lead_tags` | `(lead_id, tag_id)` | Composite PK `(lead_id, tag_id)`, both FKs `ON DELETE CASCADE`, `created_at` | Many-to-many tag assignment (no `created_by` column) |
+| 23 | `campaigns` | `id` | `status IN ('Active','Paused','Completed')`, `created_by -> users(id) ON DELETE SET NULL` (no `UNIQUE` constraint on `name`) | Campaign attribution target for `leads.campaign_id` |
+| 24 | `automation_rules` | `id` | `trigger_type`, `condition_json`/`action_json` JSON text, `is_active IN (0,1)`, `created_by -> users(id) ON DELETE SET NULL` | Stored automation configuration — **never executed in Phase 1** (`executionEnabled: false`) |
+| 25 | `automation_runs` | `id` | `rule_id -> automation_rules(id) ON DELETE SET NULL`, `lead_id -> leads(id) ON DELETE CASCADE`, `status IN ('Queued','Executed','Skipped','Failed')` | Execution audit table — ships **empty** until Phases 2–5 run rules |
+| 26 | `sla_policies` | `id` | `name UNIQUE NOCASE`, `first_response_hours`/`followup_overdue_hours` `CHECK > 0` (API accepts 1–720), `escalate_to_admin`/`is_active IN (0,1)` | First-response / overdue-task thresholds driving breach + admin-escalation notifications; no constraint enforces a single active row (consumers read the oldest active policy) |
 
 **Database Trigger:** `prevent_lead_delete_with_installment_plan` (`BEFORE DELETE ON leads`) rejects deletion of any lead that has an associated installment plan so financial history is preserved.
 
-**Indexes (19):** the original 10 (`idx_leads_agent_created`, `idx_followups_agent_due`, `idx_property_matches_lead`, `idx_deals_property_stage`, `idx_notifications_user_read`, `idx_activities_lead_at`, `idx_payments_lead_date`, `idx_payments_deal_date`, `idx_payments_property_date`, `idx_auth_rate_limits_window`) plus 9 Phase 1 indexes (`idx_pipeline_stages_position`, `idx_consents_lead`, `idx_communications_lead_occurred`, `idx_tasks_lead`, `idx_tasks_agent_due`, `idx_lead_tags_tag`, `idx_leads_campaign`, `idx_leads_dnc`, `idx_automation_runs_lead`).
+**Indexes (19 schema-defined):** the original 10 (`idx_leads_agent_created`, `idx_followups_agent_due`, `idx_property_matches_lead`, `idx_deals_property_stage`, `idx_notifications_user_read`, `idx_activities_lead_at`, `idx_payments_lead_date`, `idx_payments_deal_date`, `idx_payments_property_date`, `idx_auth_rate_limits_window`) plus 9 Phase 1 indexes (`idx_pipeline_stages_position`, `idx_consents_lead`, `idx_communications_lead_occurred`, `idx_tasks_lead`, `idx_tasks_agent_due`, `idx_lead_tags_tag`, `idx_leads_campaign`, `idx_leads_dnc`, `idx_automation_runs_lead`). A seeded demo database additionally creates the redundant `idx_payments_agent_date` index in `backend/seed.py`, so it reports 20 indexes (already noted in `docs/DATABASE_DOCUMENTATION.md`).
 
-**Phase 1 domain rules enforced in the API (not only in DDL):** `leads.status` must be an active `pipeline_stages.name` (renames migrate rows atomically); new leads without an explicit stage — including public inquiries — default to the first ACTIVE stage by position; the pipeline must keep at least one active stage (deactivating or deleting the last active stage → `409`); Deal stages map onto the lead pipeline through `resolve_lead_stage` (exact active name, won/lost fallback, else skip — foreign names such as `Booking` never reach `leads.status`); `OptedOut`/`Denied` consents set `do_not_contact` and `Granted` clears it; new outbound communications are rejected with `403` while `do_not_contact = 1`; `Sent`/`Delivered`/`Read` require the latest per-channel consent to be `Granted`; contact clocks (`last_outbound_at`/`last_inbound_at`/`last_contact_at`) are rebuilt from qualifying history on every communication create/edit/delete — drafts and failed records never move the SLA clock; stage changes stamp `stage_entered_at` (SLA first-response clock) and lead reassignment transfers open tasks/follow-ups/deals.
+**Phase 1 domain rules enforced in the API (not only in DDL):** `leads.status` must be an active `pipeline_stages.name` (renames migrate rows atomically); `OptedOut`/`Denied` consents set `do_not_contact` and a fresh `Granted` clears it; new outbound `Call`/`WhatsApp`/`SMS`/`Email` records (including drafts) are rejected with `403` while `do_not_contact = 1`; marking such an outbound record `Sent`/`Delivered`/`Read` requires the latest per-channel consent to be `Granted`; stage changes stamp `stage_entered_at` (SLA first-response clock); and lead reassignment transfers all tasks, follow-ups, deals, and installment plans.
 
 ### 4.6 Interface Design & Screenshots
 
@@ -789,20 +783,20 @@ Phase 1 deliberately built the safety rails — consent history, a hard DNC guar
 | Hook (already implemented) | Location | Consumed by |
 |---|---|---|
 | Consent gate + DNC block (`403` on new outbound records) | `create_communication`, `record_consent` | Phase 2 send gate |
-| Communication status machine (`Logged/Draft/Sent/Delivered/Read/Failed/Received`) | `communications` table + `_communication_values` | Phase 2 lifecycle |
+| Communication statuses (`Logged/Draft/Sent/Delivered/Read/Failed/Received`) | `communications` table + `_communication_values` | Phase 2 lifecycle (adding `Queued` needs a CHECK-constraint migration) |
 | Inbound records (`direction: Inbound`) | `communications` | Phases 3–4 (AI reads the thread) |
 | Stored rules `automation_rules` (trigger/condition/action JSON) + empty `automation_runs` | schema v2 | Phase 5 engine |
 | `executionEnabled: false` reporting | `serialize_automation_rule` | Phase 5 flag flip |
 | Deterministic notification/audit pattern | `create_notification`, `record_activity`, `sync_due_notifications` | all phases |
-| SLA clock fields (`stage_entered_at`, `last_outbound_at` — rebuilt from qualifying contact history by `sync_lead_contact_clocks`) | `leads` | Phase 5 no-response triggers |
+| SLA clock fields (`stage_entered_at`, `last_outbound_at`) | `leads` | Phase 5 no-response triggers |
 | Migration discipline | `ensure_column` + `schema_migrations` + `backend/test_migration.py` | every schema change |
 
 ### 5.1 Phase 2: Real WhatsApp/SMS/Email Sending (manual send first)
 
 - **Channel adapter layer** (`backend/channels/`): one adapter per provider (SMS/WhatsApp, email) behind a common `send(message) → provider_id` interface, plus a **mock adapter** so automated tests never require real credentials. Provider keys live only in environment variables.
-- **Send flow:** existing `Draft` records gain a "Send" action (`POST /api/communications/{id}/send`) that **re-checks the Phase 1 consent + DNC gates**, calls the adapter, stores `provider_message_id`, and moves status `Draft → Queued → Sent`, then `Delivered`/`Failed` via signature-verified provider webhooks.
+- **Send flow:** existing `Draft` records gain a "Send" action (`POST /api/communications/{id}/send`) that **re-checks the Phase 1 consent + DNC gates**, calls the adapter, stores `provider_message_id`, and moves status `Draft → Queued → Sent`, then `Delivered`/`Failed` via signature-verified provider webhooks. The current `communications.status` CHECK constraint does not include `Queued`, so Phase 2 must widen it explicitly.
 - **Opt-out processing:** inbound keyword handling (e.g. "STOP") records `OptedOut` consent and sets DNC through the existing `record_consent` logic.
-- **Integration:** additive columns on `communications` (`provider`, `provider_message_id`, `queued_at`) through the same atomic `SCHEMA_VERSION` migration path; the mock adapter keeps frontend dual-mode parity.
+- **Integration:** additive columns on `communications` (`provider`, `provider_message_id`, `queued_at`) plus a transactional table rebuild to widen the `status` CHECK constraint to include `Queued` (SQLite cannot `ALTER` a CHECK constraint, so `ensure_column` alone is insufficient) through the same atomic `SCHEMA_VERSION` migration path; the mock adapter keeps frontend dual-mode parity.
 
 ### 5.2 Phase 3: AI-Powered Reply Drafts
 
@@ -828,16 +822,16 @@ Executed **last**, after Phases 2–4 have proven channels, consent, and audit e
 
 | Phase | Expected schema change | Backend suite | Frontend suite | Key assertions |
 |---|---|---|---|---|
-| 2 — Sending | Additive `communications` columns (`provider`, `provider_message_id`, `queued_at`); `SCHEMA_VERSION 2 → 3` | `backend/test_phase2.py` | `tests/phase2-api.test.cjs` | DNC/consent re-check at the send site (`403`), `Draft → Queued → Sent` state machine, webhook signature rejection, STOP keyword → `OptedOut` + DNC, mock adapter used when no keys |
+| 2 — Sending | Additive `communications` columns (`provider`, `provider_message_id`, `queued_at`) + widen `status` CHECK to allow `Queued` (table rebuild); `SCHEMA_VERSION 2 → 3` | `backend/test_phase2.py` | `tests/phase2-api.test.cjs` | DNC/consent re-check at the send site (`403`), `Draft → Queued → Sent` state machine, webhook signature rejection, STOP keyword → `OptedOut` + DNC, mock adapter used when no keys |
 | 3 — AI replies | Optional `communications.suggested_by_ai` | `backend/test_phase3.py` | `tests/phase3-api.test.cjs` | Suggest-reply requires lead access, template fallback without an API key, audit activity written, **no status change** (AI never writes `Sent`) |
 | 4 — AI calling | Additive `communications.transcript`/`recording_url` **or** a `call_transcripts` table | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as a `communications` record on the timeline, transcript shape |
 | 5 — Automation | Expected none — `automation_runs` already exists; `executionEnabled` flips to the real per-rule flag | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, a rule **cannot** send to a DNC/non-consented lead, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
 
-Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (additive-only, atomic, retry-safe, concurrency-safe); (2) the existing 64 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
+Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 64 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
 
 ### 5.5 Cross-Phase Engineering Rules
 
-1. **Migration discipline preserved:** additive columns only, first `iso_datetime()` inside the transaction, `backend/test_migration.py` (atomicity/rollback/concurrency) must stay green for every schema change.
+1. **Migration discipline preserved:** additive columns preferred, first `iso_datetime()` inside the transaction, and any constraint-widening table rebuild (such as adding `Queued` to `communications.status`) runs transactionally under the same versioned path; `backend/test_migration.py` (atomicity/rollback/concurrency) must stay green for every schema change.
 2. **Dual-mode parity:** every new API method ships with its mock implementation so the app still runs fully keyless.
 3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (64 backend + 63 frontend tests today).
 4. **Docs with the phase:** `docs/API_CONTRACT.md` and `docs/DATABASE_DOCUMENTATION.md` are updated as part of each phase's definition of done.

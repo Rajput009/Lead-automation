@@ -77,7 +77,7 @@
     var consentRows = ['WhatsApp', 'SMS', 'Email', 'Call'].map(function (ch) {
       var c = latestByChannel[ch];
       var cls = !c ? 'pill-gray' : c.status === 'Granted' ? 'pill-green' : c.status === 'OptedOut' || c.status === 'Denied' ? 'pill-red' : 'pill-orange';
-      return '<div class="info-row"><span>' + U.esc(ch) + '</span><strong><span class="pill ' + cls + '">' + U.esc(c ? c.status : 'Unknown') + '</strong>' +
+      return '<div class="info-row"><span>' + U.esc(ch) + '</span><strong><span class="pill ' + cls + '">' + U.esc(c ? c.status : 'Unknown') + '</span>' +
         (c ? ' <small class="text-muted">' + U.esc(U.relativeTime(c.recordedAt)) + '</small>' : '') + '</strong></div>';
     }).join('');
     return '<section class="card-panel mb-16"><div class="section-heading"><div><h2 class="section-title">Contact preferences & consent</h2><p class="section-subtitle">How this lead wants to be reached — opt-out blocks outbound messages and drafts.</p></div>' +

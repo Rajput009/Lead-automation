@@ -777,11 +777,12 @@ def register_crm_routes(app) -> None:
             raise ApiError("Campaign not found.", 404)
         merged = {**serialize_campaign(existing), **data}
         name = clean_text(merged.get("name"), "Campaign name", required=True, max_length=120)
+        source = enum_value(merged.get("source", ""), "Source", SOURCES, default="") if merged.get("source") else ""
         status = enum_value(merged.get("status"), "Status", CAMPAIGN_STATUSES)
         notes = clean_text(merged.get("notes"), "Notes", max_length=2000)
         conn.execute(
-            "UPDATE campaigns SET name=?,status=?,notes=?,updated_at=? WHERE id=?",
-            (name, status, notes, iso_datetime(), campaign_id),
+            "UPDATE campaigns SET name=?,source=?,status=?,notes=?,updated_at=? WHERE id=?",
+            (name, source, status, notes, iso_datetime(), campaign_id),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()

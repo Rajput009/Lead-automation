@@ -330,8 +330,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_agent_due ON tasks(agent_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_lead ON tasks(lead_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_lead_tags_tag ON lead_tags(tag_id);
 CREATE INDEX IF NOT EXISTS idx_automation_runs_lead ON automation_runs(lead_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id);
-CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact);
 CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
 BEFORE DELETE ON leads
 WHEN EXISTS (SELECT 1 FROM installment_plans WHERE lead_id=OLD.id)
@@ -424,6 +422,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         ensure_column(conn, "leads", "last_inbound_at", "TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact)")
         # One-shot data migration flag: backfills below must run only when this
         # version is first applied so retries stay no-ops (migration atomicity tests).
         v2_first_apply = (

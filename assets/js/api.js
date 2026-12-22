@@ -469,6 +469,25 @@
       });
     },
 
+    restoreBackup: function (file) {
+      var session = EQ.storage.getSession(C.storageKeys.session, null);
+      var token = session && session.token;
+      var base = String(C.apiBaseUrl || '/api').replace(/\/$/, '');
+      var formData = new FormData();
+      formData.append('file', file);
+      return fetch(base + '/backup/restore', {
+        method: 'POST',
+        headers: token ? { Authorization: 'Bearer ' + token, 'X-EstateIQ-Token': token } : {},
+        body: formData,
+        credentials: 'include'
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) throw new Error(data.message || ('Restore failed (' + res.status + ').'));
+          return data;
+        });
+      });
+    },
+
     resetDemo: function () {
       return request('POST', '/demo/reset', {});
     }

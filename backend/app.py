@@ -1092,6 +1092,62 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         stamp = utc_now().strftime("%Y%m%d-%H%M%S")
         return send_file(db_path, as_attachment=True, download_name=f"estateiq-backup-{stamp}.sqlite3")
 
+    @app.post("/api/backup/restore")
+    @require_auth
+    def restore_database():
+        require_admin()
+        import tempfile
+
+        uploaded = request.files.get("file")
+        if uploaded is None:
+            raise ApiError("Upload a SQLite backup file in the 'file' field.", 400)
+        raw = uploaded.read()
+        if not raw or not raw.startswith(b"SQLite format 3\x00"):
+            raise ApiError("The uploaded file is not a valid SQLite database.", 400)
+        if len(raw) > 200 * 1024 * 1024:
+            raise ApiError("Backup file exceeds the 200 MB limit.", 413)
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as tmp:
+                tmp.write(raw)
+                tmp_path = tmp.name
+            src = sqlite3.connect(tmp_path)
+            try:
+                integrity = src.execute("PRAGMA integrity_check").fetchone()
+                if not integrity or integrity[0] != "ok":
+                    raise ApiError("Backup integrity check failed.", 400)
+                tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                required = {"users", "leads", "sessions"}
+                missing = sorted(required - tables)
+                if missing:
+                    raise ApiError(f"Backup is missing required tables: {', '.join(missing)}.", 400)
+
+                db_path = str(current_app.config["DATABASE"])
+                if db_path == ":memory:":
+                    dst = get_db()
+                    src.backup(dst)
+                    dst.commit()
+                else:
+                    close_db()
+                    dst = sqlite3.connect(db_path, timeout=30)
+                    try:
+                        src.backup(dst)
+                        dst.commit()
+                    finally:
+                        dst.close()
+            finally:
+                src.close()
+        except sqlite3.DatabaseError as exc:
+            raise ApiError(f"Invalid SQLite backup: {exc}", 400) from None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        return jsonify({"success": True, "message": "Database backup restored."})
+
     @app.get("/api/users")
     @require_auth
     def users():

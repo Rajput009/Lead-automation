@@ -5,6 +5,7 @@
   var id = U.param('id');
   var existing = null;
   var agents = [];
+  var campaigns = [];
   var previewRequest = 0;
 
   function options(items, selected, placeholder) {
@@ -28,6 +29,7 @@
       '<div class="col-md-6"><label class="form-label" for="leadEmail">Email address</label><input class="form-control" id="leadEmail" name="email" type="email" placeholder="name@example.com" value="' + inputValue(l.email) + '"></div>' +
       '<div class="col-md-6"><label class="form-label" for="leadSource">Lead source <span class="required-star">*</span></label><select class="form-select" id="leadSource" name="source" required>' + options(EQ.CONFIG.options.sources, l.source, 'Select a source') + '</select></div>' +
       (isAdmin ? '<div class="col-md-6"><label class="form-label" for="leadAgent">Assigned agent</label><select class="form-select" id="leadAgent" name="agentId">' + agents.map(function (a) { return '<option value="' + U.esc(a.id) + '"' + ((l.agentId || agents[0].id) === a.id ? ' selected' : '') + '>' + U.esc(a.name) + '</option>'; }).join('') + '</select></div>' : '<input type="hidden" name="agentId" value="' + U.esc(user.id) + '">') +
+      '<div class="col-md-6"><label class="form-label" for="leadCampaign">Campaign</label><select class="form-select" id="leadCampaign" name="campaignId"><option value="">No campaign</option>' + campaigns.map(function (c) { return '<option value="' + U.esc(c.id) + '"' + (l.campaignId === c.id ? ' selected' : '') + '>' + U.esc(c.name) + (c.status && c.status !== 'Active' ? ' (' + U.esc(c.status) + ')' : '') + '</option>'; }).join('') + '</select></div>' +
       '</div></section>' +
       '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Property preferences</h2><p class="section-subtitle">Understand what the client is looking for.</p></div><span class="pill pill-purple">' + EQ.icon('house-door-fill') + 'Property interest</span></div><div class="row g-3">' +
       '<div class="col-md-6"><label class="form-label" for="propertyType">Property type <span class="required-star">*</span></label><select class="form-select" id="propertyType" name="propertyType" required>' + options(EQ.CONFIG.options.propertyTypes, l.propertyType, 'Select a property type') + '</select></div>' +
@@ -105,6 +107,7 @@
       status: field('status') || 'New', notes: field('notes'), requiredSize: field('requiredSize') || null,
       requiredBedrooms: field('requiredBedrooms') || null, financingReadiness: field('financingReadiness') || 'Unknown',
       preferredContactTime: field('preferredContactTime'), outcome: field('outcome'),
+      campaignId: field('campaignId') || null,
       lostReason: field('status') === 'Closed Lost' ? field('lostReason') : ''
     };
     if (user.role === 'admin') payload.agentId = field('agentId');
@@ -136,13 +139,18 @@
   }
 
   EQ.app.ready.then(function () {
-    return Promise.all([id ? EQ.api.getLead(id) : Promise.resolve(null), EQ.api.getUsers()]);
+    return Promise.all([
+      id ? EQ.api.getLead(id) : Promise.resolve(null),
+      EQ.api.getUsers(),
+      EQ.api.getCampaigns({}).catch(function () { return []; })
+    ]);
   }).then(function (result) {
     existing = result[0];
     if (id && !existing) throw new Error('This lead could not be found.');
     if (id && user.role !== 'admin' && existing.agentId !== user.id) throw new Error('You can only edit leads assigned to your account.');
     agents = result[1].filter(function (u) { return u.role === 'agent' && u.active !== false; });
     if (!agents.length) agents = [{ id: user.id, name: user.name }];
+    campaigns = Array.isArray(result[2]) ? result[2] : (result[2] && result[2].items) || [];
     render();
   }).catch(function (err) {
     host.innerHTML = '<div class="card-panel">' + U.emptyState({ icon: 'exclamation-triangle-fill', title: 'Lead form could not load', text: err.message }) + '<div class="text-center"><a class="btn btn-light btn-sm" href="leads.html">Back to leads</a></div></div>';

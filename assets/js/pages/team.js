@@ -17,7 +17,7 @@
   }
   function render() {
     EQ.app.setHeading('Team management', 'Admins, agents, roles and access.', 'Team');
-    EQ.app.setActions('<button class="btn btn-outline-primary" type="button" id="backupButton">' + EQ.icon('download') + 'Download backup</button><button class="btn btn-primary" type="button" id="addMember">' + EQ.icon('person-plus-fill') + 'Add team member</button>');
+    EQ.app.setActions('<button class="btn btn-outline-primary" type="button" id="backupButton">' + EQ.icon('download') + 'Download backup</button><button class="btn btn-outline-secondary" type="button" id="restoreButton">' + EQ.icon('upload') + 'Restore backup</button><button class="btn btn-primary" type="button" id="addMember">' + EQ.icon('person-plus-fill') + 'Add team member</button>');
     var backup = document.getElementById('backupButton');
     if (backup) backup.addEventListener('click', function () {
       var btn = this;
@@ -38,6 +38,34 @@
         U.toast(err.message || 'Backup failed.', 'danger');
       });
     });
+    var restore = document.getElementById('restoreButton');
+    if (restore) {
+      var restoreInput = document.getElementById('restoreBackupInput');
+      if (!restoreInput) {
+        restoreInput = document.createElement('input');
+        restoreInput.id = 'restoreBackupInput';
+        restoreInput.type = 'file';
+        restoreInput.accept = '.sqlite3,.sqlite,.db';
+        restoreInput.style.display = 'none';
+        document.body.appendChild(restoreInput);
+      }
+      restore.addEventListener('click', function () { restoreInput.click(); });
+      restoreInput.onchange = function () {
+        var file = restoreInput.files && restoreInput.files[0];
+        restoreInput.value = '';
+        if (!file) return;
+        if (!window.confirm('Restore "' + file.name + '"? This replaces the current database with the backup.')) return;
+        U.setLoading(restore, true, 'Restoring...');
+        EQ.api.restoreBackup(file).then(function () {
+          U.setLoading(restore, false);
+          U.toast('Backup restored. Reloading...', 'success');
+          setTimeout(function () { window.location.reload(); }, 900);
+        }).catch(function (err) {
+          U.setLoading(restore, false);
+          U.toast(err.message || 'Restore failed.', 'danger');
+        });
+      };
+    }
     host.innerHTML = (editing ? form(editing === true ? {} : editing) : '') + '<section class="card-panel table-card"><div class="table-responsive"><table class="table data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Contact</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + members.map(function (m) {
       return '<tr><td><strong>' + U.esc(m.name) + '</strong><small class="d-block text-muted">' + U.esc(m.title || '') + '</small></td><td>' + U.esc(m.email) + '</td><td>' + (m.role === 'admin' ? 'Administrator' : 'Sales agent') + '</td><td>' + U.esc(m.phone || '') + '</td><td><span class="pill ' + (m.active === false ? 'pill-gray' : 'pill-green') + '">' + (m.active === false ? 'Inactive' : 'Active') + '</span></td><td><div class="d-flex gap-1"><button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(m.id) + '">Edit</button><button class="btn btn-light btn-sm" type="button" data-toggle="' + U.esc(m.id) + '" data-active="' + (m.active === false ? 'true' : 'false') + '">' + (m.active === false ? 'Activate' : 'Deactivate') + '</button></div></td></tr>';
     }).join('') + '</tbody></table></div></section>';

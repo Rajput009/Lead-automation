@@ -18,7 +18,7 @@ const PUBLIC_ROOTS = ['assets', 'pages'].map((name) => fs.realpathSync(path.join
 const PUBLIC_ROOT_FILES = new Set(['index.html', 'login.html', 'register.html', 'forgot.html', 'public-inquiry.html'].map((name) => path.join(REAL_ROOT, name)));
 const PORT = Number(process.env.PORT || 8000);
 const HOST = process.env.HOST || '0.0.0.0';
-const API_TARGET = (process.env.ESTATEIQ_API_TARGET || '').replace(/\/$/, '');
+const API_TARGET = (process.env.ESTATEIQ_API_TARGET ?? 'http://127.0.0.1:5000').replace(/\/$/, '');
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',

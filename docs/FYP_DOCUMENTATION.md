@@ -92,7 +92,7 @@ The implemented scope covers the end-to-end real-estate lead-handling lifecycle 
    - Explicitly separates `matchScore` (property suitability) from AI conversion `score` (buying propensity). Saves snapshots in `property_matches`.
 6. **Follow-Up Management**
    - Schedule calls, WhatsApp, email, meetings, and site visits; view **Today**, **Overdue**, **Upcoming**, **Completed**, and **All** buckets.
-   - Completing a follow-up records `customerResponse` (e.g., `Interested`, `Not Interested`, `Pending Response`, `Site Visit Scheduled`, `No Match`, `Property Unavailable`, `Information Only`), updates lead disposition, refreshes recency/follow-up counts, and refreshes the AI conversion score.
+   - Completing a follow-up records `customerResponse` (`Interested`, `Not Interested`, `Pending Response`, `Requested Alternatives`, `Requested Callback`, `Site Visit Scheduled`, `No Match`, `Property Unavailable`, `Information Only`), updates lead disposition, refreshes recency/follow-up counts, and refreshes the AI conversion score.
 7. **Deal / Booking Management**
    - One active Booking per lead linked to an available property with `agreedPrice`, `bookingAmount`, and notes (`Negotiation`, `Booking`, `Closed Won`, `Closed Lost`).
    - Transactional synchronization: creating a Booking advances the lead to the pipeline stage mapped from the Deal stage (exact active stage name; otherwise the active won/lost-marked stage for `Closed Won`/`Closed Lost`; if nothing matches, the lead's stage is left untouched) and sets property to `Reserved`; `Closed Won` marks property `Sold`; `Closed Lost` releases property when no other active deal remains.
@@ -148,7 +148,7 @@ The purpose of EstateIQ is to reduce manual effort in real-estate lead handling 
 
 | Technology | Version / Source | Purpose |
 |---|---|---|
-| HTML5 & Vanilla JavaScript (classic scripts / IIFE modules) | Native (`pages/*.html`, `assets/js/*.js`) | Interactive multi-page CRM UI and live/mock API adapter |
+| HTML5 & Vanilla JavaScript (classic scripts / IIFE modules) | Native (`pages/*.html`, `assets/js/*.js`) | Interactive multi-page CRM UI and live-only API adapter (backend-backed) |
 | Bootstrap 5 | Bundled (`assets/vendor/bootstrap/`) | Responsive layout grid, forms, modals, tables, and navigation |
 | Custom CSS | `assets/css/app.css` | Theme variables, visual hierarchy, cards, and mobile polish |
 | Chart.js | Bundled (`assets/vendor/chartjs/chart.umd.js`) | Analytics charts (trends, funnel, temperature, feature importance) |
@@ -172,7 +172,7 @@ The purpose of EstateIQ is to reduce manual effort in real-estate lead handling 
 | Tool | Purpose |
 |---|---|
 | Visual Studio Code | Code editing and debugging |
-| `node --test` | Frontend/mock API, CSV import/export, auth UI, pagination, and proxy tests |
+| `node --test` | Frontend UI, CSV import/export, auth UI, pagination, and proxy tests |
 | Python `unittest` | Backend API, authorization, migration, idempotency, and regression tests |
 | Postman / `curl` | Manual REST API verification |
 
@@ -449,10 +449,10 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 4. Property inventory, transparent matching, and Deal/Booking synchronization.
 5. Follow-up completion lifecycle, notifications, installment schedules, and idempotent payments.
 6. Dashboards, analytics, CSV exports, backup endpoint, and regression tests.
-7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 65 backend (6 suites) + 63 frontend (8 suites) tests green.**
+7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 65 backend (6 suites) + 10 frontend (6 suites) tests green.**
 
 **Automated Test Suites:**
-- Frontend / proxy / mock API: `npm test` (`node --test tests/*.test.cjs` — 8 suites: auth UI, CSV export, CSV import, dev-server proxy, mock API, pagination, payments form, **Phase 1 mock-API parity** — 63 tests).
+- Frontend / proxy / UI: `npm test` (`node --test tests/*.test.cjs` — 6 suites: auth UI, CSV export, CSV import, dev-server proxy, pagination, payments form — 10 tests).
 - Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 65 tests, including 3 migration-atomicity tests that constrain every schema change).
 
 ---
@@ -729,7 +729,7 @@ classDiagram
     note for RedactingWSGIRequestHandler "passed to app.run as request_handler so query-string credentials never reach the local request logs"
 ```
 
-*Figure 4.8: Class Diagram of the implemented classes — `ApiError` (`backend/app.py` line 119), `RedactingWSGIRequestHandler` (`backend/app.py` line 1912), and `ModelUnavailableError` (`backend/scoring.py` line 25), with their inheritance and Flask wiring (`errorhandler` registrations at lines 1047/1043, `request_handler=` at line 1940). The frontend defines no classes.*
+*Figure 4.8: Class Diagram of the implemented classes — `ApiError` (`backend/app.py` line 119), `RedactingWSGIRequestHandler` (`backend/app.py` line 1968), and `ModelUnavailableError` (`backend/scoring.py` line 25), with their inheritance and Flask wiring (`errorhandler` registrations at lines 1047/1043, `request_handler=` at line 1996). The frontend defines no classes.*
 
 ### 4.5 System Modules & Code Structure
 
@@ -743,7 +743,7 @@ classDiagram
 | Route Modules | `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/public_routes.py`, `backend/team_routes.py` | Auth/sessions/rate limits, plans/payments, **Phase 1 CRM (pipeline/tasks/communications/consents/tags/campaigns/automation/SLA)**, properties/matching/deals, public inquiries, and admin team endpoints |
 | Domain Services | `backend/scoring.py`, `backend/matching.py`, `backend/seed.py` | ML inference wrapper, transparent property matcher, synthetic data seeder |
 | ML Pipeline | `ml/generate_synthetic.py`, `ml/pipeline.py`, `ml/train.py`, `ml/artifacts/` | Reproducible synthetic CSV generation, preprocessing, CV selection, and exported model artifacts |
-| Automated Tests | `backend/test_*.py` (6 suites, 65 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
+| Automated Tests | `backend/test_*.py` (6 suites, 65 tests), `tests/*.test.cjs` (6 suites, 10 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, UI/proxy/CSV/pagination regression |
 
 ### 4.6 Database Design (26 Implemented SQLite Tables)
 
@@ -838,7 +838,7 @@ Phase 1 deliberately built the safety rails — consent history, a hard DNC guar
 - **Channel adapter layer** (`backend/channels/`): one adapter per provider (SMS/WhatsApp, email) behind a common `send(message) → provider_id` interface, plus a **mock adapter** so automated tests never require real credentials. Provider keys live only in environment variables.
 - **Send flow:** existing `Draft` records gain a "Send" action (`POST /api/communications/{id}/send`) that **re-checks the Phase 1 consent + DNC gates**, calls the adapter, stores `provider_message_id`, and moves status `Draft → Queued → Sent`, then `Delivered`/`Failed` via signature-verified provider webhooks. The current `communications.status` CHECK constraint does not include `Queued`, so Phase 2 must widen it explicitly.
 - **Opt-out processing:** inbound keyword handling (e.g. "STOP") records `OptedOut` consent and sets DNC through the existing `record_consent` logic.
-- **Integration:** additive columns on `communications` (`provider`, `provider_message_id`, `queued_at`) plus a transactional table rebuild to widen the `status` CHECK constraint to include `Queued` (SQLite cannot `ALTER` a CHECK constraint, so `ensure_column` alone is insufficient) through the same atomic `SCHEMA_VERSION` migration path; the mock adapter keeps frontend dual-mode parity.
+- **Integration:** additive columns on `communications` (`provider`, `provider_message_id`, `queued_at`) plus a transactional table rebuild to widen the `status` CHECK constraint to include `Queued` (SQLite cannot `ALTER` a CHECK constraint, so `ensure_column` alone is insufficient) through the same atomic `SCHEMA_VERSION` migration path; the channel mock adapter keeps automated tests and demos credential-free.
 
 ### 5.2 Phase 3: AI-Powered Reply Drafts
 
@@ -869,13 +869,13 @@ Executed **last**, after Phases 2–4 have proven channels, consent, and audit e
 | 4 — AI calling | Additive `communications.transcript`/`recording_url` **or** a `call_transcripts` table | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as a `communications` record on the timeline, transcript shape |
 | 5 — Automation | Expected none — `automation_runs` already exists; `executionEnabled` flips to the real per-rule flag | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, a rule **cannot** send to a DNC/non-consented lead, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
 
-Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 65 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
+Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 65 backend + 10 frontend tests stay green; (3) demo continuity — the seeded keyless demo keeps working (the frontend is a live-only API adapter backed by the Flask backend; there is no browser mock database).
 
 ### 5.5 Cross-Phase Engineering Rules
 
 1. **Migration discipline preserved:** additive columns preferred, first `iso_datetime()` inside the transaction, and any constraint-widening table rebuild (such as adding `Queued` to `communications.status`) runs transactionally under the same versioned path; `backend/test_migration.py` (atomicity/rollback/concurrency) must stay green for every schema change.
-2. **Dual-mode parity:** every new API method ships with its mock implementation so the app still runs fully keyless.
-3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (65 backend + 63 frontend tests today).
+2. **Mock adapters at the integration boundary:** every external provider (messaging, voice, LLM) ships with a mock implementation so automated tests and the demo never require real credentials.
+3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (65 backend + 10 frontend tests today).
 4. **Docs with the phase:** `docs/API_CONTRACT.md` and `docs/DATABASE_DOCUMENTATION.md` are updated as part of each phase's definition of done.
 5. **Roles unchanged:** Admin + Agent only; no new heavyweight infrastructure — provider/LLM integrations are optional env-configured adapters with mock fallbacks.
 

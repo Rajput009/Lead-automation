@@ -449,11 +449,11 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 4. Property inventory, transparent matching, and Deal/Booking synchronization.
 5. Follow-up completion lifecycle, notifications, installment schedules, and idempotent payments.
 6. Dashboards, analytics, CSV exports, backup endpoint, and regression tests.
-7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 64 backend (6 suites) + 63 frontend (8 suites) tests green.**
+7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 65 backend (6 suites) + 63 frontend (8 suites) tests green.**
 
 **Automated Test Suites:**
 - Frontend / proxy / mock API: `npm test` (`node --test tests/*.test.cjs` — 8 suites: auth UI, CSV export, CSV import, dev-server proxy, mock API, pagination, payments form, **Phase 1 mock-API parity** — 63 tests).
-- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 64 tests, including 3 migration-atomicity tests that constrain every schema change).
+- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 65 tests, including 3 migration-atomicity tests that constrain every schema change).
 
 ---
 
@@ -743,7 +743,7 @@ classDiagram
 | Route Modules | `backend/property_routes.py`, `backend/public_routes.py`, `backend/team_routes.py` | Properties/matching/deals, public inquiries, and admin team endpoints |
 | Domain Services | `backend/scoring.py`, `backend/matching.py`, `backend/seed.py` | ML inference wrapper, transparent property matcher, synthetic data seeder |
 | ML Pipeline | `ml/generate_synthetic.py`, `ml/pipeline.py`, `ml/train.py`, `ml/artifacts/` | Reproducible synthetic CSV generation, preprocessing, CV selection, and exported model artifacts |
-| Automated Tests | `backend/test_*.py` (6 suites, 64 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
+| Automated Tests | `backend/test_*.py` (6 suites, 65 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
 
 ### 4.6 Database Design (26 Implemented SQLite Tables)
 
@@ -869,13 +869,13 @@ Executed **last**, after Phases 2–4 have proven channels, consent, and audit e
 | 4 — AI calling | Additive `communications.transcript`/`recording_url` **or** a `call_transcripts` table | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as a `communications` record on the timeline, transcript shape |
 | 5 — Automation | Expected none — `automation_runs` already exists; `executionEnabled` flips to the real per-rule flag | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, a rule **cannot** send to a DNC/non-consented lead, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
 
-Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 64 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
+Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 65 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
 
 ### 5.5 Cross-Phase Engineering Rules
 
 1. **Migration discipline preserved:** additive columns preferred, first `iso_datetime()` inside the transaction, and any constraint-widening table rebuild (such as adding `Queued` to `communications.status`) runs transactionally under the same versioned path; `backend/test_migration.py` (atomicity/rollback/concurrency) must stay green for every schema change.
 2. **Dual-mode parity:** every new API method ships with its mock implementation so the app still runs fully keyless.
-3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (64 backend + 63 frontend tests today).
+3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (65 backend + 63 frontend tests today).
 4. **Docs with the phase:** `docs/API_CONTRACT.md` and `docs/DATABASE_DOCUMENTATION.md` are updated as part of each phase's definition of done.
 5. **Roles unchanged:** Admin + Agent only; no new heavyweight infrastructure — provider/LLM integrations are optional env-configured adapters with mock fallbacks.
 

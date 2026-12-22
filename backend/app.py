@@ -3682,6 +3682,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             for table in (
                 "notifications", "activities", "payment_idempotency", "payments", "installments",
                 "installment_plans", "followups", "deals", "leads", "property_matches",
+                # campaigns is seeded with fixed ids and is not cascaded from leads
+                # (leads.campaign_id is SET NULL), so it must be cleared explicitly.
+                "campaigns",
             ):
                 conn.execute(f"DELETE FROM {table}")
             seed_demo_data(

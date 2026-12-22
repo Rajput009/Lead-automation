@@ -300,6 +300,22 @@ class ReportedBugRegressionTests(unittest.TestCase):
         self.assertEqual(agent_after["followupCounts"]["today"], agent_before["followupCounts"]["today"] + 1)
         self.assertEqual(agent_after["followupCounts"]["overdue"], agent_before["followupCounts"]["overdue"] + 1)
 
+    def test_demo_reset_reseeds_campaigns_without_integrity_conflict(self) -> None:
+        # Phase 1 seeds campaigns with fixed ids; the reset must clear that
+        # table too (it neither cascades from leads nor is deleted otherwise).
+        app = self.make_app(DEMO_RESET_ENABLED=True)
+        client = app.test_client()
+        headers = self.auth(client)
+        reset = client.post("/api/demo/reset", headers=headers, json={})
+        self.assertEqual(reset.status_code, 200, reset.get_data(as_text=True))
+        leads = client.get("/api/leads", headers=headers).get_json()
+        self.assertEqual(len(leads), 60, "reset must restore the seeded lead set")
+        campaigns = client.get("/api/campaigns", headers=headers).get_json()
+        campaign_count = len(campaigns) if isinstance(campaigns, list) else len(campaigns["items"])
+        self.assertGreaterEqual(campaign_count, 1, "seeded campaign must exist after reset")
+        # Users survive the reset (seed_users=False), so auth still works.
+        self.auth(client)
+
 
 class MatchingRoundingRegressionTests(unittest.TestCase):
     def test_half_scores_round_half_up_like_mock_mode(self) -> None:

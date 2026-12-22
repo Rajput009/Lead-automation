@@ -181,6 +181,17 @@ ESTATEIQ_DEMO_RESET=1 python3 -m backend.app
 
 Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enable this switch in a deployed environment. To reset manually, stop Flask and remove `backend/instance/estateiq.sqlite3` (and its `-wal`/`-shm` files, if present); the next startup will recreate it.
 
+## Roadmap — Phases 2–5
+
+Phase 1 (CRM foundation — configurable pipeline, communications timeline, consent/DNC, tasks, tags, campaigns, stored automation rules, SLA) is **complete**. The remaining phases are planned in **[`docs/ROADMAP.md`](docs/ROADMAP.md)** (operational plan: integration points, schema changes, tests per phase) and summarized in [`docs/FYP_DOCUMENTATION.md`](docs/FYP_DOCUMENTATION.md) Chapter 5:
+
+1. **Phase 2 — Real WhatsApp/SMS/email sending** (manual send first; provider adapters; consent/DNC gates become the send gate; webhooks for delivery status; STOP-keyword opt-out).
+2. **Phase 3 — AI reply drafts** (suggest-reply endpoint; always a `Draft`; human approves and sends; never auto-sent).
+3. **Phase 4 — AI calling** (click-to-call first, then AI voice with transcripts; logged on the existing timeline).
+4. **Phase 5 — automation rule execution** (event-driven engine on existing hooks; actions reuse Phase 1 primitives; every run audited in `automation_runs`; dry-run + kill-switch).
+
+Nothing in Phases 2–5 reworks the Phase 1 foundation — consent, DNC, audit, and migration discipline carry through unchanged.
+
 ## Tests
 
 ```bash

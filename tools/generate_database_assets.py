@@ -106,7 +106,7 @@ def relation(ax, points, label, *, color=TEAL, linestyle="-", label_at=None, fon
 
 def draw_crm():
     fig, ax = setup((17.5, 11.4), "EstateIQ | CRM, identity & property entity–relationship diagram",
-                    "Updated for all 10 CRM/identity/property tables in backend/app.py (plus 5 finance tables and schema_migrations).",
+                    "Identity, lead, property & audit tables (11 shown) — the 10 Phase 1 CRM tables live in estateiq_erd_phase1.png.",
                     ylim=10.9, title_y=10.52, sub_y=10.10)
     ax.set_xlim(0, 17.5)
     users = table(ax, 0.55, 6.55, 3.35, "users", [
@@ -141,7 +141,7 @@ def draw_crm():
         ("FK", "lead_id", "→ leads"),
         ("FK", "agent_id", "→ users"),
         ("", "type / due_at", "reminder"),
-        ("", "status", "Pending / Done"),
+        ("", "status", "Pending / Completed"),
         ("", "customer_response", "structured"),
     ], subtitle="reminders & outcomes", row_h=0.30)
     properties = table(ax, 13.30, 3.25, 3.80, "properties", [
@@ -201,9 +201,122 @@ def draw_crm():
 
     ax.text(5.20, 0.72, "PK  Primary key    FK  Foreign key    UQ  Unique    Solid = core link    Dashed = assignment / notification link",
             fontsize=8.0, color=MUTED, ha="left", va="center", fontfamily="DejaVu Sans")
-    ax.text(5.20, 0.36, "Also in SQLite: schema_migrations (version tracking) + 5 finance tables shown in estateiq_erd_finance.png (16 tables total).",
+    ax.text(5.20, 0.36, "Also in SQLite: 4 finance tables (estateiq_erd_finance.png) + 10 Phase 1 CRM tables (estateiq_erd_phase1.png) + schema_migrations — 26 tables total.",
             fontsize=7.6, color=MUTED, ha="left", va="center", fontfamily="DejaVu Sans")
     fig.savefig(f"{OUT}/estateiq_erd_crm.png", dpi=220, bbox_inches="tight", facecolor=WHITE)
+    plt.close(fig)
+
+
+def draw_phase1():
+    """The 10 Phase 1 CRM tables (tasks, communications, contact_consents, tags,
+    lead_tags, campaigns, automation_rules, automation_runs, pipeline_stages,
+    sla_policies) with their real foreign keys from backend/app.py."""
+    fig, ax = setup((16.5, 12.4), "EstateIQ | Phase 1 CRM entity–relationship diagram",
+                    "The 10 Phase 1 tables: pipeline_stages, contact_consents, communications, tasks, tags, lead_tags, campaigns, automation_rules, automation_runs, sla_policies.",
+                    ylim=11.9, title_y=11.52, sub_y=11.14)
+    ax.set_xlim(0, 16.5)
+
+    # Row A — y = 7.95
+    stages = table(ax, 0.5, 7.95, 3.9, "pipeline_stages", [
+        ("PK", "id", "TEXT"),
+        ("UQ", "name", "NOCASE"),
+        ("", "position", "INTEGER"),
+        ("", "color", "TEXT"),
+        ("", "is_won / is_lost / is_active", "0 / 1"),
+    ], subtitle="8 seeded; renames migrate leads", row_h=0.29)
+    leads = table(ax, 5.4, 7.95, 3.9, "leads", [
+        ("PK", "id", "TEXT"),
+        ("FK", "agent_id", "→ users"),
+        ("FK", "campaign_id", "→ campaigns (SET NULL)"),
+        ("", "status / outcome", "pipeline"),
+        ("", "score", "0–100"),
+    ], subtitle="core row — full detail in CRM ERD", row_h=0.29)
+    campaigns = table(ax, 10.6, 7.95, 4.7, "campaigns", [
+        ("PK", "id", "TEXT"),
+        ("", "name", "no UNIQUE"),
+        ("", "status", "Active/Paused/Completed"),
+        ("FK", "created_by", "nullable → users"),
+    ], subtitle="attribution target", header_color=TEAL_DARK, row_h=0.30)
+
+    # Row B — y = 5.25
+    sla = table(ax, 0.5, 5.25, 3.9, "sla_policies", [
+        ("PK", "id", "TEXT"),
+        ("UQ", "name", "NOCASE"),
+        ("", "first_response_hours", "> 0"),
+        ("", "followup_overdue_hours", "> 0"),
+        ("", "escalate / is_active", "0 / 1"),
+    ], subtitle="no FK; oldest active drives SLA", header_color=TEAL_DARK, row_h=0.28)
+    comms = table(ax, 5.4, 5.25, 4.4, "communications", [
+        ("PK", "id", "TEXT"),
+        ("FK", "lead_id", "→ leads"),
+        ("FK", "agent_id", "nullable → users"),
+        ("", "channel / direction", "Call… / Outbound…"),
+        ("", "status", "Logged…Received"),
+    ], subtitle="timeline rows; never auto-sent", row_h=0.28)
+    rules = table(ax, 10.6, 5.25, 4.7, "automation_rules", [
+        ("PK", "id", "TEXT"),
+        ("", "trigger_type", "enum"),
+        ("", "condition / action", "JSON"),
+        ("", "is_active", "0 / 1"),
+        ("FK", "created_by", "nullable → users"),
+    ], subtitle="stored; never executed", row_h=0.28)
+
+    # Row C — y = 2.30
+    tasks = table(ax, 0.5, 2.30, 3.9, "tasks", [
+        ("PK", "id", "TEXT"),
+        ("FK", "lead_id", "→ leads"),
+        ("FK", "agent_id", "→ users"),
+        ("", "priority", "Low…Urgent"),
+        ("", "status", "Pending…Cancelled"),
+        ("", "due_at", "ISO 8601"),
+    ], subtitle="separate from follow-ups", row_h=0.27)
+    consents = table(ax, 5.4, 2.30, 4.4, "contact_consents", [
+        ("PK", "id", "TEXT"),
+        ("FK", "lead_id", "→ leads"),
+        ("FK", "recorded_by", "nullable → users"),
+        ("", "channel", "WhatsApp/SMS/Email/Call"),
+        ("", "status", "Granted/Denied/OptedOut/Unknown"),
+    ], subtitle="per-channel consent history", row_h=0.28)
+    runs = table(ax, 10.6, 2.30, 4.7, "automation_runs", [
+        ("PK", "id", "TEXT"),
+        ("FK", "rule_id", "SET NULL → automation_rules"),
+        ("FK", "lead_id", "CASCADE → leads"),
+        ("", "status", "Queued…Failed"),
+    ], subtitle="audit log; ships empty", row_h=0.30)
+
+    # Row D — y = 0.15
+    tags = table(ax, 0.5, 0.15, 3.4, "tags", [
+        ("PK", "id", "TEXT"),
+        ("UQ", "name", "NOCASE"),
+        ("", "color", "TEXT"),
+        ("FK", "created_by", "nullable → users"),
+    ], header_color=TEAL_DARK, row_h=0.26)
+    lead_tags = table(ax, 4.5, 0.15, 3.6, "lead_tags", [
+        ("PK", "lead_id", "→ leads"),
+        ("PK", "tag_id", "→ tags"),
+        ("", "created_at", "ISO 8601"),
+    ], subtitle="UNIQUE(lead_id, tag_id)", header_color=TEAL_DARK, row_h=0.26)
+
+    # Relationships — solid = real FK, dashed = no-FK / attribution / assignment link
+    relation(ax, [(4.4, 9.24), (5.4, 9.24)], "1 : 0..N", color=BLUE, linestyle="--",
+             label_at=(4.9, 9.50), fontsize=6.9)  # pipeline_stages → leads (name lookup, no FK)
+    relation(ax, [(9.3, 9.24), (10.6, 9.24)], "1 : 0..N", color=BLUE, linestyle="--",
+             label_at=(9.95, 9.50), fontsize=6.9)  # leads → campaigns (attribution)
+    relation(ax, [(7.6, 7.95), (7.6, 7.78)], "1 : 0..N", label_at=(8.7, 7.87), fontsize=6.3)  # leads → communications
+    relation(ax, [(5.4, 8.40), (4.85, 8.40), (4.85, 3.68), (4.4, 3.68)], "1 : 0..N",
+             label_at=(4.85, 6.90), fontsize=6.3)  # leads → tasks (left corridor)
+    relation(ax, [(9.3, 8.60), (9.95, 8.60), (9.95, 3.60), (9.8, 3.60)], "1 : 0..N",
+             label_at=(9.95, 6.30), fontsize=6.3)  # leads → contact_consents (right corridor)
+    relation(ax, [(9.3, 8.90), (10.25, 8.90), (10.25, 3.47), (10.6, 3.47)], "1 : 0..N",
+             color=BLUE, linestyle="--", label_at=(10.25, 7.00), fontsize=6.3)  # leads → automation_runs
+    relation(ax, [(12.95, 5.25), (12.95, 4.63)], "1 : 0..N", label_at=(12.95, 4.94), fontsize=6.3)  # rules → runs
+    relation(ax, [(5.4, 8.70), (4.62, 8.70), (4.62, 2.15), (6.9, 2.15), (6.9, 2.06)], "1 : 0..N",
+             label_at=(4.62, 5.60), fontsize=6.2)  # leads → lead_tags (left corridor, under tasks)
+    relation(ax, [(3.9, 1.10), (4.5, 1.10)], "1 : 0..N", label_at=(4.2, 1.38), fontsize=6.2)  # tags → lead_tags
+
+    ax.text(0.5, 10.80, "10 Phase 1 + 11 CRM/identity/property (estateiq_erd_crm.png) + 4 finance (estateiq_erd_finance.png) + schema_migrations = 26 tables in backend/app.py.",
+            fontsize=8.0, color=MUTED, ha="left", va="center", fontfamily="DejaVu Sans")
+    fig.savefig(f"{OUT}/estateiq_erd_phase1.png", dpi=220, bbox_inches="tight", facecolor=WHITE)
     plt.close(fig)
 
 
@@ -339,6 +452,7 @@ if __name__ == "__main__":
     import os
     os.makedirs(OUT, exist_ok=True)
     draw_crm()
+    draw_phase1()
     draw_finance()
     draw_workflow()
     print(f"Wrote figures to {OUT}")

@@ -10,7 +10,7 @@
   var EQ = (window.EQ = window.EQ || {});
   var C = EQ.CONFIG;
   var DAY = 86400000;
-  var DB_VERSION = 2;
+  var DB_VERSION = 3;
 
   /* ---------- reference data ---------- */
 
@@ -64,6 +64,38 @@
     'New': [0, 1], 'Contacted': [1, 2], 'Qualified': [2, 3], 'Site Visit': [3, 4],
     'Negotiation': [4, 5], 'Booking': [5, 5], 'Closed Won': [5, 5], 'Closed Lost': [1, 3]
   };
+
+  /* Phase 1 CRM reference data (mirrors backend seeds). */
+  var PIPELINE_STAGES = [
+    { name: 'New', position: 1, color: '#4d8de8', isWon: false, isLost: false },
+    { name: 'Contacted', position: 2, color: '#36a4cc', isWon: false, isLost: false },
+    { name: 'Qualified', position: 3, color: '#8168df', isWon: false, isLost: false },
+    { name: 'Site Visit', position: 4, color: '#dd79a8', isWon: false, isLost: false },
+    { name: 'Negotiation', position: 5, color: '#eaa149', isWon: false, isLost: false },
+    { name: 'Booking', position: 6, color: '#4386e8', isWon: false, isLost: false },
+    { name: 'Closed Won', position: 7, color: '#27a77d', isWon: true, isLost: false },
+    { name: 'Closed Lost', position: 8, color: '#a0aab5', isWon: false, isLost: true }
+  ];
+  var STARTER_TAGS = [
+    { name: 'Hot', color: '#e5484d' }, { name: 'VIP', color: '#7c3aed' },
+    { name: 'Investor', color: '#2563eb' }, { name: 'Ready to Buy', color: '#059669' }
+  ];
+  var STARTER_RULES = [
+    { name: 'New lead → create first-contact task', triggerType: 'lead_created', condition: { stage: 'New' }, action: { action: 'create_task', taskType: 'Call', dueHours: 24 } },
+    { name: 'High-score lead → draft welcome message', triggerType: 'lead_created', condition: { minScore: 70 }, action: { action: 'create_draft', channel: 'WhatsApp' } },
+    { name: 'No response → schedule follow-up', triggerType: 'no_response', condition: { hours: 48 }, action: { action: 'create_followup', type: 'Call' } },
+    { name: 'Opt-out → mark do-not-contact', triggerType: 'opt_out', condition: {}, action: { action: 'set_dnc' } }
+  ];
+  var TASK_TYPE_POOL = ['Call', 'WhatsApp', 'Email', 'Meeting', 'Site Visit', 'Document', 'General'];
+  var COMM_CHANNELS = ['Call', 'WhatsApp', 'SMS', 'Email', 'Meeting'];
+  var COMM_BODIES = [
+    'Discussed budget and possession timeline; asked for the payment plan.',
+    'Shared the brochure and floor plan on WhatsApp.',
+    'Left a voicemail about the site visit confirmation.',
+    'Customer called back asking about the booking amount.',
+    'Confirmed the site visit for Saturday morning.',
+    'Explained the installment schedule and documentation steps.'
+  ];
 
   var LEAD_NOTES = [
     'Looking for a corner unit; prefers possession-ready.',
@@ -151,6 +183,7 @@
     });
 
     var leads = [], followups = [], plans = [], installments = [], payments = [], activities = [];
+    var tasks = [], communications = [], consents = [], leadTags = [];
     var properties = [
       { id: 'property_1', propertyTitle: 'Modern Family House', title: 'Modern Family House', location: 'Chakwal City', propertyType: 'House', purpose: 'Buy', price: 24000000, size: 1200, sizeUnit: 'sqft', bedrooms: 4, features: ['Parking', 'Covered kitchen'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -30)), updatedAt: iso(addDays(now, -30)) },
       { id: 'property_2', propertyTitle: 'City Centre Apartment', title: 'City Centre Apartment', location: 'Chakwal City', propertyType: 'Apartment', purpose: 'Buy', price: 18000000, size: 900, sizeUnit: 'sqft', bedrooms: 3, features: ['Lift', 'Security'], status: 'Available', imageUrl: '', createdAt: iso(addDays(now, -25)), updatedAt: iso(addDays(now, -25)) },
@@ -239,7 +272,18 @@
         requiredBedrooms: null,
         financingReadiness: 'Unknown',
         preferredContactTime: '',
-        outcome: status === 'Closed Won' ? 'Interested' : status === 'Closed Lost' ? 'Not Interested' : ''
+        outcome: status === 'Closed Won' ? 'Interested' : status === 'Closed Lost' ? 'Not Interested' : '',
+        // Phase 1 CRM fields
+        preferredChannel: rnd() < 0.4 ? pick(['Call', 'WhatsApp', 'SMS', 'Email']) : '',
+        preferredLanguage: rnd() < 0.3 ? pick(['English', 'Urdu', 'English/Urdu']) : '',
+        doNotContact: false,
+        nextAction: open ? pick(['Send brochure', 'Confirm site visit', 'Share payment plan', 'Call back after 5pm']) : '',
+        campaignId: rnd() < 0.3 ? 'camp_winter' : '',
+        priority: status === 'New' ? pickWeighted([['Normal', 60], ['High', 25], ['Urgent', 5], ['Low', 10]])
+          : pickWeighted([['Normal', 70], ['High', 20], ['Low', 8], ['Urgent', 2]]),
+        stageEnteredAt: iso(createdAt),
+        lastOutboundAt: status === 'New' ? null : iso(lastContactAt || createdAt),
+        lastInboundAt: status === 'New' || rnd() < 0.5 ? null : iso(lastContactAt || createdAt)
       };
 
       leads.push(lead);
@@ -250,6 +294,12 @@
         id: 'act_l' + i, leadId: lead.id, agentId: agentId, type: 'lead_created',
         text: (agent ? agent.name : 'Someone') + ' added lead ' + lead.name, at: lead.createdAt
       });
+      if (lead.status === 'Closed Won') {
+        activities.push({
+          id: 'act_w' + i, leadId: lead.id, agentId: agentId, type: 'deal_won',
+          text: 'Deal closed with ' + lead.name, at: lead.lastContactAt || lead.createdAt
+        });
+      }
 
       // Completed follow-ups spread between the lead creation date and the last contact.
       var startMs = createdAt.getTime();
@@ -287,13 +337,69 @@
         });
       }
 
-      if (status === 'Closed Won') {
-        activities.push({
-          id: 'act_w' + i, leadId: lead.id, agentId: agentId, type: 'deal_won',
-          text: 'Deal closed with ' + lead.name, at: iso(lastContactAt)
+      // Phase 1: communication history for leads that have been contacted.
+      if (status !== 'New') {
+        var commCount = Math.min(followupsDone, int(1, 3));
+        for (var ci = 0; ci < commCount; ci++) {
+          var commAt = new Date(startMs + ((ci + 1) / (commCount + 1)) * (endMs - startMs));
+          var outbound = ci % 2 === 0;
+          communications.push({
+            id: 'comm_' + lead.id + '_' + (ci + 1), leadId: lead.id, agentId: agentId,
+            channel: pick(COMM_CHANNELS), direction: outbound ? 'Outbound' : 'Inbound',
+            status: outbound ? pick(['Logged', 'Sent', 'Delivered']) : 'Received',
+            subject: '', body: pick(COMM_BODIES), outcome: '',
+            occurredAt: iso(commAt), createdAt: iso(commAt), updatedAt: iso(commAt)
+          });
+          if (outbound) lead.lastOutboundAt = iso(commAt);
+          else lead.lastInboundAt = iso(commAt);
+        }
+      }
+
+      // Phase 1: general tasks for leads still being worked.
+      if (open) {
+        var overdueTask = rnd() < 0.3;
+        var taskDue = overdueTask
+          ? new Date(addDays(today, -int(1, 3)).getTime() + int(9, 17) * 3600000)
+          : new Date(today.getTime() + int(1, 6) * DAY + int(9, 18) * 3600000);
+        tasks.push({
+          id: 'task_' + lead.id, leadId: lead.id, agentId: agentId,
+          title: pick(['Send brochure', 'Confirm site visit', 'Share payment plan', 'Follow up on documents', 'Call back about location']),
+          type: pick(TASK_TYPE_POOL), priority: lead.priority, status: 'Pending',
+          dueAt: iso(taskDue), completedAt: null, notes: '',
+          createdAt: iso(addDays(now, -int(1, 4))), updatedAt: iso(addDays(now, -int(1, 4)))
+        });
+      }
+
+      // Phase 1: consent history — one opted-out lead demonstrates do-not-contact.
+      if (i === 7) {
+        consents.push({
+          id: 'consent_' + lead.id + '_1', leadId: lead.id, channel: 'WhatsApp',
+          status: 'OptedOut', source: 'WhatsApp reply', recordedBy: 'u_admin',
+          recordedAt: iso(addDays(now, -5)), notes: 'Asked to stop WhatsApp messages.'
+        });
+        lead.doNotContact = true;
+        lead.preferredChannel = '';
+      } else if (i % 5 === 0) {
+        consents.push({
+          id: 'consent_' + lead.id + '_1', leadId: lead.id, channel: 'WhatsApp',
+          status: 'Granted', source: 'Call', recordedBy: agentId,
+          recordedAt: iso(addDays(now, -int(3, 30))), notes: ''
         });
       }
     }
+
+    // Phase 1: starter tags on a deterministic subset of leads.
+    leads.forEach(function (lead, idx) {
+      if (['Negotiation', 'Booking'].indexOf(lead.status) !== -1 && idx % 3 === 0) {
+        leadTags.push({ leadId: lead.id, tagId: 'tag_hot', createdAt: iso(addDays(now, -2)) });
+      }
+      if (lead.status === 'Closed Won' && idx % 4 === 0) {
+        leadTags.push({ leadId: lead.id, tagId: 'tag_vip', createdAt: iso(addDays(now, -2)) });
+      }
+      if (lead.purpose === 'Invest' && idx % 5 === 0) {
+        leadTags.push({ leadId: lead.id, tagId: 'tag_investor', createdAt: iso(addDays(now, -1)) });
+      }
+    });
 
     // Installment plans: every closed deal, plus some deals in negotiation.
     leads.filter(function (l) {
@@ -383,6 +489,33 @@
       ]
     };
 
+    var pipelineStages = PIPELINE_STAGES.map(function (s, idx) {
+      return {
+        id: 'stage_' + (idx + 1), name: s.name, position: s.position, color: s.color,
+        isWon: s.isWon, isLost: s.isLost, isActive: true,
+        createdAt: iso(addDays(now, -120)), updatedAt: iso(addDays(now, -120))
+      };
+    });
+    var tags = STARTER_TAGS.map(function (t, idx) {
+      return { id: 'tag_' + ['hot', 'vip', 'investor', 'ready'][idx], name: t.name, color: t.color, createdBy: 'u_admin', createdAt: iso(addDays(now, -90)) };
+    });
+    var campaigns = [
+      { id: 'camp_winter', name: 'Winter Plot Push', source: 'Social Media', status: 'Active', notes: 'Q4 social campaign for plot inventory.', createdBy: 'u_admin', createdAt: iso(addDays(now, -20)), updatedAt: iso(addDays(now, -20)) },
+      { id: 'camp_referral', name: 'Referral Drive', source: 'Referral', status: 'Completed', notes: 'Referral incentive for existing clients.', createdBy: 'u_admin', createdAt: iso(addDays(now, -80)), updatedAt: iso(addDays(now, -30)) }
+    ];
+    var automationRules = STARTER_RULES.map(function (r, idx) {
+      return {
+        id: 'rule_' + (idx + 1), name: r.name, triggerType: r.triggerType, condition: r.condition, action: r.action,
+        isActive: false, createdBy: 'u_admin', createdAt: iso(addDays(now, -60)), updatedAt: iso(addDays(now, -60))
+      };
+    });
+    var slaPolicies = [
+      {
+        id: 'sla_default', name: 'Default SLA', firstResponseHours: 24, followupOverdueHours: 24,
+        escalateToAdmin: true, isActive: true, createdAt: iso(addDays(now, -100)), updatedAt: iso(addDays(now, -100))
+      }
+    ];
+
     return {
       version: DB_VERSION,
       seededAt: Date.now(),
@@ -396,6 +529,16 @@
       installments: installments,
       payments: payments,
       activities: activities,
+      pipelineStages: pipelineStages,
+      tags: tags,
+      leadTags: leadTags,
+      campaigns: campaigns,
+      tasks: tasks,
+      communications: communications,
+      consents: consents,
+      automationRules: automationRules,
+      automationRuns: [],
+      slaPolicies: slaPolicies,
       model: model
     };
   }

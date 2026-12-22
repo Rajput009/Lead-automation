@@ -132,6 +132,18 @@ def seed_demo_data(
     ]
     leads: list[dict] = []
     users_by_id = {row["id"]: row for row in conn.execute("SELECT id,name FROM users WHERE active=1")}
+    # Phase 1 demo campaign (attribution target for ~1/3 of the leads).
+    seed_now = _iso(now_utc)
+    conn.execute(
+        """INSERT INTO campaigns (id,name,source,status,notes,created_by,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        ("camp_winter", "Winter Property Drive", "Social Media", "Active",
+         "Seasonal campaign — Phase 1 demo attribution.", "u_admin", seed_now, seed_now),
+    )
+    _TASK_TITLES = [
+        "Send brochure and price list", "Confirm the site visit", "Call back after 6pm",
+        "Share the installment plan", "Follow up on the inquiry",
+    ]
     for index, source_row in enumerate(sample):
         lead_id = f"lead_{1001 + index}"
         name = _LEAD_NAMES[index]
@@ -180,16 +192,28 @@ def seed_demo_data(
         }
         prediction = predict(features_from_lead(lead, now=now_utc))
         lead.update(prediction)
+        # Phase 1 profile fields: preferences, priority, campaign attribution, DNC demo lead.
+        phase1_priority = rng.choices(["Low", "Normal", "High", "Urgent"], weights=[10, 60, 20, 10])[0]
+        preferred_channel = rng.choice(["", "", "Call", "WhatsApp", "Email"])
+        preferred_language = rng.choice(["", "", "English", "English/Urdu", "Urdu"])
+        campaign_id = "camp_winter" if index % 3 == 0 else None
+        do_not_contact = 1 if index == 7 else 0
+        next_action = rng.choice(["", "", "Send brochure", "Confirm site visit", "Call back after 6pm"])
+        # Any recorded contact history counts as an attempted first response, so the
+        # SLA first-response check only fires for leads that were never contacted.
+        last_outbound_at = _iso(last_contact_at) if last_contact_at else None
         leads.append(lead)
         conn.execute(
             """INSERT INTO leads
                (id,name,email,phone,source,property_type,property_title,location,budget_min,budget_max,purpose,timeline,status,
-                temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                temperature,score,probability,factors_json,model_version,agent_id,notes,created_at,updated_at,last_contact_at,followups_done,
+                preferred_channel,preferred_language,do_not_contact,next_action,campaign_id,priority,last_outbound_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (lead["id"], lead["name"], lead["email"], lead["phone"], lead["source"], lead["propertyType"], lead["propertyTitle"],
              lead["location"], lead["budgetMin"], lead["budgetMax"], lead["purpose"], lead["timeline"], lead["status"],
              lead["temperature"], lead["score"], lead["probability"], json.dumps(lead["factors"], ensure_ascii=False), lead["modelVersion"],
-             lead["agentId"], lead["notes"], lead["createdAt"], lead["updatedAt"], lead["lastContactAt"], lead["followupsDone"]),
+             lead["agentId"], lead["notes"], lead["createdAt"], lead["updatedAt"], lead["lastContactAt"], lead["followupsDone"],
+             preferred_channel, preferred_language, do_not_contact, next_action, campaign_id, phase1_priority, last_outbound_at),
         )
         agent_name = users_by_id.get(agent_id, {"name": "Sales agent"})["name"]
         conn.execute(
@@ -236,6 +260,64 @@ def seed_demo_data(
             conn.execute(
                 "INSERT INTO activities (id,lead_id,agent_id,type,text,at) VALUES (?,?,?,?,?,?)",
                 (f"act_w{index}", lead_id, agent_id, "deal_won", f"Deal closed with {name}", _iso(last_contact_at)),
+            )
+
+        # Phase 1 consent history: one demo grant and one hard opt-out (lead index 7).
+        if index == 7:
+            conn.execute(
+                """INSERT INTO contact_consents (id,lead_id,channel,status,source,recorded_by,recorded_at,notes)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (f"consent_{lead_id}_optout", lead_id, "WhatsApp", "OptedOut", "SMS reply", agent_id,
+                 _iso(last_contact_at or created_at), "Replied STOP to the campaign message."),
+            )
+        elif index == 0:
+            conn.execute(
+                """INSERT INTO contact_consents (id,lead_id,channel,status,source,recorded_by,recorded_at,notes)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (f"consent_{lead_id}_granted", lead_id, "WhatsApp", "Granted", "Call", agent_id,
+                 _iso(last_contact_at or created_at), "Verbal consent recorded during call."),
+            )
+
+        # Phase 1 unified timeline: one outbound record for every contacted lead,
+        # plus an inbound reply when there were multiple touches.
+        if last_contact_at:
+            comm_channel = rng.choice(["Call", "WhatsApp", "Email"])
+            conn.execute(
+                """INSERT INTO communications
+                   (id,lead_id,agent_id,channel,direction,status,subject,body,outcome,occurred_at,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"comm_{lead_id}_out", lead_id, agent_id, comm_channel, "Outbound", "Logged", "",
+                 rng.choice(_FOLLOWUP_NOTES), rng.choice(_OUTCOMES),
+                 _iso(last_contact_at), _iso(last_contact_at), _iso(last_contact_at)),
+            )
+            if followups_done >= 2:
+                reply_at = last_contact_at + timedelta(hours=rng.randint(1, 8))
+                conn.execute(
+                    """INSERT INTO communications
+                       (id,lead_id,agent_id,channel,direction,status,subject,body,outcome,occurred_at,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f"comm_{lead_id}_in", lead_id, agent_id, comm_channel, "Inbound", "Received", "",
+                     "Thanks, I will review the details and get back to you.", "",
+                     _iso(reply_at), _iso(reply_at), _iso(reply_at)),
+                )
+
+        # Phase 1 general tasks for roughly a third of the leads.
+        if index % 3 == 0:
+            due_roll = rng.random()
+            if due_roll < 0.35:
+                due_at = datetime.combine(today_local - timedelta(days=rng.randint(1, 4)), datetime.min.time(), tzinfo=_PAKISTAN) + timedelta(hours=rng.randint(10, 17))
+            elif due_roll < 0.6:
+                due_at = datetime.combine(today_local, datetime.min.time(), tzinfo=_PAKISTAN) + timedelta(hours=rng.randint(15, 19))
+            else:
+                due_at = datetime.combine(today_local + timedelta(days=rng.randint(2, 9)), datetime.min.time(), tzinfo=_PAKISTAN) + timedelta(hours=rng.randint(10, 17))
+            conn.execute(
+                """INSERT INTO tasks
+                   (id,lead_id,agent_id,title,type,priority,status,due_at,notes,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"task_{lead_id}", lead_id, agent_id, rng.choice(_TASK_TITLES),
+                 rng.choice(["Call", "WhatsApp", "Email", "Document", "Meeting"]),
+                 rng.choice(["Normal", "Normal", "High", "Urgent"]), "Pending", _iso(due_at),
+                 rng.choice(_FOLLOWUP_NOTES), seed_now, seed_now),
             )
 
     receipt_sequence = 1000

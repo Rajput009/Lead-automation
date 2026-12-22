@@ -13,7 +13,12 @@
     propertyType: '',
     source: U.param('source') || '',
     agentId: '',
-    sort: 'newest'
+    sort: 'newest',
+    // Phase 1 filters
+    tagId: U.param('tagId') || '',
+    campaignId: U.param('campaignId') || '',
+    priority: U.param('priority') || '',
+    doNotContact: U.param('dnc') || ''
   };
   if (['Hot', 'Warm', 'Cold'].indexOf(state.temperature) < 0) state.temperature = 'All';
 
@@ -33,7 +38,10 @@
     return '<tr data-lead-row="' + U.esc(lead.id) + '">' +
       '<td><a class="lead-cell-link" href="lead-detail.html?id=' + encodeURIComponent(lead.id) + '"><span class="lead-name">' + U.avatar(lead.name, lead.id) + '<span class="lead-name-copy"><strong>' + U.esc(lead.name) + '</strong><small>' + U.esc(lead.email || lead.phone || 'No contact details') + '</small></span></span></a></td>' +
       '<td><div class="property-cell"><img class="property-thumb" src="' + U.propertyImage(lead.propertyType) + '" alt="" loading="lazy"><span class="property-copy"><strong>' + U.esc(lead.propertyTitle || lead.propertyType) + '</strong><small>' + U.esc(lead.location) + ' · ' + U.esc(lead.purpose) + '</small></span></div></td>' +
-      '<td>' + U.scoreBar(lead.score) + '</td><td>' + U.tempBadge(lead.temperature) + (slaBadge(lead) ? '<br>' + slaBadge(lead) : '') + '</td>' +
+      '<td>' + U.scoreBar(lead.score) + '</td><td>' + U.tempBadge(lead.temperature) +
+      (lead.priority && lead.priority !== 'Normal' ? '<br><span class="pill ' + (lead.priority === 'Urgent' ? 'pill-red' : lead.priority === 'High' ? 'pill-orange' : 'pill-gray') + '">' + U.esc(lead.priority) + '</span>' : '') +
+      (lead.doNotContact ? '<br><span class="pill pill-red" title="Outbound messages and drafts are blocked">' + EQ.icon('ban-fill') + 'DNC</span>' : '') +
+      (slaBadge(lead) ? '<br>' + slaBadge(lead) : '') + '</td>' +
       '<td><select class="form-select lead-status-select" data-action="status" data-id="' + U.esc(lead.id) + '" aria-label="Change stage for ' + U.esc(lead.name) + '"' + (!isOwner ? ' disabled' : '') + '>' + EQ.CONFIG.options.statuses.map(function (status) { return '<option' + (lead.status === status ? ' selected' : '') + '>' + U.esc(status) + '</option>'; }).join('') + '</select></td>' +
       '<td><span class="owner-cell">' + U.avatar(owner, lead.agentId, 'sm') + '<span>' + U.esc(owner.split(' ')[0]) + '</span></span></td>' +
       '<td class="nowrap"><strong class="table-money">' + U.formatBudget(lead.budgetMin, lead.budgetMax) + '</strong></td>' +
@@ -49,6 +57,10 @@
       propertyType: state.propertyType,
       source: state.source,
       agentId: state.agentId,
+      tagId: state.tagId,
+      campaignId: state.campaignId,
+      priority: state.priority,
+      doNotContact: state.doNotContact,
       sort: state.sort,
       page: pageNumber,
       pageSize: size
@@ -89,6 +101,8 @@
     var totalItems = Number(pageResult.pagination.totalItems || 0);
     var shown = rows;
     var agentOptions = users.filter(function (x) { return x.role === 'agent'; });
+    var leadTags = (EQ.crm && EQ.crm.tags) || [];
+    var campaignOptions = (EQ.crm && EQ.crm.campaigns) || [];
     host.innerHTML = '<section class="card-panel table-card">' +
       '<div class="table-head"><div class="section-heading"><div><h2 class="section-title">All prospects</h2><p class="section-subtitle">' + totalItems + ' matching leads · Use the score to prioritize your next action.</p></div><div class="section-heading-actions"><button class="btn btn-outline-primary btn-sm" type="button" id="exportLeads">' + EQ.icon('download') + 'Export CSV</button></div></div>' +
       '<div class="segmented-tabs mb-3" role="group" aria-label="Filter leads by temperature">' + ['All', 'Hot', 'Warm', 'Cold'].map(function (t) { var icons = { Hot: 'fire', Warm: 'thermometer-half', Cold: 'snow' }; return '<button type="button" class="seg-tab' + (state.temperature === t ? ' active' : '') + '" data-temp="' + t + '" aria-pressed="' + (state.temperature === t) + '">' + (t === 'All' ? 'All leads' : EQ.icon(icons[t]) + U.esc(t)) + '<span class="tab-count">' + (counts[t] || 0) + '</span></button>'; }).join('') + '</div></div>' +
@@ -97,6 +111,10 @@
       '<select class="form-select" id="propertyFilter" aria-label="Filter by property type"><option value="">All property types</option>' + EQ.CONFIG.options.propertyTypes.map(function (x) { return '<option value="' + U.esc(x) + '"' + (state.propertyType === x ? ' selected' : '') + '>' + U.esc(x) + '</option>'; }).join('') + '</select>' +
       '<select class="form-select" id="sourceFilter" aria-label="Filter by source"><option value="">All sources</option>' + EQ.CONFIG.options.sources.map(function (x) { return '<option value="' + U.esc(x) + '"' + (state.source === x ? ' selected' : '') + '>' + U.esc(x) + '</option>'; }).join('') + '</select>' +
       (user.role === 'admin' ? '<select class="form-select" id="agentFilter" aria-label="Filter by owner"><option value="">All agents</option>' + agentOptions.map(function (x) { return '<option value="' + U.esc(x.id) + '"' + (state.agentId === x.id ? ' selected' : '') + '>' + U.esc(x.name) + '</option>'; }).join('') + '</select>' : '') +
+      (leadTags.length ? '<select class="form-select" id="tagFilter" aria-label="Filter by tag"><option value="">All tags</option>' + leadTags.map(function (t) { return '<option value="' + U.esc(t.id) + '"' + (state.tagId === t.id ? ' selected' : '') + '>' + U.esc(t.name) + '</option>'; }).join('') + '</select>' : '') +
+      (campaignOptions.length ? '<select class="form-select" id="campaignFilter" aria-label="Filter by campaign"><option value="">All campaigns</option>' + campaignOptions.map(function (c) { return '<option value="' + U.esc(c.id) + '"' + (state.campaignId === c.id ? ' selected' : '') + '>' + U.esc(c.name) + '</option>'; }).join('') + '</select>' : '') +
+      '<select class="form-select" id="priorityFilter" aria-label="Filter by priority"><option value="">All priorities</option>' + ['Urgent', 'High', 'Normal', 'Low'].map(function (x) { return '<option value="' + x + '"' + (state.priority === x ? ' selected' : '') + '>' + x + '</option>'; }).join('') + '</select>' +
+      '<select class="form-select" id="dncFilter" aria-label="Filter by do-not-contact"><option value="">Contact any</option><option value="true"' + (state.doNotContact === 'true' ? ' selected' : '') + '>Do not contact</option><option value="false"' + (state.doNotContact === 'false' ? ' selected' : '') + '>Contact allowed</option></select>' +
       '<select class="form-select sort-filter" id="sortFilter" aria-label="Sort leads"><option value="newest"' + (state.sort === 'newest' ? ' selected' : '') + '>Newest first</option><option value="score"' + (state.sort === 'score' ? ' selected' : '') + '>Highest score</option><option value="score-asc"' + (state.sort === 'score-asc' ? ' selected' : '') + '>Lowest score</option><option value="budget"' + (state.sort === 'budget' ? ' selected' : '') + '>Highest budget</option></select>' +
       '</div>' +
       '<div class="table-responsive"><table class="table data-table align-middle"><thead><tr><th>Lead</th><th>Property interest</th><th>Score</th><th>Temperature</th><th>Stage</th><th>Owner</th><th>Budget</th><th>Added</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + (shown.length ? shown.map(row).join('') : '<tr><td colspan="9"><div class="empty-state"><div class="empty-icon">' + EQ.icon('search') + '</div><h6>No leads match these filters</h6><p>Try clearing a filter or add a new prospect to your pipeline.</p><a class="btn btn-primary btn-sm mt-2" href="lead-form.html">' + EQ.icon('plus-lg') + 'Add a lead</a></div></td></tr>') + '</tbody></table></div>' +
@@ -112,6 +130,12 @@
     document.getElementById('sortFilter').addEventListener('change', function () { state.sort = this.value; page = 1; loadLeads(); });
     var agentFilter = document.getElementById('agentFilter');
     if (agentFilter) agentFilter.addEventListener('change', function () { state.agentId = this.value; page = 1; loadLeads(); });
+    var tagFilter = document.getElementById('tagFilter');
+    if (tagFilter) tagFilter.addEventListener('change', function () { state.tagId = this.value; page = 1; U.setParams({ tagId: state.tagId }); loadLeads(); });
+    var campaignFilter = document.getElementById('campaignFilter');
+    if (campaignFilter) campaignFilter.addEventListener('change', function () { state.campaignId = this.value; page = 1; U.setParams({ campaignId: state.campaignId }); loadLeads(); });
+    document.getElementById('priorityFilter').addEventListener('change', function () { state.priority = this.value; page = 1; U.setParams({ priority: state.priority }); loadLeads(); });
+    document.getElementById('dncFilter').addEventListener('change', function () { state.doNotContact = this.value; page = 1; U.setParams({ dnc: state.doNotContact }); loadLeads(); });
     document.getElementById('exportLeads').addEventListener('click', function () {
       var exportButton = this;
       U.setLoading(exportButton, true, 'Preparing CSV...');
@@ -207,5 +231,5 @@
     };
     reader.readAsText(file);
   });
-  EQ.api.getUsers().then(function (rows) { users = rows; return loadLeads(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Leads could not load', text: err.message }) + '</div>'; });
+  EQ.app.ready.then(function () { return EQ.api.getUsers(); }).then(function (rows) { users = rows; return loadLeads(); }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Leads could not load', text: err.message }) + '</div>'; });
 })();

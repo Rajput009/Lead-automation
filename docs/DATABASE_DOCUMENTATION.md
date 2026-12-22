@@ -7,7 +7,7 @@
 **Instructor:** ________________________________  
 **Submission date:** 2 December 2026  
 **Database engine:** SQLite  
-**Implementation reference:** `backend/app.py` (`SCHEMA`), `backend/seed.py`
+**Implementation reference:** `backend/db.py` (`SCHEMA`), `backend/seed.py`
 
 > **Purpose of this report.** This document describes the database that is actually implemented in the EstateIQ project. It is intended to be readable as a university assignment and to serve as a technical reference. The diagrams, data dictionary, constraints, and DDL below are based on the current source code; they are not a proposed replacement design.
 
@@ -36,13 +36,13 @@ The EstateIQ database is designed to:
 
 ### 1.2 Scope and exclusions
 
-This report covers all tables defined by `SCHEMA` in `backend/app.py`, plus `schema_migrations` added by `initialize_database`. It also documents implementation rules in the Python API where the SQL schema alone is not sufficient to explain integrity. No ORM is used; SQLite DDL and SQL statements are issued directly from Flask route handlers and helper functions. The application does not use stored procedures or triggers for business workflows; the only application trigger is the lead-deletion guard documented below.
+This report covers all tables defined by `SCHEMA` in `backend/db.py`, plus `schema_migrations` added by `initialize_database`. It also documents implementation rules in the Python API where the SQL schema alone is not sufficient to explain integrity. No ORM is used; SQLite DDL and SQL statements are issued directly from Flask route handlers and helper functions. The application does not use stored procedures or triggers for business workflows; the only application trigger is the lead-deletion guard documented below.
 
 The deterministic scoring code is documented only where its result is stored on a lead. The database does not contain a trained-model registry or evaluation-results table. Current metrics come from code and explicitly identify the scorer as a baseline rather than a trained model.
 
 ### 1.3 Implementation files and database lifecycle
 
-- **Canonical schema and API:** `backend/app.py`.
+- **Canonical schema:** `backend/db.py`; **canonical API:** `backend/app.py` with route modules `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/team_routes.py`, and `backend/public_routes.py`.
 - **Seed generation:** `backend/seed.py` reads the synthetic CSV under `ml/data/` and creates fictional demo CRM records.
 - **Default database path:** `backend/instance/estateiq.sqlite3`.
 - **Override:** set `ESTATEIQ_DATABASE` to another database file path.
@@ -530,15 +530,16 @@ The current EstateIQ database contains all implemented tables organized around u
 
 ## References (project implementation)
 
-1. `backend/app.py` — canonical SQLite DDL (`SCHEMA`), connection setup, validators, serializers, and Flask routes.
-2. `backend/seed.py` — synthetic account/lead/follow-up/activity/payment seed generator.
-3. `backend/scoring.py` — current deterministic baseline scorer and metrics response.
-4. `docs/API_CONTRACT.md` — request/response contract and API behavior.
-5. `docs/BACKEND_REFERENCE.md` — backend-oriented function and route reference.
+1. `backend/db.py` — canonical SQLite DDL (`SCHEMA`), connection setup (`get_db`/`close_db`), and atomic versioned migrations (`initialize_database`/`ensure_column`).  
+2. `backend/app.py` — app factory, validators, serializers, and core routes; endpoint groups are registered from `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/team_routes.py`, and `backend/public_routes.py`.
+3. `backend/seed.py` — synthetic account/lead/follow-up/activity/payment seed generator.
+4. `backend/scoring.py` — current deterministic baseline scorer and metrics response.
+5. `docs/API_CONTRACT.md` — request/response contract and API behavior.
+6. `docs/BACKEND_REFERENCE.md` — backend-oriented function and route reference.
 
 ## Appendix A — Complete current SQL schema
 
-The following DDL is generated directly from `SCHEMA` in `backend/app.py` (schema version 2). The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
+The following DDL is generated directly from `SCHEMA` in `backend/db.py` (schema version 2). The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
 
 ```sql
 PRAGMA foreign_keys = ON;

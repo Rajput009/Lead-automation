@@ -43,26 +43,15 @@
         EQ.storage.removeSession(KEY);
         return null;
       }
-      // Discard mock-mode sessions that predate the API token. This lets an
-      // existing browser profile reach sign-in after switching to Flask mode.
-      if (EQ.api.mode() === 'api' && !value.token) {
+      // Discard sessions that predate the API token (stale browser profiles).
+      if (!value.token) {
         EQ.storage.removeSession(KEY);
         return null;
-      }
-      if (EQ.api.mode() !== 'api' && value.user && value.user.id) {
-        var db = EQ.db.get();
-        var account = db.users.find(function (x) { return x.id === value.user.id; });
-        if (!account || account.active === false) { EQ.storage.removeSession(KEY); return null; }
-        // Role and profile changes are read fresh, just like Live API requests re-read users.
-        return Object.assign({}, value.user, {
-          name: account.name, email: account.email, role: account.role, phone: account.phone || '', title: account.title || ''
-        });
       }
       return value.user;
     },
 
     refresh: function (prefetched) {
-      if (EQ.api.mode() !== 'api') return Promise.resolve(EQ.auth.current());
       var session = EQ.storage.getSession(KEY, null);
       if (!session || !session.user) return Promise.resolve(null);
       var userRequest = prefetched ? Promise.resolve(prefetched) : EQ.api.getCurrentUser();
@@ -107,7 +96,7 @@
     },
 
     logout: function () {
-      if (EQ.api.mode() === 'api' && EQ.storage.getSession(KEY, null)) EQ.api.logout().catch(function () {});
+      if (EQ.storage.getSession(KEY, null)) EQ.api.logout().catch(function () {});
       EQ.storage.removeSession(KEY);
       window.location.href = '../login.html';
     },

@@ -3,7 +3,6 @@
   'use strict';
   var EQ = window.EQ;
   var U = EQ.utils;
-  if (EQ.api.mode() === 'mock') EQ.db.init();
 
   var form = document.getElementById('forgotForm');
   var alertBox = document.getElementById('forgotAlert');

@@ -2,13 +2,13 @@
 
 Every function in the codebase with a one-line description, organized by layer.
 
-**Totals:** Backend Python **268** functions (185 production + 83 test helpers/cases) across `backend/*.py` — including **82 HTTP route handlers**. Frontend JavaScript **~400** functions across 26 files in `assets/js/`.
+**Totals:** Backend Python **286** functions (193 production + 93 test helpers/cases) across `backend/*.py` — including **82 HTTP route handlers**. Frontend JavaScript **~400** functions across 26 files in `assets/js/`.
 
 > Route handlers are listed in [§1.11](#111-http-route-handlers-82) and [§2](#2-backend-module-route-registrars-and-domain-modules). Test case names are self-describing; they are listed grouped by suite in [§3](#3-backend-tests).
 
 ---
 
-## 1. Backend core — `backend/app.py` (140 functions)
+## 1. Backend core — `backend/app.py` (80 functions)
 
 ### 1.1 Error type and HTTP error handlers (7)
 
@@ -32,15 +32,6 @@ Every function in the codebase with a one-line description, organized by layer.
 | `make_id(prefix)` | Generates prefixed unique IDs (`lead_a1b2…`, `task_…`) from `uuid4` hex. |
 | `hash_password(password)` | PBKDF2-HMAC-SHA256 password hash with per-password salt and iteration count. |
 | `verify_password(password, encoded)` | Constant-time verification of a password against a stored `pbkdf2:` string. |
-
-### 1.3 Database and migration (4)
-
-| Function | Purpose |
-|---|---|
-| `get_db()` | Request-scoped SQLite connection: row factory, foreign keys ON, 10s busy timeout, WAL for file DBs. |
-| `close_db(_error)` | Teardown hook committing/rolling back and closing the request connection. |
-| `ensure_column(conn, table, column, definition)` | Additive-only `ALTER TABLE … ADD COLUMN` (no-op if present) — the sole schema-mutation primitive. |
-| `initialize_database(app)` | Runs `SCHEMA`, executes versioned atomic migrations recorded in `schema_migrations`, seeds an empty DB (demo users/leads + Phase 1 data), repairs stale child-owner fields; concurrency-safe via `BEGIN IMMEDIATE`. |
 
 ### 1.4 Request validation helpers (9)
 
@@ -97,25 +88,14 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `persist_property_matches(conn, lead_id, result)` | Persists a match run into `property_matches` (snapshot preserved across refreshes). |
 | `lead_matching_response(conn, lead_id)` | Loads lead + available properties, runs the matcher, persists, and builds the API response. |
 
-### 1.8 Authentication and authorization (13)
+### 1.8 Authentication and authorization (4)
 
 | Function | Purpose |
 |---|---|
-| `session_ttl_seconds(remember_me)` | Session lifetime: 7 days when remembered, 12 hours otherwise. |
-| `client_ip_address()` | Client IP honoring `X-Forwarded-For` only when a trusted proxy is configured. |
-| `_auth_rate_limit_key(scope)` | HMAC-scoped rate-limit bucket key (raw IP/credential never stored). |
-| `enforce_auth_rate_limit(scope)` | Fixed-window failed-attempt counter → 429 when the limit is exceeded. |
-| `clear_auth_rate_limit(scope)` | Resets the failure bucket after a successful auth. |
-| `require_auth(fn)` | Decorator: accepts bearer token or session cookie, loads the user, else 401. |
-| `wrapped()` | Inner resolver of `require_auth` that validates the session then invokes the endpoint. |
-| `current_user()` | Returns the authenticated user row for the current request. |
-| `require_admin()` | 403 unless the current user has role `admin`. |
 | `active_agent(conn, agent_id)` | Validates a referenced user is an active agent (admin fallback allowed). |
 | `get_visible_lead(conn, lead_id)` | Role-scoped lead loader — agents only see owned leads, else 404. |
 | `active_stage_names(conn)` | Active pipeline stage names = the valid values of `leads.status`. |
 | `default_stage_name(conn)` | Default lead stage = first ACTIVE stage by position (never a hardcoded name; falls back to the shipped default only without a connection). |
-| `sync_lead_contact_clocks(conn, lead_id)` | Rebuilds `last_outbound_at`/`last_inbound_at`/`last_contact_at` from qualifying communications (Logged/Sent/Delivered/Read) + completed follow-ups; drafts/Failed excluded; called on communication create/edit/delete. |
-| `get_visible_plan(conn, plan_id)` | Role-scoped installment-plan loader. |
 
 ### 1.9 Lead domain logic (6)
 
@@ -128,22 +108,18 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `find_duplicate_lead(conn, values)` | Finds an existing lead with the same phone or email (create/import duplicate guard). |
 | `insert_lead_record(conn, values, assigned)` | Inserts the lead row, records the `lead_created` activity, and computes the initial score. |
 
-### 1.10 App factory, Phase 1 payload helpers, and CLI (9)
+### 1.10 App factory and CLI (4)
 
 | Function | Purpose |
 |---|---|
 | `create_app(config)` | Builds the Flask app: config, DB init, security headers, blueprint registration, all routes, error handlers, request logging. |
-| `_stage_payload(data, *, existing=None)` | Validates pipeline-stage create/update payload (name, position, color, won/lost/active flags); merges an existing row on PATCH. |
-| `_task_values(data, existing=None)` | Merges+validates a task payload (handles both camelCase `dueAt` and stored `due_at`). |
-| `_communication_values(data)` | Validates a communication payload (channel, direction, status, subject, body, outcome, occurredAt); the PATCH route merges the existing row (via its serializer) at the call site before calling this. |
 | `add_months(value, months)` | Calendar-safe month addition for installment schedules. |
 | `scrub_log_path(value)` | Redacts credentials/query strings from request paths before logging. |
 | `main()` | Development entrypoint (`host`/`port` from env, optional auto-reload). |
-| *(module-level)* `SCHEMA`, `SCHEMA_VERSION` | Data, not functions: the full DDL string and current schema version (2). |
 
 ### 1.11 HTTP route handlers (82)
 
-Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12), `register_team_routes`/`register_notification_routes` (7), and `register_public_inquiry_routes` (1). Every one returns JSON; list endpoints accept optional pagination.
+Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `register_payment_routes` (5), `register_crm_routes` (32), `register_property_routes` (12), `register_team_routes`/`register_notification_routes` (7), and `register_public_inquiry_routes` (1). Every one returns JSON; list endpoints accept optional pagination.
 
 **System, auth, and shell (13)**
 
@@ -299,7 +275,7 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 
 ---
 
-## 2. Backend modules — route registrars and domain modules (48 functions)
+## 2. Backend modules — route registrars and domain modules (113 functions)
 
 ### 2.1 `backend/matching.py` (9) — property matcher
 
@@ -374,7 +350,61 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 
 ---
 
-## 3. Backend tests (90 functions)
+### 2.7 `backend/db.py` (4) — schema, connections, migrations
+
+| Function | Purpose |
+|---|---|
+| `get_db()` | Request-scoped SQLite connection: row factory, foreign keys ON, 10s busy timeout, WAL for file DBs. |
+| `close_db(_error)` | Teardown hook committing/rolling back and closing the request connection. |
+| `ensure_column(conn, table, column, definition)` | Additive-only `ALTER TABLE … ADD COLUMN` (no-op if present) — the sole schema-mutation primitive. |
+| `initialize_database(app)` | Runs `SCHEMA`, executes versioned atomic migrations recorded in `schema_migrations`, seeds an empty DB (demo users/leads + Phase 1 data), repairs stale child-owner fields; concurrency-safe via `BEGIN IMMEDIATE`. |
+| *(module-level)* `SCHEMA`, `SCHEMA_VERSION` | Data, not functions: the full DDL string (25 tables + trigger + indexes; `schema_migrations` is created by `initialize_database`) and current schema version (2). |
+
+### 2.8 `backend/auth_routes.py` (16) — sessions, guards, rate limiting
+
+| Function | Purpose |
+|---|---|
+| `register_auth_routes(app)` | Registers the 6 auth/session routes (§1.11) on the app. |
+| `session_ttl_seconds(remember_me)` | Session lifetime: 7 days when remembered, 12 hours otherwise. |
+| `client_ip_address()` | Client IP honoring `X-Forwarded-For` only when a trusted proxy is configured. |
+| `_auth_rate_limit_key(scope)` | HMAC-scoped rate-limit bucket key (raw IP/credential never stored). |
+| `enforce_auth_rate_limit(scope)` | Fixed-window failed-attempt counter → 429 when the limit is exceeded. |
+| `clear_auth_rate_limit(scope)` | Resets the failure bucket after a successful auth. |
+| `require_auth(fn)` | Decorator: accepts bearer token or session cookie, loads the user, else 401. |
+| `wrapped()` | Inner resolver of `require_auth` that validates the session then invokes the endpoint. |
+| `current_user()` | Returns the authenticated user row for the current request. |
+| `require_admin()` | 403 unless the current user has role `admin`. |
+| `login` · `register` · `current_session_user` · `logout` · `forgot_password` · `reset_password` | Auth/session endpoints (§1.11); shared validators, serializers, and password hashing are imported from `backend/app.py`. |
+
+### 2.9 `backend/payment_routes.py` (7) — plans, installments, payments
+
+| Function | Purpose |
+|---|---|
+| `register_payment_routes(app)` | Registers the 5 plan/payment routes (§1.11) on the app. |
+| `get_visible_plan(conn, plan_id)` | Role-scoped installment-plan loader. |
+| `get_plans` · `create_plan` · `get_installments` · `get_payments` · `record_payment` | Plan/payment endpoints (§1.11); `record_payment` keeps the `BEGIN IMMEDIATE` + idempotency-replay invariants. |
+
+### 2.10 `backend/crm_routes.py` (38) — Phase 1 CRM endpoints
+
+| Function | Purpose |
+|---|---|
+| `register_crm_routes(app)` | Registers the 32 Phase 1 CRM routes (§1.11) on the app. |
+| `sync_lead_contact_clocks(conn, lead_id)` | Rebuilds `last_outbound_at`/`last_inbound_at`/`last_contact_at` from qualifying communications (Logged/Sent/Delivered/Read) + completed follow-ups; drafts/Failed excluded; called on communication create/edit/delete (with its `_latest` helper). |
+| `_stage_payload(data, *, existing=None)` | Validates pipeline-stage create/update payload (name, position, color, won/lost/active flags); merges an existing row on PATCH. |
+| `_task_values(data, existing=None)` | Merges+validates a task payload (handles both camelCase `dueAt` and stored `due_at`). |
+| `_communication_values(data)` | Validates a communication payload (channel, direction, status, subject, body, outcome, occurredAt); the PATCH route merges the existing row (via its serializer) at the call site before calling this. |
+| `get_pipeline_stages` · `create_pipeline_stage` · `update_pipeline_stage` · `delete_pipeline_stage` · `reorder_pipeline_stages` | Pipeline stage CRUD + atomic reorder (§1.11). |
+| `get_tasks` · `create_task` · `update_task` · `complete_task` · `delete_task` | Task lifecycle (§1.11); `completedAt` stamped on create-as-completed. |
+| `get_lead_communications` · `create_communication` · `update_communication` · `delete_communication` | Communication logging with consent/DNC gates; only these three mutations move contact clocks (§1.11). |
+| `get_lead_consents` · `record_consent` | Consent history and Grant/Deny/Opt-out recording (§1.11). |
+| `get_tags` · `create_tag` · `delete_tag` · `attach_lead_tag` · `get_lead_tags` · `detach_lead_tag` | Tag management; DELETE is admin-only (§1.11). |
+| `get_campaigns` · `create_campaign` · `update_campaign` | Campaign CRUD (admin; FK-safe delete via `SET NULL`) (§1.11). |
+| `get_automation_rules` · `create_automation_rule` · `update_automation_rule` · `get_automation_runs` | Stored automation rules and their run ledger (rules never execute server-side) (§1.11). |
+| `get_sla_policies` · `create_sla_policy` · `update_sla_policy` | SLA policies computed from the oldest active task per priority (§1.11). |
+
+---
+
+## 3. Backend tests (93 functions)
 
 64 test cases + 26 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
 
@@ -389,9 +419,9 @@ Handlers nested inside `create_app` (app.py, 62), `register_property_routes` (12
 
 ---
 
-## 4. Frontend core — `assets/js/` (228 functions)
+## 4. Frontend core — `assets/js/` (195 functions)
 
-Script order on every page: `icons → config → storage → utils → mock-db → matching → api → auth → app → page script`.
+Script order on every page: `icons → config → storage → utils → matching → api → auth → app → page script`.
 
 ### 4.1 `icons.js` (1)
 
@@ -425,11 +455,11 @@ Script order on every page: `icons → config → storage → utils → mock-db 
 
 | Function | Purpose |
 |---|---|
-| `current()` | Current signed-in user (expiry-checked; in mock mode re-reads role/profile from the DB). |
-| `refresh(prefetched)` | Revalidates the session against `/auth/me` in live mode. |
+| `current()` | Current signed-in user (expiry-checked against the stored token). |
+| `refresh(prefetched)` | Revalidates the session against `/auth/me`. |
 | `login(email, password, rememberMe)` | Signs in; stores session; returns the user. |
 | `register(details)` | Creates an account (agent role) and signs in. |
-| `logout()` | Ends the session (server revoke in live mode) and clears storage. |
+| `logout()` | Ends the session (server revoke) and clears storage. |
 | `requireAuth()` | Redirects to `login.html` unless a valid session exists; returns the user. |
 | `isAdmin()` / `canManageTeam()` | Role gates used by pages and the sidebar. |
 | `safeUser`, `sessionRemembered`, `sessionExpiry`, `isExpired` | Internal: strips a user to safe fields; computes/remembers session expiry (7d remembered, 12h tab). |
@@ -449,15 +479,11 @@ Script order on every page: `icons → config → storage → utils → mock-db 
 
 Also exported: `EQ.app.ready` — a promise resolving after bootstrap settles, which pages await before first render.
 
-### 4.6 `api.js` (112) — `EQ.api` dual-mode layer
+### 4.6 `api.js` (84) — `EQ.api` live API layer
 
-Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a **mock** path (in-browser DB), selected by `mode()`. Internals:
+Live-only adapter: every method issues `fetch` to `/api/...` with bearer/session auth; the browser mock database was removed. Internals:
 
-**Request plumbing (8):** `mode` (live vs mock detection), `request(method, path, payload, mock, requestOptions)` (the single fetch/mock dispatcher), `queryString` (filter → query string), `pageResult` (pagination envelope), `wait` (mock delay), `clone` (deep copy), `db`/`persist` (mock DB handle + save).
-
-**Mock domain helpers (17):** `leadById`, `activeStageNames`, `firstActiveStageName` (default stage = first active by position), `resolveMockLeadStage` (Deal-stage → lead-pipeline mapping), `syncMockContactClocks` (mirror of backend contact-clock rebuild), `applyLeadFilters` (all list filters incl. Phase 1), `sortLeadRows`/`sortNewest`, `recalculate` (score/temperature/probability), `predictionFeaturesFromLead`, `syncMockDeal` (lead↔deal↔property sync on stage change), `activity`, `notify`, `agentName`, `publicUser`, `restoreDb` (rollback on mock errors), `parseWholeAmount`.
-
-**Mock auth (9):** `validMockEmail`, `validMockPassword`, `digestMockPassword`, `setMockPassword`, `verifyMockPassword`, `readMockPasswordRecords`, `writeMockPasswordRecords`, `randomMockSalt`, `revokeMockUserSessions`.
+**Internals (4):** `mode` (always `'api'`), `request(method, path, payload, requestOptions)` (the single fetch dispatcher; carries `Authorization`, `X-EstateIQ-Token`, and optional custom headers such as `Idempotency-Key`), `queryString` (filter → query string), `predictionFeaturesFromLead` (feature extraction for `POST /ml/predict`).
 
 **Public methods (81)** — grouped by domain (each shows its live endpoint):
 
@@ -472,7 +498,7 @@ Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a 
 | Tasks — Phase 1 (5) | `getTasks`, `createTask`, `updateTask`, `completeTask`, `deleteTask` |
 | Communications — Phase 1 (4) | `getCommunications`, `createCommunication`, `updateCommunication`, `deleteCommunication` |
 | Consent — Phase 1 (2) | `getConsents`, `recordConsent` |
-| Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` (+ `getLeadTagsSync` mock helper) |
+| Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` |
 | Campaigns — Phase 1 (3) | `getCampaigns`, `createCampaign`, `updateCampaign` |
 | Automation — Phase 1 (4) | `getAutomationRules`, `createAutomationRule`, `updateAutomationRule`, `getAutomationRuns` (stored-only) |
 | SLA — Phase 1 (3) | `getSLAPolicies`, `createSLAPolicy`, `updateSLAPolicy` |
@@ -483,20 +509,11 @@ Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a 
 | Notifications (3) | `getNotifications`, `markNotificationRead`, `markAllNotificationsRead` |
 | Public/misc (3) | `submitInquiry`, `downloadBackup`, `resetDemo` |
 
-### 4.7 `mock-db.js` (13) — `EQ.db` in-browser database
-
-| Function | Purpose |
-|---|---|
-| `init()` | Creates/validates the seeded DB in `localStorage` (bumps `DB_VERSION` to reseed). |
-| `seed()` | Generates the full demo dataset: users, 60 leads with scores/activities/follow-ups/deals/plans/payments, plus Phase 1 data (stages, tags, campaigns, tasks, communications, consents, rules, SLA). |
-| `get()` / `save()` / `reset()` | Read/persist/wipe the DB. |
-| `mulberry32`, `iso`, `isoDate`, `addDays`, `addMonths`, `int`, `pick`, `pickWeighted` | Deterministic RNG and date helpers used by `seed()`. |
-
-### 4.8 `matching.js` (9) — browser-side matcher (parity with `backend/matching.py`)
+### 4.7 `matching.js` (9) — browser-side matcher (parity with `backend/matching.py`)
 
 `number`, `integer`, `text`, `normalize`, `normalizeType`, `locationMatches`, `typeMatches`, `scoreProperty`, `matchProperties` — same scoring rules (location 30 / budget 30 / type 20 / size+bedrooms 20) used for live preview before the API responds.
 
-### 4.9 `auth-page scripts` (11)
+### 4.8 `auth-page scripts` (11)
 
 | File | Functions |
 |---|---|
@@ -597,13 +614,13 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 
 | Layer | Files | Functions |
 |---|---|---|
-| Backend production (`backend/*.py`, excl. tests) | 7 | **188** (incl. 82 route handlers) |
-| Backend tests | 6 | **90** (64 cases + 26 helpers) |
-| **Backend total** | 13 | **278** |
-| Frontend core (`assets/js/*.js`) | 10 | **228** |
+| Backend production (`backend/*.py`, excl. tests) | 11 | **193** (incl. 82 route handlers) |
+| Backend tests | 6 | **93** (65 cases + 28 helpers) |
+| **Backend total** | 17 | **286** |
+| Frontend core (`assets/js/*.js`) | 9 | **195** |
 | Frontend page scripts (`assets/js/pages/*.js`) | 13 | **121** |
 | Frontend auth/public page scripts | 4 | **11** |
-| **Frontend total** | 27 | **360** |
-| **Grand total** | 40 | **638** |
+| **Frontend total** | 26 | **327** |
+| **Grand total** | 43 | **613** |
 
 Companion documents: `docs/API_CONTRACT.md` (request/response contracts), `docs/DATABASE_DOCUMENTATION.md` (schema and data dictionary).

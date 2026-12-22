@@ -449,11 +449,11 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 4. Property inventory, transparent matching, and Deal/Booking synchronization.
 5. Follow-up completion lifecycle, notifications, installment schedules, and idempotent payments.
 6. Dashboards, analytics, CSV exports, backup endpoint, and regression tests.
-7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 64 backend (6 suites) + 63 frontend (8 suites) tests green.**
+7. **Phase 1 — CRM foundation:** configurable pipeline (schema v2 migration), unified communications + consent/DNC guards, general tasks, tags, campaigns, stored automation rules, SLA notifications, plus the Tasks/Campaigns/Pipeline-settings screens. **Complete — 65 backend (6 suites) + 63 frontend (8 suites) tests green.**
 
 **Automated Test Suites:**
 - Frontend / proxy / mock API: `npm test` (`node --test tests/*.test.cjs` — 8 suites: auth UI, CSV export, CSV import, dev-server proxy, mock API, pagination, payments form, **Phase 1 mock-API parity** — 63 tests).
-- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 64 tests, including 3 migration-atomicity tests that constrain every schema change).
+- Backend API & SQLite: `python -m unittest discover` (`backend/test_backend.py`, `test_improvements.py`, `test_migration.py`, `test_new_features.py`, `test_regressions.py`, **`test_phase1.py`** — 6 suites, 65 tests, including 3 migration-atomicity tests that constrain every schema change).
 
 ---
 
@@ -461,7 +461,7 @@ The project follows an **iterative Agile lifecycle**, delivering and testing ver
 
 ### 4.1 Entity Relationship Diagram (ERD)
 
-EstateIQ implements **26 SQLite tables** defined in `backend/app.py` (`SCHEMA` at `SCHEMA_VERSION = 2` plus `schema_migrations`). The original 16 tables cover identity, leads, matching, deals, and finance; Phase 1 added 10 CRM-foundation tables (`pipeline_stages`, `contact_consents`, `communications`, `tasks`, `tags`, `lead_tags`, `campaigns`, `automation_rules`, `automation_runs`, `sla_policies`). Two standalone operational tables (`auth_rate_limits` and `schema_migrations`) have no foreign keys; Phase 1's `pipeline_stages` and `sla_policies` also carry no foreign-key columns (admin management is role-based).
+EstateIQ implements **26 SQLite tables** defined in `backend/db.py` (`SCHEMA` at `SCHEMA_VERSION = 2` plus `schema_migrations`). The original 16 tables cover identity, leads, matching, deals, and finance; Phase 1 added 10 CRM-foundation tables (`pipeline_stages`, `contact_consents`, `communications`, `tasks`, `tags`, `lead_tags`, `campaigns`, `automation_rules`, `automation_runs`, `sla_policies`). Two standalone operational tables (`auth_rate_limits` and `schema_migrations`) have no foreign keys; Phase 1's `pipeline_stages` and `sla_policies` also carry no foreign-key columns (admin management is role-based).
 
 ![EstateIQ CRM, Identity & Property ERD (Updated)](diagrams/estateiq_erd_crm.png)
 
@@ -513,7 +513,7 @@ erDiagram
     LEADS o|--o{ AUTOMATION_RUNS : triggers_runs
 ```
 
-*Figure 4.1: Implemented Entity Relationship Diagram (all relational tables in `backend/app.py`). `leads.status` classifies a lead by matching an active `pipeline_stages.name` in API validation rather than a database FK; admin management of stages and SLA policies is role-based with no user FK column.*
+*Figure 4.1: Implemented Entity Relationship Diagram (all relational tables in `backend/db.py`). `leads.status` classifies a lead by matching an active `pipeline_stages.name` in API validation rather than a database FK; admin management of stages and SLA policies is role-based with no user FK column.*
 
 ### 4.2 Sequence Diagrams
 
@@ -729,7 +729,7 @@ classDiagram
     note for RedactingWSGIRequestHandler "passed to app.run as request_handler so query-string credentials never reach the local request logs"
 ```
 
-*Figure 4.8: Class Diagram of the implemented classes — `ApiError` (`backend/app.py` line 436), `RedactingWSGIRequestHandler` (`backend/app.py` line 3732), and `ModelUnavailableError` (`backend/scoring.py` line 25), with their inheritance and Flask wiring (`errorhandler` registrations at lines 1671/1667, `request_handler=` at line 3760). The frontend defines no classes.*
+*Figure 4.8: Class Diagram of the implemented classes — `ApiError` (`backend/app.py` line 119), `RedactingWSGIRequestHandler` (`backend/app.py` line 1912), and `ModelUnavailableError` (`backend/scoring.py` line 25), with their inheritance and Flask wiring (`errorhandler` registrations at lines 1047/1043, `request_handler=` at line 1940). The frontend defines no classes.*
 
 ### 4.5 System Modules & Code Structure
 
@@ -739,15 +739,15 @@ classDiagram
 | Authenticated Screens | `pages/*.html` (14 pages) | Dashboards, leads, lead form/detail, properties, follow-ups, **tasks**, **campaigns**, **pipeline settings**, payments, notifications, analytics, team |
 | Frontend JS Modules | `assets/js/*.js`, `assets/js/pages/*.js` | Shared API adapter (`api.js`), matching helper, config, auth, and per-page controllers |
 | Same-Origin Proxy | `tools/dev-server.mjs` | Static allowlist server, `ETag`, gzip, and `/api/*` forwarding |
-| Backend Core | `backend/app.py` | Flask app factory, 26-table schema (`SCHEMA_VERSION 2`), atomic `ensure_column` migrations, trigger, 19 schema-defined indexes, auth, leads, follow-ups, payments, **Phase 1 CRM routes (pipeline/tasks/communications/consents/tags/campaigns/automation/SLA)**, backup |
-| Route Modules | `backend/property_routes.py`, `backend/public_routes.py`, `backend/team_routes.py` | Properties/matching/deals, public inquiries, and admin team endpoints |
+| Backend Core | `backend/app.py`, `backend/db.py` | Flask app factory, error handlers, shared validators/serializers, leads, follow-ups, quick-log, import, bootstrap, users, backup; **the 26-table schema (`SCHEMA_VERSION 2`), atomic `ensure_column` migrations, trigger, and 19 schema-defined indexes live in `db.py`** |
+| Route Modules | `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/public_routes.py`, `backend/team_routes.py` | Auth/sessions/rate limits, plans/payments, **Phase 1 CRM (pipeline/tasks/communications/consents/tags/campaigns/automation/SLA)**, properties/matching/deals, public inquiries, and admin team endpoints |
 | Domain Services | `backend/scoring.py`, `backend/matching.py`, `backend/seed.py` | ML inference wrapper, transparent property matcher, synthetic data seeder |
 | ML Pipeline | `ml/generate_synthetic.py`, `ml/pipeline.py`, `ml/train.py`, `ml/artifacts/` | Reproducible synthetic CSV generation, preprocessing, CV selection, and exported model artifacts |
-| Automated Tests | `backend/test_*.py` (6 suites, 64 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
+| Automated Tests | `backend/test_*.py` (6 suites, 65 tests), `tests/*.test.cjs` (8 suites, 63 tests) | API, authz, migration-atomicity, Phase 1 CRM behavior, mock-API parity, UI/proxy/CSV/pagination regression |
 
 ### 4.6 Database Design (26 Implemented SQLite Tables)
 
-All tables below are defined verbatim in `backend/app.py` (`SCHEMA` and `initialize_database()`). Monetary amounts are stored as integer **PKR**; timestamps are UTC ISO 8601 strings; foreign keys are enforced per connection with `PRAGMA foreign_keys = ON`. Tables 17–26 were added with the Phase 1 migration (`SCHEMA_VERSION 2`): the `CREATE TABLE IF NOT EXISTS` statements and the `ensure_column` backfills for existing tables run inside the versioned, atomic, concurrency-safe transaction guarded by `schema_migrations` — verified by `backend/test_migration.py`.
+All tables below are defined verbatim in `backend/db.py` (`SCHEMA` and `initialize_database()`). Monetary amounts are stored as integer **PKR**; timestamps are UTC ISO 8601 strings; foreign keys are enforced per connection with `PRAGMA foreign_keys = ON`. Tables 17–26 were added with the Phase 1 migration (`SCHEMA_VERSION 2`): the `CREATE TABLE IF NOT EXISTS` statements and the `ensure_column` backfills for existing tables run inside the versioned, atomic, concurrency-safe transaction guarded by `schema_migrations` — verified by `backend/test_migration.py`.
 
 | # | Table | Primary Key | Key Foreign Keys / Constraints | Purpose |
 |---|---|---|---|---|
@@ -869,13 +869,13 @@ Executed **last**, after Phases 2–4 have proven channels, consent, and audit e
 | 4 — AI calling | Additive `communications.transcript`/`recording_url` **or** a `call_transcripts` table | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as a `communications` record on the timeline, transcript shape |
 | 5 — Automation | Expected none — `automation_runs` already exists; `executionEnabled` flips to the real per-rule flag | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, a rule **cannot** send to a DNC/non-consented lead, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
 
-Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 64 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
+Regression invariants that must hold through every phase: (1) `backend/test_migration.py` stays green (versioned, atomic, retry-safe, concurrency-safe); (2) the existing 65 backend + 63 frontend tests stay green; (3) mock-mode parity — every live endpoint has a mock implementation so the keyless demo keeps working.
 
 ### 5.5 Cross-Phase Engineering Rules
 
 1. **Migration discipline preserved:** additive columns preferred, first `iso_datetime()` inside the transaction, and any constraint-widening table rebuild (such as adding `Queued` to `communications.status`) runs transactionally under the same versioned path; `backend/test_migration.py` (atomicity/rollback/concurrency) must stay green for every schema change.
 2. **Dual-mode parity:** every new API method ships with its mock implementation so the app still runs fully keyless.
-3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (64 backend + 63 frontend tests today).
+3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite, following the Phase 1 pattern (65 backend + 63 frontend tests today).
 4. **Docs with the phase:** `docs/API_CONTRACT.md` and `docs/DATABASE_DOCUMENTATION.md` are updated as part of each phase's definition of done.
 5. **Roles unchanged:** Admin + Agent only; no new heavyweight infrastructure — provider/LLM integrations are optional env-configured adapters with mock fallbacks.
 

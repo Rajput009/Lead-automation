@@ -1,7 +1,7 @@
 # Backend database schema and function reference
 
 **Applies to:** the Flask/SQLite backend in `backend/`  
-**Canonical implementation:** `backend/app.py` (`SCHEMA`, database helpers, and API handlers)  
+**Canonical implementation:** `backend/app.py` (app factory and core routes), `backend/db.py` (`SCHEMA`, database helpers), and route modules `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/team_routes.py`, `backend/public_routes.py`  
 **Related references:** [`API_CONTRACT.md`](API_CONTRACT.md), [`CODE_REVIEW.md`](CODE_REVIEW.md)
 
 This guide describes the current database tables, constraints, relationships, supporting Python functions, and the Flask endpoint handlers. SQLite does not use stored procedures in this project; backend business logic lives in Python functions and the API route handlers.
@@ -44,7 +44,7 @@ leads 1 ─── * payments
 
 ## 3. Table schemas
 
-The schema below documents the DDL in `backend/app.py::SCHEMA`. `NOT NULL` is omitted only where a field is explicitly nullable or has no `NOT NULL` constraint.
+The schema below documents the DDL in `backend/db.py::SCHEMA`. `NOT NULL` is omitted only where a field is explicitly nullable or has no `NOT NULL` constraint.
 
 ### `users`
 
@@ -304,7 +304,9 @@ The `prevent_lead_delete_with_installment_plan` trigger protects the payment led
 - When all installments become `Paid`, the plan status changes to `Completed`.
 - Normal lead deletion is rejected with `409` whenever a plan exists; the DB trigger provides a second guard. Demo reset is a separate admin-only operation and is disabled unless `ESTATEIQ_DEMO_RESET=1` is configured.
 
-## 6. Python functions in `backend/app.py`
+## 6. Python functions (backend modules)
+
+> **Split note:** database helpers (`get_db`, `close_db`, `ensure_column`, `initialize_database`) live in `backend/db.py`; session, rate-limit, and role-guard helpers plus auth endpoints in `backend/auth_routes.py`; plan/payment endpoints in `backend/payment_routes.py`; Phase 1 CRM endpoints in `backend/crm_routes.py`; everything else remains in `backend/app.py`. The responsibilities below are unchanged.
 
 ### Database, time, and identifiers
 

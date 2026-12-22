@@ -1,4 +1,5 @@
-/* Deterministic property matching shared by mock mode; live API uses backend.matching. */
+/* Deterministic browser-side property matcher (kept for reference/parity demos);
+   the live API scores and matches through backend/matching.py. */
 (function () {
   'use strict';
   var EQ = (window.EQ = window.EQ || {});

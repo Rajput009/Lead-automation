@@ -3,7 +3,6 @@
   'use strict';
   var EQ = window.EQ;
   var U = EQ.utils;
-  if (EQ.api.mode() === 'mock') EQ.db.init();
   var existing = EQ.auth.current();
   if (existing) window.location.replace(existing.role === 'admin' ? 'pages/dashboard.html' : 'pages/agent-dashboard.html');
 
@@ -20,8 +19,7 @@
     alertBox.classList.add('show');
   }
   function clearError() { alertBox.classList.remove('auth-alert-success'); alertBox.textContent = ''; alertBox.classList.remove('show'); }
-  // Explain silent session bounces (expired token, signed out elsewhere,
-  // or a stale mock-mode session after switching to the live API).
+  // Explain silent session bounces (expired token or signed out elsewhere).
   var reason = new URLSearchParams(window.location.search).get('reason');
   if (reason === 'session') {
     showError('Your session ended or is no longer valid for this workspace. Please sign in again.');

@@ -30,6 +30,7 @@ from werkzeug.exceptions import HTTPException
 from .matching import match_properties
 from .scoring import MODEL_VERSION, ModelUnavailableError, features_from_lead, metrics as model_metrics, predict
 from .seed import seed_demo_data
+from .db import ROOT, SCHEMA, SCHEMA_VERSION, close_db, ensure_column, get_db, initialize_database
 
 if __name__ == "__main__":
     # `python -m backend.app` runs this file as __main__, but sibling route
@@ -43,7 +44,6 @@ if __name__ == "__main__":
     if _parent is not None:
         _parent.app = sys.modules[__name__]
 
-ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "instance" / "estateiq.sqlite3"
 DEFAULT_SYNTHETIC_CSV = ROOT / "ml" / "data" / "leads_synthetic.csv"
 PAKISTAN_TZ = ZoneInfo("Asia/Karachi")
@@ -114,323 +114,6 @@ EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 MAX_REMEMBERED_SESSION_SECONDS = 7 * 24 * 60 * 60
 MAX_TAB_SESSION_SECONDS = 12 * 60 * 60
 MAX_PAGE_SIZE = 5000
-SCHEMA = """
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin','agent')),
-    phone TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS password_resets (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS properties (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    location TEXT NOT NULL,
-    property_type TEXT NOT NULL,
-    purpose TEXT NOT NULL DEFAULT 'Buy',
-    price INTEGER NOT NULL CHECK(price >= 0),
-    size REAL,
-    size_unit TEXT NOT NULL DEFAULT 'sqft',
-    bedrooms INTEGER,
-    features_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'Available' CHECK(status IN ('Available','Reserved','Sold')),
-    image_url TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS leads (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL DEFAULT '',
-    phone TEXT NOT NULL DEFAULT '',
-    source TEXT NOT NULL,
-    property_type TEXT NOT NULL,
-    property_title TEXT NOT NULL,
-    location TEXT NOT NULL,
-    budget_min INTEGER NOT NULL DEFAULT 0 CHECK(budget_min >= 0),
-    budget_max INTEGER NOT NULL CHECK(budget_max > 0),
-    purpose TEXT NOT NULL,
-    timeline TEXT NOT NULL,
-    status TEXT NOT NULL,
-    temperature TEXT NOT NULL CHECK(temperature IN ('Hot','Warm','Cold')),
-    score INTEGER NOT NULL CHECK(score BETWEEN 0 AND 100),
-    probability REAL NOT NULL CHECK(probability BETWEEN 0 AND 1),
-    factors_json TEXT NOT NULL DEFAULT '[]',
-    model_version TEXT NOT NULL,
-    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    last_contact_at TEXT,
-    followups_done INTEGER NOT NULL DEFAULT 0 CHECK(followups_done >= 0),
-    required_size REAL,
-    required_bedrooms INTEGER,
-    financing_readiness TEXT NOT NULL DEFAULT 'Unknown',
-    preferred_contact_time TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL DEFAULT '',
-    lost_reason TEXT NOT NULL DEFAULT '',
-    preferred_channel TEXT NOT NULL DEFAULT '',
-    preferred_language TEXT NOT NULL DEFAULT '',
-    do_not_contact INTEGER NOT NULL DEFAULT 0 CHECK(do_not_contact IN (0,1)),
-    next_action TEXT NOT NULL DEFAULT '',
-    campaign_id TEXT REFERENCES campaigns(id) ON DELETE SET NULL,
-    priority TEXT NOT NULL DEFAULT 'Normal' CHECK(priority IN ('Low','Normal','High','Urgent')),
-    stage_entered_at TEXT,
-    last_outbound_at TEXT,
-    last_inbound_at TEXT
-);
-CREATE TABLE IF NOT EXISTS followups (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    type TEXT NOT NULL,
-    due_at TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('Pending','Completed')),
-    completed_at TEXT,
-    outcome TEXT NOT NULL DEFAULT '',
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    customer_response TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS property_matches (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
-    match_score INTEGER NOT NULL CHECK(match_score BETWEEN 0 AND 100),
-    matching_reasons_json TEXT NOT NULL DEFAULT '[]',
-    unmet_requirements_json TEXT NOT NULL DEFAULT '[]',
-    match_type TEXT NOT NULL DEFAULT 'exact' CHECK(match_type IN ('exact','alternative')),
-    generated_at TEXT NOT NULL,
-    UNIQUE(lead_id, property_id)
-);
-CREATE TABLE IF NOT EXISTS deals (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
-    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE RESTRICT,
-    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    stage TEXT NOT NULL DEFAULT 'Booking' CHECK(stage IN ('Negotiation','Booking','Closed Won','Closed Lost')),
-    agreed_price INTEGER NOT NULL CHECK(agreed_price >= 0),
-    booking_amount INTEGER NOT NULL DEFAULT 0 CHECK(booking_amount >= 0),
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS notifications (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
-    type TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    read_at TEXT
-);
-CREATE TABLE IF NOT EXISTS activities (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-    type TEXT NOT NULL,
-    text TEXT NOT NULL,
-    at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS installment_plans (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    property_title TEXT NOT NULL,
-    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
-    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
-    total_amount INTEGER NOT NULL CHECK(total_amount > 0),
-    down_payment INTEGER NOT NULL DEFAULT 0 CHECK(down_payment >= 0),
-    installments_count INTEGER NOT NULL CHECK(installments_count BETWEEN 1 AND 60),
-    frequency TEXT NOT NULL CHECK(frequency IN ('Monthly','Quarterly')),
-    start_date TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('Active','Completed')),
-    created_at TEXT NOT NULL,
-    CHECK(down_payment < total_amount)
-);
-CREATE TABLE IF NOT EXISTS installments (
-    id TEXT PRIMARY KEY,
-    plan_id TEXT NOT NULL REFERENCES installment_plans(id) ON DELETE CASCADE,
-    number INTEGER NOT NULL CHECK(number >= 0),
-    due_date TEXT NOT NULL,
-    amount INTEGER NOT NULL CHECK(amount > 0),
-    paid_amount INTEGER NOT NULL DEFAULT 0 CHECK(paid_amount >= 0),
-    status TEXT NOT NULL CHECK(status IN ('Pending','Partial','Paid')),
-    paid_date TEXT,
-    UNIQUE(plan_id, number),
-    CHECK(paid_amount <= amount)
-);
-CREATE TABLE IF NOT EXISTS payments (
-    id TEXT PRIMARY KEY,
-    installment_id TEXT NOT NULL REFERENCES installments(id) ON DELETE CASCADE,
-    plan_id TEXT NOT NULL REFERENCES installment_plans(id) ON DELETE CASCADE,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    property_id TEXT REFERENCES properties(id) ON DELETE RESTRICT,
-    deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL,
-    amount INTEGER NOT NULL CHECK(amount > 0),
-    date TEXT NOT NULL,
-    method TEXT NOT NULL,
-    reference TEXT NOT NULL DEFAULT '',
-    receipt_no TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS payment_idempotency (
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    idempotency_key TEXT NOT NULL,
-    request_hash TEXT NOT NULL,
-    response_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY(user_id,idempotency_key)
-);
-CREATE TABLE IF NOT EXISTS auth_rate_limits (
-    key_hash TEXT PRIMARY KEY,
-    window_started INTEGER NOT NULL,
-    request_count INTEGER NOT NULL CHECK(request_count >= 1)
-);
-CREATE TABLE IF NOT EXISTS campaigns (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active','Paused','Completed')),
-    notes TEXT NOT NULL DEFAULT '',
-    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pipeline_stages (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    position INTEGER NOT NULL,
-    color TEXT NOT NULL DEFAULT '',
-    is_won INTEGER NOT NULL DEFAULT 0 CHECK(is_won IN (0,1)),
-    is_lost INTEGER NOT NULL DEFAULT 0 CHECK(is_lost IN (0,1)),
-    is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS contact_consents (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email','Call')),
-    status TEXT NOT NULL CHECK(status IN ('Granted','Denied','OptedOut','Unknown')),
-    source TEXT NOT NULL DEFAULT '',
-    recorded_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-    recorded_at TEXT NOT NULL,
-    notes TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS communications (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-    channel TEXT NOT NULL CHECK(channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')),
-    direction TEXT NOT NULL CHECK(direction IN ('Outbound','Inbound','Internal')),
-    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Sent','Delivered','Read','Failed','Received')),
-    subject TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL DEFAULT '',
-    occurred_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tasks (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    title TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('Call','WhatsApp','SMS','Email','Meeting','Site Visit','Document','Escalation','General')),
-    priority TEXT NOT NULL DEFAULT 'Normal' CHECK(priority IN ('Low','Normal','High','Urgent')),
-    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','InProgress','Completed','Cancelled')),
-    due_at TEXT NOT NULL,
-    completed_at TEXT,
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tags (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    color TEXT NOT NULL DEFAULT '',
-    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS lead_tags (
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY(lead_id, tag_id)
-);
-CREATE TABLE IF NOT EXISTS automation_rules (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    trigger_type TEXT NOT NULL,
-    condition_json TEXT NOT NULL DEFAULT '{}',
-    action_json TEXT NOT NULL DEFAULT '{}',
-    is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0,1)),
-    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS automation_runs (
-    id TEXT PRIMARY KEY,
-    rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
-    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK(status IN ('Queued','Executed','Skipped','Failed')),
-    detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sla_policies (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    first_response_hours INTEGER NOT NULL DEFAULT 24 CHECK(first_response_hours > 0),
-    followup_overdue_hours INTEGER NOT NULL DEFAULT 24 CHECK(followup_overdue_hours > 0),
-    escalate_to_admin INTEGER NOT NULL DEFAULT 1 CHECK(escalate_to_admin IN (0,1)),
-    is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_leads_agent_created ON leads(agent_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_followups_agent_due ON followups(agent_id, due_at);
-CREATE INDEX IF NOT EXISTS idx_property_matches_lead ON property_matches(lead_id, match_score DESC);
-CREATE INDEX IF NOT EXISTS idx_deals_property_stage ON deals(property_id, stage);
-CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, read_at, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_activities_lead_at ON activities(lead_id, at DESC);
-CREATE INDEX IF NOT EXISTS idx_payments_lead_date ON payments(lead_id, date DESC);
-CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window ON auth_rate_limits(window_started);
-CREATE INDEX IF NOT EXISTS idx_pipeline_stages_position ON pipeline_stages(position);
-CREATE INDEX IF NOT EXISTS idx_consents_lead ON contact_consents(lead_id, recorded_at DESC);
-CREATE INDEX IF NOT EXISTS idx_communications_lead_occurred ON communications(lead_id, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_agent_due ON tasks(agent_id, due_at);
-CREATE INDEX IF NOT EXISTS idx_tasks_lead ON tasks(lead_id, due_at);
-CREATE INDEX IF NOT EXISTS idx_lead_tags_tag ON lead_tags(tag_id);
-CREATE INDEX IF NOT EXISTS idx_automation_runs_lead ON automation_runs(lead_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id);
-CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact);
-CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
-BEFORE DELETE ON leads
-WHEN EXISTS (SELECT 1 FROM installment_plans WHERE lead_id=OLD.id)
-BEGIN
-    SELECT RAISE(ABORT, 'Lead has an installment plan and cannot be deleted.');
-END;
-"""
 
 
 class ApiError(Exception):
@@ -481,161 +164,14 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
 
 
-def get_db() -> sqlite3.Connection:
-    if "db" not in g:
-        path = str(current_app.config["DATABASE"])
-        if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
-        g.db = conn
-    return g.db
 
 
-def close_db(_error: BaseException | None = None) -> None:
-    conn = g.pop("db", None)
-    if conn is not None:
-        conn.close()
 
 
-def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
-    """Small forward-only migration for existing EstateIQ SQLite databases."""
-    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    if column not in columns:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
-SCHEMA_VERSION = 2
 
 
-def initialize_database(app: Flask) -> None:
-    path = str(app.config["DATABASE"])
-    if path != ":memory:":
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    if path != ":memory:":
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
-                conn.close()
-                raise
-            # Another initializer holds SQLite; it can enable WAL before releasing the lock.
-            # BEGIN IMMEDIATE below still waits and serializes the actual migration.
-
-    migration_schema = SCHEMA + """
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL
-);
-"""
-    try:
-        # SQLite DDL is transactional. BEGIN IMMEDIATE serializes concurrent migrators;
-        # schema, versioning, optional synthetic seeding, and repairs share one transaction.
-        conn.executescript("BEGIN IMMEDIATE;\n" + migration_schema)
-
-        # CREATE TABLE IF NOT EXISTS does not upgrade pre-existing tables.
-        ensure_column(conn, "leads", "required_size", "REAL")
-        ensure_column(conn, "leads", "required_bedrooms", "INTEGER")
-        ensure_column(conn, "leads", "financing_readiness", "TEXT NOT NULL DEFAULT 'Unknown'")
-        ensure_column(conn, "leads", "preferred_contact_time", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "leads", "outcome", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "leads", "lost_reason", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "followups", "customer_response", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "installment_plans", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
-        ensure_column(conn, "installment_plans", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
-        ensure_column(conn, "payments", "property_id", "TEXT REFERENCES properties(id) ON DELETE RESTRICT")
-        ensure_column(conn, "payments", "deal_id", "TEXT REFERENCES deals(id) ON DELETE SET NULL")
-        # Phase 1 CRM foundation columns on leads (existing databases).
-        ensure_column(conn, "leads", "preferred_channel", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "leads", "preferred_language", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "leads", "do_not_contact", "INTEGER NOT NULL DEFAULT 0 CHECK(do_not_contact IN (0,1))")
-        ensure_column(conn, "leads", "next_action", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(conn, "leads", "campaign_id", "TEXT REFERENCES campaigns(id) ON DELETE SET NULL")
-        ensure_column(conn, "leads", "priority", "TEXT NOT NULL DEFAULT 'Normal' CHECK(priority IN ('Low','Normal','High','Urgent'))")
-        ensure_column(conn, "leads", "stage_entered_at", "TEXT")
-        ensure_column(conn, "leads", "last_outbound_at", "TEXT")
-        ensure_column(conn, "leads", "last_inbound_at", "TEXT")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
-        # One-shot data migration flag: backfills below must run only when this
-        # version is first applied so retries stay no-ops (migration atomicity tests).
-        v2_first_apply = (
-            conn.execute("SELECT 1 FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)).fetchone() is None
-        )
-        conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (?,?)", (SCHEMA_VERSION, iso_datetime()))
-        # Phase 1 seed data: configurable pipeline, default SLA, starter (disabled) automation rules, starter tags.
-        _now = iso_datetime()
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
-            for _name, _pos, _color, _won, _lost in DEFAULT_PIPELINE_STAGES:
-                conn.execute(
-                    "INSERT OR IGNORE INTO pipeline_stages (id,name,position,color,is_won,is_lost,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (make_id("stage"), _name, _pos, _color, _won, _lost, 1, _now, _now),
-                )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0] == 0:
-            conn.execute(
-                "INSERT OR IGNORE INTO sla_policies (id,name,first_response_hours,followup_overdue_hours,escalate_to_admin,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                (make_id("sla"), "Default SLA", 24, 24, 1, 1, _now, _now),
-            )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0] == 0:
-            _starter_rules = [
-                ("New lead → create first-contact task", "lead_created", {"stage": "New"}, {"action": "create_task", "taskType": "Call", "dueHours": 24}),
-                ("High-score lead → draft welcome message", "lead_created", {"minScore": 70}, {"action": "create_draft", "channel": "WhatsApp"}),
-                ("No response → schedule follow-up", "no_response", {"hours": 48}, {"action": "create_followup", "type": "Call"}),
-                ("Opt-out → mark do-not-contact", "opt_out", {}, {"action": "set_dnc"}),
-            ]
-            for _rname, _trigger, _cond, _act in _starter_rules:
-                conn.execute(
-                    "INSERT INTO automation_rules (id,name,trigger_type,condition_json,action_json,is_active,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (make_id("rule"), _rname, _trigger, json.dumps(_cond), json.dumps(_act), 0, None, _now, _now),
-                )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0:
-            for _tag, _color in [("Hot", "#e5484d"), ("VIP", "#7c3aed"), ("Investor", "#2563eb"), ("Ready to Buy", "#059669")]:
-                conn.execute(
-                    "INSERT OR IGNORE INTO tags (id,name,color,created_by,created_at) VALUES (?,?,?,?,?)",
-                    (make_id("tag"), _tag, _color, None, _now),
-                )
-        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            seed_demo_data(
-                conn,
-                csv_path=Path(app.config["SYNTHETIC_CSV"]),
-                password_hasher=hash_password,
-                iterations=app.config["PASSWORD_ITERATIONS"],
-                commit=False,
-            )
-        if v2_first_apply:
-            # One-shot v2 data migration: give every lead a stage-entry timestamp
-            # (and every seeded lead one too) so SLA timers have a start point.
-            conn.execute("UPDATE leads SET stage_entered_at=created_at WHERE stage_entered_at IS NULL")
-        # Repair denormalized owner columns left stale by pre-fix lead transfers.
-        # The activities table is intentionally untouched: its agent_id is audit history.
-        conn.execute(
-            """UPDATE followups SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)
-               WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=followups.lead_id)"""
-        )
-        conn.execute(
-            """UPDATE installment_plans SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)
-               WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=installment_plans.lead_id)"""
-        )
-        conn.execute(
-            """UPDATE tasks SET agent_id=(SELECT leads.agent_id FROM leads WHERE leads.id=tasks.lead_id)
-               WHERE agent_id<>(SELECT leads.agent_id FROM leads WHERE leads.id=tasks.lead_id)"""
-        )
-        conn.commit()
-    except Exception:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass  # preserve the original migration failure; close releases the connection
-        finally:
-            conn.close()
-        raise
-    conn.close()
 
 
 def parse_json_object() -> dict[str, Any]:
@@ -745,113 +281,14 @@ def list_response(
     return jsonify(result)
 
 
-def session_ttl_seconds(remember_me: bool) -> int:
-    remembered = min(
-        MAX_REMEMBERED_SESSION_SECONDS,
-        max(1, int(current_app.config["TOKEN_TTL_SECONDS"])),
-    )
-    if remember_me:
-        return remembered
-    tab_ttl = min(
-        MAX_TAB_SESSION_SECONDS,
-        max(1, int(current_app.config["NON_REMEMBERED_TOKEN_TTL_SECONDS"])),
-    )
-    return min(remembered, tab_ttl)
 
 
-def client_ip_address() -> str:
-    """Resolve a client address only through explicitly trusted proxies.
-
-    Proxies must replace (not append untrusted client values to) the forwarded
-    header. ``TRUSTED_PROXY_COUNT`` controls how many rightmost proxy hops are
-    trusted; with the default zero, forwarded headers are ignored.
-    """
-    remote = request.remote_addr or "unknown"
-    trusted_count = max(0, int(current_app.config.get("TRUSTED_PROXY_COUNT", 0)))
-    if trusted_count <= 0:
-        return remote
-    raw_forwarded = request.headers.get("X-Forwarded-For", "")
-    forwarded: list[str] = []
-    for item in raw_forwarded.split(","):
-        candidate = item.strip()
-        if not candidate:
-            continue
-        try:
-            forwarded.append(str(ipaddress.ip_address(candidate)))
-        except ValueError:
-            continue
-    if not forwarded:
-        return remote
-    chain = forwarded + [remote]
-    client_index = max(0, len(chain) - trusted_count - 1)
-    return chain[client_index]
 
 
-def _auth_rate_limit_key(scope: str) -> str:
-    client_address = client_ip_address()
-    secret = current_app.config["AUTH_RATE_LIMIT_HASH_SECRET"]
-    if isinstance(secret, str):
-        secret = secret.encode("utf-8")
-    key_material = f"{scope}\0{client_address}".encode("utf-8")
-    return hmac.new(secret, key_material, hashlib.sha256).hexdigest()
 
 
-def enforce_auth_rate_limit(scope: str, *, check_only: bool = False) -> None:
-    """Apply a persistent per-client fixed-window limit.
-
-    Public registration/recovery requests count on every attempt. Login calls
-    this in check-only mode before auth, then records only failed credentials.
-    """
-    window_seconds = max(1, int(current_app.config["AUTH_RATE_LIMIT_WINDOW_SECONDS"]))
-    max_attempts = max(1, int(current_app.config[f"{scope.upper()}_RATE_LIMIT_ATTEMPTS"]))
-    key_hash = _auth_rate_limit_key(scope)
-    now = int(utc_now().timestamp())
-    conn = get_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT window_started,request_count FROM auth_rate_limits WHERE key_hash=?",
-            (key_hash,),
-        ).fetchone()
-        expired = row is None or now >= int(row["window_started"]) + window_seconds
-        if not expired and int(row["request_count"]) >= max_attempts:
-            retry_after = max(1, int(row["window_started"]) + window_seconds - now)
-            conn.commit()
-            label = {"login": "sign-in", "register": "registration", "forgot": "password reset", "reset": "password reset"}.get(scope, "request")
-            raise ApiError(
-                f"Too many {label} attempts. Try again in {retry_after} seconds.",
-                429,
-                {"Retry-After": str(retry_after)},
-            )
-        if not check_only:
-            if expired:
-                conn.execute(
-                    """INSERT INTO auth_rate_limits (key_hash,window_started,request_count) VALUES (?,?,1)
-                       ON CONFLICT(key_hash) DO UPDATE SET window_started=excluded.window_started,request_count=1""",
-                    (key_hash, now),
-                )
-            else:
-                conn.execute(
-                    "UPDATE auth_rate_limits SET request_count=request_count+1 WHERE key_hash=?",
-                    (key_hash,),
-                )
-        conn.execute("DELETE FROM auth_rate_limits WHERE window_started<?", (now - 2 * window_seconds,))
-        conn.commit()
-    except ApiError:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    except sqlite3.Error:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
 
 
-def clear_auth_rate_limit(scope: str) -> None:
-    key_hash = _auth_rate_limit_key(scope)
-    conn = get_db()
-    conn.execute("DELETE FROM auth_rate_limits WHERE key_hash=?", (key_hash,))
-    conn.commit()
 
 
 def parse_date(value: Any, field: str) -> str:
@@ -1304,54 +741,10 @@ def lead_matching_response(conn: sqlite3.Connection, lead_id: str, *, limit: int
 SESSION_COOKIE_NAME = "estateiq_session"
 
 
-def require_auth(fn: Callable) -> Callable:
-    """Accept bearer/custom token headers first, then the HttpOnly session cookie."""
-
-    @wraps(fn)
-    def wrapped(*args: Any, **kwargs: Any):
-        header = request.headers.get("Authorization", "")
-        scheme, _, bearer_token = header.partition(" ")
-        candidates: list[tuple[str, str]] = []
-        if scheme.lower() == "bearer" and bearer_token.strip():
-            candidates.append(("authorization", bearer_token.strip()))
-        x_token = (request.headers.get("X-EstateIQ-Token") or "").strip()
-        if x_token:
-            candidates.append(("x-token", x_token))
-        cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
-        if cookie_token:
-            candidates.append(("cookie", cookie_token))
-        if not candidates:
-            current_app.logger.info("Auth rejected (no bearer): %s %s", request.method, request.path)
-            raise ApiError("Authentication required. Sign in and retry.", 401)
-        conn = get_db()
-        now = iso_datetime()
-        for _, token in candidates:
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            row = conn.execute(
-                """SELECT users.* FROM sessions
-                   JOIN users ON users.id=sessions.user_id
-                   WHERE sessions.token_hash=? AND sessions.expires_at>? AND users.active=1""",
-                (token_hash, now),
-            ).fetchone()
-            if row is not None:
-                g.current_user = row
-                return fn(*args, **kwargs)
-            # The presented token did not authenticate: drop its row if it is
-            # an expired/revoked leftover, then try the next candidate.
-            conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
-            conn.commit()
-        current_app.logger.info("Auth rejected (unknown/expired token): %s %s", request.method, request.path)
-        raise ApiError("Your session is invalid or has expired. Please sign in again.", 401)
-    return wrapped
 
 
-def current_user() -> sqlite3.Row:
-    return g.current_user
 
 
-def require_admin() -> None:
-    if current_user()["role"] != "admin":
-        raise ApiError("Administrator access is required for this action.", 403)
 
 
 def active_agent(conn: sqlite3.Connection, agent_id: str) -> sqlite3.Row:
@@ -1378,16 +771,6 @@ def active_stage_names(conn: sqlite3.Connection) -> set[str]:
     return names if names else set(LEAD_STATUSES)
 
 
-def get_visible_plan(conn: sqlite3.Connection, plan_id: str) -> sqlite3.Row:
-    row = conn.execute(
-        """SELECT p.*,l.agent_id AS lead_agent_id
-           FROM installment_plans p JOIN leads l ON l.id=p.lead_id WHERE p.id=?""",
-        (plan_id,),
-    ).fetchone()
-    user = current_user()
-    if row is None or (user["role"] != "admin" and (row["agent_id"] != user["id"] or row["lead_agent_id"] != user["id"])):
-        raise ApiError("Installment plan not found.", 404)
-    return row
 
 
 def property_values(data: dict[str, Any], *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1438,45 +821,6 @@ def default_stage_name(conn: sqlite3.Connection | None) -> str:
     return DEFAULT_PIPELINE_STAGES[0][0]
 
 
-def sync_lead_contact_clocks(conn: sqlite3.Connection, lead_id: str) -> None:
-    """Recompute a lead's last-inbound / last-outbound / last-contact clocks
-    from history.
-
-    Qualifying outbound = communications that represent an actual contact
-    attempt (Logged/Sent/Delivered/Read — Draft and Failed never move the
-    clock) plus Completed follow-ups, so a quick-log stamp survives later
-    edits. Rebuilding from history means draft saves, record edits, status
-    reverts and deletions can never corrupt the SLA first-response clock.
-    Timestamps are canonical UTC ISO strings, so string comparison orders them.
-    """
-
-    def _latest(*values: str | None) -> str | None:
-        best: str | None = None
-        for value in values:
-            if value and (best is None or value > best):
-                best = value
-        return best
-
-    outbound = conn.execute(
-        """SELECT MAX(occurred_at) FROM communications
-           WHERE lead_id=? AND direction='Outbound'
-             AND status IN ('Logged','Sent','Delivered','Read')""",
-        (lead_id,),
-    ).fetchone()[0]
-    followups = conn.execute(
-        "SELECT MAX(completed_at) FROM followups WHERE lead_id=? AND status='Completed'",
-        (lead_id,),
-    ).fetchone()[0]
-    inbound = conn.execute(
-        "SELECT MAX(occurred_at) FROM communications WHERE lead_id=? AND direction='Inbound'",
-        (lead_id,),
-    ).fetchone()[0]
-    last_outbound = _latest(outbound, followups)
-    last_contact = _latest(last_outbound, inbound)
-    conn.execute(
-        "UPDATE leads SET last_outbound_at=?, last_inbound_at=?, last_contact_at=?, updated_at=? WHERE id=?",
-        (last_outbound, inbound, last_contact, iso_datetime(), lead_id),
-    )
 
 
 def build_lead_values(
@@ -1638,7 +982,39 @@ def insert_lead_record(conn: sqlite3.Connection, values: dict[str, Any], assigne
     return saved
 
 
+
+
+from .auth_routes import current_user, require_admin, require_auth
+# ^ module-level binding: helpers such as get_visible_lead (defined above) call
+#   current_user() at request time; auth_routes imports only names defined
+#   earlier in this module, so this circular import resolves safely.
+
+# Backward-compatible re-exports: sibling route modules and tests import these
+# helpers from backend.app, but they now live in backend.auth_routes (imported
+# lazily here so auth_routes can itself import shared helpers from this module).
+_AUTH_ROUTE_HELPERS = {
+    "clear_auth_rate_limit",
+    "client_ip_address",
+    "current_user",
+    "enforce_auth_rate_limit",
+    "require_admin",
+    "require_auth",
+    "session_ttl_seconds",
+}
+
+
+def __getattr__(name: str):
+    if name in _AUTH_ROUTE_HELPERS:
+        from . import auth_routes
+
+        return getattr(auth_routes, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def create_app(config: dict[str, Any] | None = None) -> Flask:
+    from .crm_routes import register_crm_routes
+    from .payment_routes import register_payment_routes
+    from .auth_routes import current_user, require_admin, require_auth, register_auth_routes
     app = Flask(__name__)
     app.logger.setLevel(logging.INFO)
     app.config.from_mapping(
@@ -1698,185 +1074,11 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         conn.execute("SELECT 1").fetchone()
         return jsonify({"status": "ok", "service": "estateiq-api", "database": "sqlite", "model": MODEL_VERSION})
 
-    @app.post("/api/auth/login")
-    def login():
-        enforce_auth_rate_limit("login", check_only=True)
-        data = parse_json_object()
-        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
-        password = str(data.get("password") or "")
-        remember_me = data.get("rememberMe", True)
-        if not isinstance(remember_me, bool):
-            raise ApiError("rememberMe must be true or false.")
-        if len(password) > 1024:
-            enforce_auth_rate_limit("login")
-            raise ApiError("Email or password is incorrect.", 401)
-        conn = get_db()
-        user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-        if user_row is None or not user_row["active"] or not verify_password(password, user_row["password_hash"]):
-            enforce_auth_rate_limit("login")
-            raise ApiError("Email or password is incorrect.", 401)
-        token = secrets.token_urlsafe(36)
-        now = utc_now()
-        expires = now + timedelta(seconds=session_ttl_seconds(remember_me))
-        expires_at = iso_datetime(expires)
-        conn.execute("DELETE FROM sessions WHERE expires_at<=?", (iso_datetime(now),))
-        conn.execute(
-            "INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES (?,?,?,?)",
-            (hashlib.sha256(token.encode("utf-8")).hexdigest(), user_row["id"], iso_datetime(now), expires_at),
-        )
-        conn.commit()
-        clear_auth_rate_limit("login")
-        current_app.logger.info("Login issued session for user_id=%s", user_row["id"])
-        resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
-        resp.set_cookie(
-            SESSION_COOKIE_NAME,
-            token,
-            httponly=True,
-            samesite="Lax",
-            max_age=session_ttl_seconds(remember_me),
-            path="/",
-        )
-        return resp
 
-    @app.post("/api/auth/register")
-    def register():
-        enforce_auth_rate_limit("register")
-        data = parse_json_object()
-        name = clean_text(data.get("name"), "Name", required=True, max_length=100)
-        if len(name) < 2:
-            raise ApiError("Name must contain at least 2 characters.")
-        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
-        if not EMAIL_PATTERN.fullmatch(email):
-            raise ApiError("Enter a valid email address.")
-        password = str(data.get("password") or "")
-        if len(password) < 8 or len(password) > 1024:
-            raise ApiError("Password must be at least 8 characters and no more than 1024 characters.")
-        phone = clean_text(data.get("phone"), "Phone number", max_length=40)
-        conn = get_db()
-        user_id = make_id("user")
-        created_at = iso_datetime()
-        try:
-            conn.execute(
-                """INSERT INTO users (id,name,email,password_hash,role,phone,title,active,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (user_id, name, email, hash_password(password), "agent", phone, "Sales Agent", 1, created_at),
-            )
-            token = secrets.token_urlsafe(36)
-            expires_at = iso_datetime(utc_now() + timedelta(seconds=session_ttl_seconds(True)))
-            conn.execute(
-                "INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES (?,?,?,?)",
-                (hashlib.sha256(token.encode("utf-8")).hexdigest(), user_id, created_at, expires_at),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("An account with this email already exists.", 409) from None
-        user_row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        resp = jsonify({"user": serialize_user(user_row), "token": token, "expiresAt": expires_at})
-        resp.set_cookie(
-            SESSION_COOKIE_NAME,
-            token,
-            httponly=True,
-            samesite="Lax",
-            max_age=session_ttl_seconds(True),
-            path="/",
-        )
-        return resp, 201
 
-    @app.get("/api/auth/me")
-    @require_auth
-    def current_session_user():
-        return jsonify(serialize_user(current_user()))
 
-    @app.post("/api/auth/logout")
-    @require_auth
-    def logout():
-        header = request.headers.get("Authorization", "")
-        scheme, _, bearer_token = header.partition(" ")
-        tokens = set()
-        if scheme.lower() == "bearer" and bearer_token.strip():
-            tokens.add(bearer_token.strip())
-        x_token = (request.headers.get("X-EstateIQ-Token") or "").strip()
-        if x_token:
-            tokens.add(x_token)
-        cookie_token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
-        if cookie_token:
-            tokens.add(cookie_token)
-        for token in tokens:
-            get_db().execute(
-                "DELETE FROM sessions WHERE token_hash=?",
-                (hashlib.sha256(token.encode("utf-8")).hexdigest(),),
-            )
-        get_db().commit()
-        resp = jsonify({"success": True})
-        resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
-        return resp
 
-    @app.post("/api/auth/forgot")
-    def forgot_password():
-        """Issue a reset token; expose it only when local demo delivery is enabled."""
-        enforce_auth_rate_limit("forgot")
-        data = parse_json_object()
-        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
-        conn = get_db()
-        user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-        dev_code = None
-        if user_row is not None and user_row["active"]:
-            token = secrets.token_urlsafe(24)
-            now = utc_now()
-            conn.execute(
-                "DELETE FROM password_resets WHERE user_id=? OR expires_at<=?",
-                (user_row["id"], iso_datetime(now)),
-            )
-            conn.execute(
-                "INSERT INTO password_resets (id,user_id,token_hash,created_at,expires_at) VALUES (?,?,?,?,?)",
-                (
-                    make_id("reset"),
-                    user_row["id"],
-                    hashlib.sha256(token.encode("utf-8")).hexdigest(),
-                    iso_datetime(now),
-                    iso_datetime(now + timedelta(minutes=30)),
-                ),
-            )
-            conn.commit()
-            if current_app.config.get("DEMO_RESET_ENABLED", False):
-                dev_code = token
-        response = {
-            "ok": True,
-            "message": "If that email exists in this workspace, a reset code has been issued.",
-        }
-        if current_app.config.get("DEMO_RESET_ENABLED", False):
-            response["devCode"] = dev_code
-        return jsonify(response)
 
-    @app.post("/api/auth/reset")
-    def reset_password():
-        enforce_auth_rate_limit("reset")
-        data = parse_json_object()
-        email = clean_text(data.get("email"), "Email", required=True, max_length=254).lower()
-        code = str(data.get("code") or "").strip()
-        password = str(data.get("newPassword") or "")
-        if not code:
-            raise ApiError("Enter the reset code.")
-        if len(password) < 8 or len(password) > 1024:
-            raise ApiError("Password must be at least 8 characters and no more than 1024 characters.")
-        conn = get_db()
-        user_row = conn.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-        token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
-        row = None
-        if user_row is not None:
-            row = conn.execute(
-                "SELECT * FROM password_resets WHERE user_id=? AND token_hash=? AND expires_at>?",
-                (user_row["id"], token_hash, iso_datetime()),
-            ).fetchone()
-        if row is None:
-            raise ApiError("That reset code is invalid or has expired.", 400)
-        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(password), user_row["id"]))
-        conn.execute("DELETE FROM password_resets WHERE user_id=?", (user_row["id"],))
-        conn.execute("DELETE FROM sessions WHERE user_id=?", (user_row["id"],))
-        conn.commit()
-        current_app.logger.info("Password reset completed email=%s", email)
-        return jsonify({"ok": True, "message": "Password updated. Sign in with your new password."})
 
     @app.get("/api/backup")
     @require_auth
@@ -2574,1101 +1776,73 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     # Phase 1 — pipeline settings (admin-configurable stages)
     # ------------------------------------------------------------------
 
-    @app.get("/api/pipeline/stages")
-    @require_auth
-    def get_pipeline_stages():
-        conn = get_db()
-        include_inactive = request.args.get("includeInactive", "").lower() in {"1", "true", "yes"}
-        sql = "SELECT * FROM pipeline_stages"
-        if not include_inactive:
-            sql += " WHERE is_active=1"
-        sql += " ORDER BY position,name"
-        return jsonify([serialize_pipeline_stage(row) for row in conn.execute(sql).fetchall()])
 
-    def _stage_payload(data: dict[str, Any], *, existing: sqlite3.Row | None = None) -> dict[str, Any]:
-        name = clean_text(data.get("name") if "name" in data else (existing["name"] if existing else None), "Stage name", required=True, max_length=60)
-        position_raw = data.get("position") if "position" in data else (existing["position"] if existing else None)
-        position = parse_integer(position_raw, "Position", minimum=1, maximum=200, default=1)
-        color = clean_text(data.get("color") if "color" in data else (existing["color"] if existing else ""), "Color", max_length=20)
-        if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-            raise ApiError("Color must be a hex value like #4d8de8.")
-        is_won = 1 if bool(data.get("isWon", existing["is_won"] if existing else 0)) else 0
-        is_lost = 1 if bool(data.get("isLost", existing["is_lost"] if existing else 0)) else 0
-        if is_won and is_lost:
-            raise ApiError("A stage cannot be both Won and Lost.")
-        is_active = 1 if bool(data.get("isActive", existing["is_active"] if existing else 1)) else 0
-        return {"name": name, "position": position, "color": color, "is_won": is_won, "is_lost": is_lost, "is_active": is_active}
 
-    @app.post("/api/pipeline/stages")
-    @require_auth
-    def create_pipeline_stage():
-        require_admin()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            values = _stage_payload(parse_json_object())
-            now = iso_datetime()
-            stage_id = make_id("stage")
-            # Insert-into-list semantics keep positions unique: clamp to the end,
-            # then shift every stage at/after the target position one slot up.
-            total = conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0]
-            position = min(values["position"], total + 1)
-            conn.execute(
-                "UPDATE pipeline_stages SET position=position+1, updated_at=? WHERE position>=?",
-                (now, position),
-            )
-            conn.execute(
-                """INSERT INTO pipeline_stages (id,name,position,color,is_won,is_lost,is_active,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (stage_id, values["name"], position, values["color"], values["is_won"], values["is_lost"], values["is_active"], now, now),
-            )
-            row = conn.execute("SELECT * FROM pipeline_stages WHERE id=?", (stage_id,)).fetchone()
-            record_activity(conn, None, current_user()["id"], "pipeline_updated", f"Pipeline stage created: {values['name']}", at=now)
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("A stage with that name already exists.", 409) from None
-        return jsonify(serialize_pipeline_stage(row)), 201
 
-    @app.patch("/api/pipeline/stages/<stage_id>")
-    @require_auth
-    def update_pipeline_stage(stage_id: str):
-        require_admin()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("SELECT * FROM pipeline_stages WHERE id=?", (stage_id,)).fetchone()
-            if existing is None:
-                raise ApiError("Stage not found.", 404)
-            values = _stage_payload(parse_json_object(), existing=existing)
-            if not values["is_active"] and existing["is_active"]:
-                active_count = conn.execute(
-                    "SELECT COUNT(*) FROM pipeline_stages WHERE is_active=1"
-                ).fetchone()[0]
-                if active_count <= 1:
-                    raise ApiError("The pipeline must keep at least one active stage.", 409)
-            if not values["is_active"]:
-                in_use = conn.execute("SELECT COUNT(*) FROM leads WHERE status=?", (existing["name"],)).fetchone()[0]
-                if in_use:
-                    raise ApiError(f"Cannot deactivate '{existing['name']}': {in_use} lead(s) are in this stage.", 409)
-            now = iso_datetime()
-            old_name = existing["name"]
-            # Moving a stage repositions its neighbours so positions stay unique:
-            # everything strictly between the old and new slot shifts one step.
-            total = conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0]
-            new_position = min(values["position"], total)
-            old_position = existing["position"]
-            if new_position != old_position:
-                if new_position < old_position:
-                    conn.execute(
-                        "UPDATE pipeline_stages SET position=position+1, updated_at=? WHERE id<>? AND position>=? AND position<?",
-                        (now, stage_id, new_position, old_position),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE pipeline_stages SET position=position-1, updated_at=? WHERE id<>? AND position>? AND position<=?",
-                        (now, stage_id, old_position, new_position),
-                    )
-            conn.execute(
-                """UPDATE pipeline_stages SET name=?,position=?,color=?,is_won=?,is_lost=?,is_active=?,updated_at=? WHERE id=?""",
-                (values["name"], new_position, values["color"], values["is_won"], values["is_lost"], values["is_active"], now, stage_id),
-            )
-            if values["name"] != old_name:
-                # Keep existing leads on the renamed stage.
-                conn.execute("UPDATE leads SET status=?,updated_at=? WHERE status=?", (values["name"], now, old_name))
-            record_activity(conn, None, current_user()["id"], "pipeline_updated", f"Pipeline stage updated: {values['name']}", at=now)
-            row = conn.execute("SELECT * FROM pipeline_stages WHERE id=?", (stage_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("A stage with that name already exists.", 409) from None
-        return jsonify(serialize_pipeline_stage(row))
 
-    @app.delete("/api/pipeline/stages/<stage_id>")
-    @require_auth
-    def delete_pipeline_stage(stage_id: str):
-        require_admin()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("SELECT * FROM pipeline_stages WHERE id=?", (stage_id,)).fetchone()
-            if existing is None:
-                raise ApiError("Stage not found.", 404)
-            if conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] <= 1:
-                raise ApiError("The pipeline must keep at least one stage.", 409)
-            if existing["is_active"] and conn.execute(
-                "SELECT COUNT(*) FROM pipeline_stages WHERE is_active=1"
-            ).fetchone()[0] <= 1:
-                raise ApiError("The pipeline must keep at least one active stage.", 409)
-            in_use = conn.execute("SELECT COUNT(*) FROM leads WHERE status=?", (existing["name"],)).fetchone()[0]
-            if in_use:
-                raise ApiError(f"Cannot delete '{existing['name']}': {in_use} lead(s) are in this stage. Deactivate it instead.", 409)
-            conn.execute("DELETE FROM pipeline_stages WHERE id=?", (stage_id,))
-            record_activity(conn, None, current_user()["id"], "pipeline_updated", f"Pipeline stage deleted: {existing['name']}")
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify({"deleted": True})
 
-    @app.post("/api/pipeline/stages/reorder")
-    @require_auth
-    def reorder_pipeline_stages():
-        require_admin()
-        data = parse_json_object()
-        order = data.get("order")
-        if not isinstance(order, list) or not order:
-            raise ApiError("Provide an order array of stage ids.")
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            now = iso_datetime()
-            known = {row["id"] for row in conn.execute("SELECT id FROM pipeline_stages").fetchall()}
-            given = [str(item) for item in order]
-            if set(given) != known or len(given) != len(known):
-                raise ApiError("order must contain every stage id exactly once.")
-            for position, stage_id in enumerate(given, start=1):
-                conn.execute("UPDATE pipeline_stages SET position=?,updated_at=? WHERE id=?", (position, now, stage_id))
-            record_activity(conn, None, current_user()["id"], "pipeline_updated", "Pipeline stages reordered")
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        rows = conn.execute("SELECT * FROM pipeline_stages ORDER BY position,name").fetchall()
-        return jsonify([serialize_pipeline_stage(row) for row in rows])
 
     # ------------------------------------------------------------------
     # Phase 1 — general tasks (separate from legacy follow-ups)
     # ------------------------------------------------------------------
 
-    @app.get("/api/tasks")
-    @require_auth
-    def get_tasks():
-        conn = get_db()
-        clauses: list[str] = []
-        args: list[Any] = []
-        user = current_user()
-        if user["role"] != "admin":
-            clauses.append("t.agent_id=?")
-            args.append(user["id"])
-            clauses.append("EXISTS (SELECT 1 FROM leads owned WHERE owned.id=t.lead_id AND owned.agent_id=?)")
-            args.append(user["id"])
-        elif request.args.get("agentId"):
-            clauses.append("t.agent_id=?")
-            args.append(request.args["agentId"])
-        lead_id = request.args.get("leadId", "").strip()
-        if lead_id:
-            clauses.append("t.lead_id=?")
-            args.append(lead_id)
-        status = request.args.get("status", "").strip()
-        today = local_today().isoformat()
-        if status in TASK_STATUSES:
-            clauses.append("t.status=?")
-            args.append(status)
-        elif status == "Overdue":
-            clauses.extend(["t.status IN ('Pending','InProgress')", "date(t.due_at,'+5 hours')<?"])
-            args.append(today)
-        elif status:
-            raise ApiError("status must be Pending, InProgress, Completed, Cancelled or Overdue.")
-        priority = request.args.get("priority", "").strip()
-        if priority:
-            clauses.append("t.priority=?")
-            args.append(enum_value(priority, "Priority", TASK_PRIORITIES))
-        task_type = request.args.get("type", "").strip()
-        if task_type:
-            clauses.append("t.type=?")
-            args.append(enum_value(task_type, "Type", TASK_TYPES))
-        search = request.args.get("q", "").strip()
-        if search:
-            clauses.append("(t.title LIKE ? OR t.notes LIKE ?)")
-            args.extend([f"%{search}%", f"%{search}%"])
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        select_sql = f"SELECT t.* FROM tasks t{where} ORDER BY CASE t.status WHEN 'Completed' THEN 1 WHEN 'Cancelled' THEN 2 ELSE 0 END,t.due_at,t.id"
-        return list_response(
-            conn,
-            select_sql,
-            f"SELECT COUNT(*) FROM tasks t{where}",
-            args,
-            serialize_task,
-            parse_pagination(default_page_size=50),
-        )
 
-    def _task_values(data: dict[str, Any], *, existing: sqlite3.Row | None = None) -> dict[str, Any]:
-        merged: dict[str, Any] = dict(existing) if existing else {}
-        merged.update(data)
-        title = clean_text(merged.get("title"), "Title", required=True, max_length=200)
-        task_type = enum_value(merged.get("type", "General"), "Task type", TASK_TYPES, default="General")
-        priority = enum_value(merged.get("priority", "Normal"), "Priority", TASK_PRIORITIES, default="Normal")
-        status = enum_value(merged.get("status", "Pending"), "Status", TASK_STATUSES, default="Pending")
-        # Existing rows carry snake_case due_at; payloads use camelCase dueAt.
-        # tasks.due_at is NOT NULL, so a due date is required on create; a partial
-        # PATCH (no dueAt key) falls back to the stored row value. Explicit null or
-        # an unparseable value is rejected by parse_timestamp.
-        raw_due = merged.get("dueAt") if "dueAt" in merged else merged.get("due_at")
-        due_at = parse_timestamp(raw_due, "Due date")
-        notes = clean_text(merged.get("notes"), "Notes", max_length=2000)
-        return {"title": title, "type": task_type, "priority": priority, "status": status, "due_at": due_at, "notes": notes}
 
-    @app.post("/api/tasks")
-    @require_auth
-    def create_task():
-        data = parse_json_object()
-        lead_id = clean_text(data.get("leadId"), "Lead", required=True, max_length=100)
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            lead = get_visible_lead(conn, lead_id)
-            values = _task_values(data)
-            now = iso_datetime()
-            task_id = make_id("task")
-            completed_at = now if values["status"] == "Completed" else None
-            conn.execute(
-                """INSERT INTO tasks (id,lead_id,agent_id,title,type,priority,status,due_at,completed_at,notes,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (task_id, lead_id, lead["agent_id"], values["title"], values["type"], values["priority"], values["status"], values["due_at"], completed_at, values["notes"], now, now),
-            )
-            record_activity(conn, lead_id, current_user()["id"], "task_created", f"Task created: {values['title']}", at=now)
-            if completed_at is not None:
-                record_activity(conn, lead_id, current_user()["id"], "task_completed", f"Task completed: {values['title']}", at=now)
-            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("The task could not be saved because it conflicts with existing data.", 409) from None
-        return jsonify(serialize_task(row)), 201
 
-    @app.patch("/api/tasks/<task_id>")
-    @require_auth
-    def update_task(task_id: str):
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT t.*,l.agent_id AS lead_agent_id FROM tasks t JOIN leads l ON l.id=t.lead_id WHERE t.id=?",
-                (task_id,),
-            ).fetchone()
-            user = current_user()
-            if row is None or (user["role"] != "admin" and (row["agent_id"] != user["id"] or row["lead_agent_id"] != user["id"])):
-                raise ApiError("Task not found.", 404)
-            data = parse_json_object()
-            values = _task_values(data, existing=row)
-            now = iso_datetime()
-            completed_at = row["completed_at"]
-            if values["status"] == "Completed" and not completed_at:
-                completed_at = now
-            elif values["status"] != "Completed":
-                completed_at = None
-            conn.execute(
-                """UPDATE tasks SET title=?,type=?,priority=?,status=?,due_at=?,completed_at=?,notes=?,updated_at=? WHERE id=?""",
-                (values["title"], values["type"], values["priority"], values["status"], values["due_at"], completed_at, values["notes"], now, task_id),
-            )
-            if values["status"] == "Completed" and row["status"] != "Completed":
-                record_activity(conn, row["lead_id"], user["id"], "task_completed", f"Task completed: {values['title']}", at=now)
-            elif values["status"] != row["status"]:
-                record_activity(conn, row["lead_id"], user["id"], "task_updated", f"Task {values['status']}: {values['title']}", at=now)
-            saved = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify(serialize_task(saved))
 
-    @app.patch("/api/tasks/<task_id>/complete")
-    @require_auth
-    def complete_task(task_id: str):
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT t.*,l.agent_id AS lead_agent_id FROM tasks t JOIN leads l ON l.id=t.lead_id WHERE t.id=?",
-                (task_id,),
-            ).fetchone()
-            user = current_user()
-            if row is None or (user["role"] != "admin" and (row["agent_id"] != user["id"] or row["lead_agent_id"] != user["id"])):
-                raise ApiError("Task not found.", 404)
-            now = iso_datetime()
-            conn.execute("UPDATE tasks SET status='Completed',completed_at=?,updated_at=? WHERE id=?", (now, now, task_id))
-            record_activity(conn, row["lead_id"], user["id"], "task_completed", f"Task completed: {row['title']}", at=now)
-            saved = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify(serialize_task(saved))
 
-    @app.delete("/api/tasks/<task_id>")
-    @require_auth
-    def delete_task(task_id: str):
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT t.*,l.agent_id AS lead_agent_id FROM tasks t JOIN leads l ON l.id=t.lead_id WHERE t.id=?",
-                (task_id,),
-            ).fetchone()
-            user = current_user()
-            if row is None or (user["role"] != "admin" and (row["agent_id"] != user["id"] or row["lead_agent_id"] != user["id"])):
-                raise ApiError("Task not found.", 404)
-            conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-            record_activity(conn, row["lead_id"], user["id"], "task_deleted", f"Task deleted: {row['title']}")
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify({"deleted": True})
 
     # ------------------------------------------------------------------
     # Phase 1 — communications (manual logging + drafts, no sending)
     # ------------------------------------------------------------------
 
-    @app.get("/api/leads/<lead_id>/communications")
-    @require_auth
-    def get_lead_communications(lead_id: str):
-        conn = get_db()
-        get_visible_lead(conn, lead_id)
-        rows = conn.execute(
-            "SELECT * FROM communications WHERE lead_id=? ORDER BY occurred_at DESC,id",
-            (lead_id,),
-        ).fetchall()
-        return jsonify([serialize_communication(row) for row in rows])
 
-    def _communication_values(data: dict[str, Any]) -> dict[str, Any]:
-        channel = enum_value(data.get("channel"), "Channel", COMMUNICATION_CHANNELS)
-        direction = enum_value(data.get("direction", "Outbound"), "Direction", COMMUNICATION_DIRECTIONS, default="Outbound")
-        status = enum_value(data.get("status", "Logged"), "Status", COMMUNICATION_STATUSES, default="Logged")
-        subject = clean_text(data.get("subject"), "Subject", max_length=200)
-        body = clean_text(data.get("body"), "Message", max_length=4000)
-        outcome = clean_text(data.get("outcome"), "Outcome", max_length=200)
-        occurred_at = parse_timestamp(data.get("occurredAt"), "Occurred at") if data.get("occurredAt") else iso_datetime()
-        if status == "Draft" and direction != "Outbound":
-            raise ApiError("Only outbound communications can be drafts.")
-        if status in {"Sent", "Delivered", "Read"} and direction != "Outbound":
-            raise ApiError("Only outbound communications can be marked Sent, Delivered or Read.")
-        if status == "Received" and direction != "Inbound":
-            raise ApiError("Only inbound communications can be marked Received.")
-        return {
-            "channel": channel, "direction": direction, "status": status, "subject": subject,
-            "body": body, "outcome": outcome, "occurred_at": occurred_at,
-        }
 
-    @app.post("/api/leads/<lead_id>/communications")
-    @require_auth
-    def create_communication(lead_id: str):
-        data = parse_json_object()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            lead = get_visible_lead(conn, lead_id)
-            values = _communication_values(data)
-            now = iso_datetime()
-            # WP4 business rule: DNC blocks outbound contact records and drafts entirely.
-            if lead["do_not_contact"] and values["direction"] == "Outbound" and values["channel"] in {"Call", "WhatsApp", "SMS", "Email"}:
-                raise ApiError("This lead is set to Do Not Contact. Outbound messages and drafts are blocked.", 403)
-            # WP4 business rule: consent must not be revoked for this channel before recording an outbound send.
-            if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
-                consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
-                    (lead_id, values["channel"]),
-                ).fetchone()
-                if consent is None or consent["status"] not in {"Granted"}:
-                    raise ApiError(
-                        f"Recorded consent for {values['channel']} is required before marking messages as sent.", 403
-                    )
-            comm_id = make_id("comm")
-            conn.execute(
-                """INSERT INTO communications (id,lead_id,agent_id,channel,direction,status,subject,body,outcome,occurred_at,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (comm_id, lead_id, current_user()["id"], values["channel"], values["direction"], values["status"],
-                 values["subject"], values["body"], values["outcome"], values["occurred_at"], now, now),
-            )
-            # Rebuild the lead's contact clocks from history: drafts and
-            # Failed records never qualify, and a recompute (not a blind max)
-            # keeps the SLA first-response clock honest.
-            sync_lead_contact_clocks(conn, lead_id)
-            label = values["subject"] or f"{values['channel']} {values['direction'].lower()}"
-            record_activity(
-                conn, lead_id, current_user()["id"], "communication_logged",
-                f"{values['direction']} {values['channel']} ({values['status']}): {label}", at=values["occurred_at"],
-            )
-            row = conn.execute("SELECT * FROM communications WHERE id=?", (comm_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("The communication could not be saved because it conflicts with existing data.", 409) from None
-        return jsonify(serialize_communication(row)), 201
 
-    @app.patch("/api/communications/<comm_id>")
-    @require_auth
-    def update_communication(comm_id: str):
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT c.*,l.agent_id AS lead_agent_id,l.do_not_contact AS lead_dnc FROM communications c JOIN leads l ON l.id=c.lead_id WHERE c.id=?",
-                (comm_id,),
-            ).fetchone()
-            user = current_user()
-            if row is None or (user["role"] != "admin" and row["lead_agent_id"] != user["id"]):
-                raise ApiError("Communication not found.", 404)
-            data = parse_json_object()
-            values = _communication_values({**serialize_communication(row), **{k: v for k, v in data.items() if k != "id"}})
-            if row["lead_dnc"] and values["direction"] == "Outbound" and values["channel"] in {"Call", "WhatsApp", "SMS", "Email"}:
-                raise ApiError("This lead is set to Do Not Contact. Outbound messages and drafts are blocked.", 403)
-            if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
-                consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
-                    (row["lead_id"], values["channel"]),
-                ).fetchone()
-                if consent is None or consent["status"] not in {"Granted"}:
-                    raise ApiError(
-                        f"Recorded consent for {values['channel']} is required before marking messages as sent.", 403
-                    )
-            now = iso_datetime()
-            conn.execute(
-                """UPDATE communications SET channel=?,direction=?,status=?,subject=?,body=?,outcome=?,occurred_at=?,updated_at=? WHERE id=?""",
-                (values["channel"], values["direction"], values["status"], values["subject"], values["body"],
-                 values["outcome"], values["occurred_at"], now, comm_id),
-            )
-            saved = conn.execute("SELECT * FROM communications WHERE id=?", (comm_id,)).fetchone()
-            sync_lead_contact_clocks(conn, row["lead_id"])
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify(serialize_communication(saved))
 
-    @app.delete("/api/communications/<comm_id>")
-    @require_auth
-    def delete_communication(comm_id: str):
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT c.*,l.agent_id AS lead_agent_id FROM communications c JOIN leads l ON l.id=c.lead_id WHERE c.id=?",
-                (comm_id,),
-            ).fetchone()
-            user = current_user()
-            if row is None or (user["role"] != "admin" and row["lead_agent_id"] != user["id"]):
-                raise ApiError("Communication not found.", 404)
-            conn.execute("DELETE FROM communications WHERE id=?", (comm_id,))
-            record_activity(conn, row["lead_id"], user["id"], "communication_deleted", f"{row['channel']} record deleted")
-            sync_lead_contact_clocks(conn, row["lead_id"])
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        return jsonify({"deleted": True})
 
     # ------------------------------------------------------------------
     # Phase 1 — consent / do-not-contact
     # ------------------------------------------------------------------
 
-    @app.get("/api/leads/<lead_id>/consents")
-    @require_auth
-    def get_lead_consents(lead_id: str):
-        conn = get_db()
-        get_visible_lead(conn, lead_id)
-        rows = conn.execute(
-            "SELECT * FROM contact_consents WHERE lead_id=? ORDER BY recorded_at DESC,rowid DESC",
-            (lead_id,),
-        ).fetchall()
-        return jsonify([serialize_consent(row) for row in rows])
 
-    @app.post("/api/leads/<lead_id>/consents")
-    @require_auth
-    def record_consent(lead_id: str):
-        data = parse_json_object()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            lead = get_visible_lead(conn, lead_id)
-            channel = enum_value(data.get("channel"), "Channel", CONSENT_CHANNELS)
-            status = enum_value(data.get("status"), "Consent status", CONSENT_STATUSES)
-            source = clean_text(data.get("source", "Manual"), "Source", max_length=100, default="Manual")
-            notes = clean_text(data.get("notes"), "Notes", max_length=1000)
-            now = iso_datetime()
-            consent_id = make_id("consent")
-            conn.execute(
-                """INSERT INTO contact_consents (id,lead_id,channel,status,source,recorded_by,recorded_at,notes)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (consent_id, lead_id, channel, status, source, current_user()["id"], now, notes),
-            )
-            # Opt-out or refusal flips the lead-level DNC flag; a fresh grant clears it.
-            if status in {"OptedOut", "Denied"} and not lead["do_not_contact"]:
-                conn.execute("UPDATE leads SET do_not_contact=1,updated_at=? WHERE id=?", (now, lead_id))
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent: {status} — do-not-contact enabled", at=now)
-            elif status == "Granted" and lead["do_not_contact"]:
-                conn.execute("UPDATE leads SET do_not_contact=0,updated_at=? WHERE id=?", (now, lead_id))
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent: {status} — do-not-contact cleared", at=now)
-            else:
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent recorded: {status}", at=now)
-            row = conn.execute("SELECT * FROM contact_consents WHERE id=?", (consent_id,)).fetchone()
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("The consent record could not be saved.", 409) from None
-        return jsonify(serialize_consent(row)), 201
 
     # ------------------------------------------------------------------
     # Phase 1 — tags
     # ------------------------------------------------------------------
 
-    @app.get("/api/tags")
-    @require_auth
-    def get_tags():
-        rows = get_db().execute("SELECT * FROM tags ORDER BY name COLLATE NOCASE").fetchall()
-        return jsonify([serialize_tag(row) for row in rows])
 
-    @app.post("/api/tags")
-    @require_auth
-    def create_tag():
-        data = parse_json_object()
-        name = clean_text(data.get("name"), "Tag name", required=True, max_length=40)
-        color = clean_text(data.get("color"), "Color", max_length=20)
-        if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-            raise ApiError("Color must be a hex value like #4d8de8.")
-        conn = get_db()
-        try:
-            tag_id = make_id("tag")
-            conn.execute(
-                "INSERT INTO tags (id,name,color,created_by,created_at) VALUES (?,?,?,?,?)",
-                (tag_id, name, color, current_user()["id"], iso_datetime()),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError(f"Tag '{name}' already exists.", 409) from None
-        row = conn.execute("SELECT * FROM tags WHERE id=?", (tag_id,)).fetchone()
-        return jsonify(serialize_tag(row)), 201
 
-    @app.delete("/api/tags/<tag_id>")
-    @require_auth
-    def delete_tag(tag_id: str):
-        require_admin()
-        conn = get_db()
-        row = conn.execute("SELECT * FROM tags WHERE id=?", (tag_id,)).fetchone()
-        if row is None:
-            raise ApiError("Tag not found.", 404)
-        conn.execute("DELETE FROM tags WHERE id=?", (tag_id,))
-        conn.commit()
-        return jsonify({"deleted": True})
 
-    @app.post("/api/leads/<lead_id>/tags")
-    @require_auth
-    def attach_lead_tag(lead_id: str):
-        data = parse_json_object()
-        tag_id = clean_text(data.get("tagId"), "Tag", required=True, max_length=100)
-        conn = get_db()
-        get_visible_lead(conn, lead_id)
-        if conn.execute("SELECT 1 FROM tags WHERE id=?", (tag_id,)).fetchone() is None:
-            raise ApiError("Tag not found.", 404)
-        try:
-            conn.execute(
-                "INSERT OR IGNORE INTO lead_tags (lead_id,tag_id,created_at) VALUES (?,?,?)",
-                (lead_id, tag_id, iso_datetime()),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("Tag could not be attached.", 409) from None
-        rows = conn.execute(
-            """SELECT t.* FROM tags t JOIN lead_tags lt ON lt.tag_id=t.id WHERE lt.lead_id=? ORDER BY t.name COLLATE NOCASE""",
-            (lead_id,),
-        ).fetchall()
-        return jsonify([serialize_tag(row) for row in rows])
 
-    @app.get("/api/leads/<lead_id>/tags")
-    @require_auth
-    def get_lead_tags(lead_id: str):
-        conn = get_db()
-        get_visible_lead(conn, lead_id)
-        rows = conn.execute(
-            """SELECT t.* FROM tags t JOIN lead_tags lt ON lt.tag_id=t.id WHERE lt.lead_id=? ORDER BY t.name COLLATE NOCASE""",
-            (lead_id,),
-        ).fetchall()
-        return jsonify([serialize_tag(row) for row in rows])
 
-    @app.delete("/api/leads/<lead_id>/tags/<tag_id>")
-    @require_auth
-    def detach_lead_tag(lead_id: str, tag_id: str):
-        conn = get_db()
-        get_visible_lead(conn, lead_id)
-        conn.execute("DELETE FROM lead_tags WHERE lead_id=? AND tag_id=?", (lead_id, tag_id))
-        conn.commit()
-        rows = conn.execute(
-            """SELECT t.* FROM tags t JOIN lead_tags lt ON lt.tag_id=t.id WHERE lt.lead_id=? ORDER BY t.name COLLATE NOCASE""",
-            (lead_id,),
-        ).fetchall()
-        return jsonify([serialize_tag(row) for row in rows])
 
     # ------------------------------------------------------------------
     # Phase 1 — campaigns
     # ------------------------------------------------------------------
 
-    @app.get("/api/campaigns")
-    @require_auth
-    def get_campaigns():
-        conn = get_db()
-        status = request.args.get("status", "").strip()
-        sql = "SELECT * FROM campaigns"
-        args: list[Any] = []
-        if status:
-            sql += " WHERE status=?"
-            args.append(enum_value(status, "Status", CAMPAIGN_STATUSES))
-        sql += " ORDER BY created_at DESC"
-        rows = conn.execute(sql, args).fetchall()
-        result = []
-        for row in rows:
-            item = serialize_campaign(row)
-            item["leadCount"] = conn.execute("SELECT COUNT(*) FROM leads WHERE campaign_id=?", (row["id"],)).fetchone()[0]
-            result.append(item)
-        return jsonify(result)
 
-    @app.post("/api/campaigns")
-    @require_auth
-    def create_campaign():
-        require_admin()
-        data = parse_json_object()
-        name = clean_text(data.get("name"), "Campaign name", required=True, max_length=120)
-        source = enum_value(data.get("source", ""), "Source", SOURCES, default="") if data.get("source") else ""
-        status = enum_value(data.get("status", "Active"), "Status", CAMPAIGN_STATUSES, default="Active")
-        notes = clean_text(data.get("notes"), "Notes", max_length=2000)
-        conn = get_db()
-        now = iso_datetime()
-        campaign_id = make_id("camp")
-        conn.execute(
-            """INSERT INTO campaigns (id,name,source,status,notes,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)""",
-            (campaign_id, name, source, status, notes, current_user()["id"], now, now),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
-        return jsonify(serialize_campaign(row)), 201
 
-    @app.patch("/api/campaigns/<campaign_id>")
-    @require_auth
-    def update_campaign(campaign_id: str):
-        require_admin()
-        data = parse_json_object()
-        conn = get_db()
-        existing = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
-        if existing is None:
-            raise ApiError("Campaign not found.", 404)
-        merged = {**serialize_campaign(existing), **data}
-        name = clean_text(merged.get("name"), "Campaign name", required=True, max_length=120)
-        status = enum_value(merged.get("status"), "Status", CAMPAIGN_STATUSES)
-        notes = clean_text(merged.get("notes"), "Notes", max_length=2000)
-        conn.execute(
-            "UPDATE campaigns SET name=?,status=?,notes=?,updated_at=? WHERE id=?",
-            (name, status, notes, iso_datetime(), campaign_id),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
-        return jsonify(serialize_campaign(row))
 
     # ------------------------------------------------------------------
     # Phase 1 — automation rules & runs (stored, never executed yet)
     # ------------------------------------------------------------------
 
-    @app.get("/api/automation/rules")
-    @require_auth
-    def get_automation_rules():
-        require_admin()
-        rows = get_db().execute("SELECT * FROM automation_rules ORDER BY created_at DESC").fetchall()
-        payload = [serialize_automation_rule(row) for row in rows]
-        for item in payload:
-            item["executionEnabled"] = False  # Phase 1 stores rules but never executes them
-        return jsonify(payload)
 
-    @app.post("/api/automation/rules")
-    @require_auth
-    def create_automation_rule():
-        require_admin()
-        data = parse_json_object()
-        name = clean_text(data.get("name"), "Rule name", required=True, max_length=160)
-        trigger_type = clean_text(data.get("triggerType"), "Trigger", required=True, max_length=60)
-        condition = data.get("condition") if isinstance(data.get("condition"), dict) else {}
-        action = data.get("action") if isinstance(data.get("action"), dict) else {}
-        if not action:
-            raise ApiError("An action object is required.")
-        # Phase 1 stores rules but never executes them.
-        is_active = 1 if data.get("isActive") else 0
-        conn = get_db()
-        now = iso_datetime()
-        rule_id = make_id("rule")
-        conn.execute(
-            """INSERT INTO automation_rules (id,name,trigger_type,condition_json,action_json,is_active,created_by,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (rule_id, name, trigger_type, json.dumps(condition, ensure_ascii=False), json.dumps(action, ensure_ascii=False),
-             is_active, current_user()["id"], now, now),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
-        payload = serialize_automation_rule(row)
-        payload["executionEnabled"] = False
-        return jsonify(payload), 201
 
-    @app.patch("/api/automation/rules/<rule_id>")
-    @require_auth
-    def update_automation_rule(rule_id: str):
-        require_admin()
-        data = parse_json_object()
-        conn = get_db()
-        existing = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
-        if existing is None:
-            raise ApiError("Rule not found.", 404)
-        merged = {**serialize_automation_rule(existing), **data}
-        name = clean_text(merged.get("name"), "Rule name", required=True, max_length=160)
-        trigger_type = clean_text(merged.get("triggerType"), "Trigger", required=True, max_length=60)
-        condition = merged.get("condition") if isinstance(merged.get("condition"), dict) else {}
-        action = merged.get("action") if isinstance(merged.get("action"), dict) else {}
-        if not action:
-            raise ApiError("An action object is required.")
-        is_active = 1 if merged.get("isActive") else 0
-        conn.execute(
-            """UPDATE automation_rules SET name=?,trigger_type=?,condition_json=?,action_json=?,is_active=?,updated_at=? WHERE id=?""",
-            (name, trigger_type, json.dumps(condition, ensure_ascii=False), json.dumps(action, ensure_ascii=False),
-             is_active, iso_datetime(), rule_id),
-        )
-        conn.commit()
-        row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
-        payload = serialize_automation_rule(row)
-        payload["executionEnabled"] = False
-        return jsonify(payload)
 
-    @app.get("/api/automation/runs")
-    @require_auth
-    def get_automation_runs():
-        require_admin()
-        conn = get_db()
-        clauses: list[str] = []
-        args: list[Any] = []
-        lead_id = request.args.get("leadId", "").strip()
-        if lead_id:
-            clauses.append("lead_id=?")
-            args.append(lead_id)
-        rule_id = request.args.get("ruleId", "").strip()
-        if rule_id:
-            clauses.append("rule_id=?")
-            args.append(rule_id)
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        rows = conn.execute(f"SELECT * FROM automation_runs{where} ORDER BY created_at DESC,id LIMIT 200", args).fetchall()
-        return jsonify([serialize_automation_run(row) for row in rows])
 
     # ------------------------------------------------------------------
     # Phase 1 — SLA policies
     # ------------------------------------------------------------------
 
-    @app.get("/api/sla/policies")
-    @require_auth
-    def get_sla_policies():
-        rows = get_db().execute("SELECT * FROM sla_policies ORDER BY created_at").fetchall()
-        return jsonify([serialize_sla_policy(row) for row in rows])
 
-    @app.post("/api/sla/policies")
-    @require_auth
-    def create_sla_policy():
-        require_admin()
-        data = parse_json_object()
-        name = clean_text(data.get("name"), "Policy name", required=True, max_length=80)
-        first_response_hours = parse_integer(data.get("firstResponseHours", 24), "First response hours", minimum=1, maximum=720, default=24)
-        followup_overdue_hours = parse_integer(data.get("followupOverdueHours", 24), "Follow-up overdue hours", minimum=1, maximum=720, default=24)
-        escalate_to_admin = 1 if data.get("escalateToAdmin", True) else 0
-        is_active = 1 if data.get("isActive", True) else 0
-        conn = get_db()
-        now = iso_datetime()
-        policy_id = make_id("sla")
-        try:
-            conn.execute(
-                """INSERT INTO sla_policies (id,name,first_response_hours,followup_overdue_hours,escalate_to_admin,is_active,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (policy_id, name, first_response_hours, followup_overdue_hours, escalate_to_admin, is_active, now, now),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError(f"An SLA policy named '{name}' already exists.", 409) from None
-        row = conn.execute("SELECT * FROM sla_policies WHERE id=?", (policy_id,)).fetchone()
-        return jsonify(serialize_sla_policy(row)), 201
 
-    @app.patch("/api/sla/policies/<policy_id>")
-    @require_auth
-    def update_sla_policy(policy_id: str):
-        require_admin()
-        data = parse_json_object()
-        conn = get_db()
-        existing = conn.execute("SELECT * FROM sla_policies WHERE id=?", (policy_id,)).fetchone()
-        if existing is None:
-            raise ApiError("SLA policy not found.", 404)
-        merged = {**serialize_sla_policy(existing), **data}
-        name = clean_text(merged.get("name"), "Policy name", required=True, max_length=80)
-        first_response_hours = parse_integer(merged.get("firstResponseHours"), "First response hours", minimum=1, maximum=720, default=24)
-        followup_overdue_hours = parse_integer(merged.get("followupOverdueHours"), "Follow-up overdue hours", minimum=1, maximum=720, default=24)
-        escalate_to_admin = 1 if merged.get("escalateToAdmin") else 0
-        is_active = 1 if merged.get("isActive") else 0
-        try:
-            conn.execute(
-                """UPDATE sla_policies SET name=?,first_response_hours=?,followup_overdue_hours=?,escalate_to_admin=?,is_active=?,updated_at=? WHERE id=?""",
-                (name, first_response_hours, followup_overdue_hours, escalate_to_admin, is_active, iso_datetime(), policy_id),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError(f"An SLA policy named '{name}' already exists.", 409) from None
-        row = conn.execute("SELECT * FROM sla_policies WHERE id=?", (policy_id,)).fetchone()
-        return jsonify(serialize_sla_policy(row))
 
-    @app.get("/api/installments/plans")
-    @require_auth
-    def get_plans():
-        conn = get_db()
-        if current_user()["role"] == "admin":
-            select_sql = "SELECT p.* FROM installment_plans p ORDER BY p.created_at DESC,p.id"
-            count_sql = "SELECT COUNT(*) FROM installment_plans p"
-            args: list[Any] = []
-        else:
-            select_sql = """SELECT p.* FROM installment_plans p JOIN leads l ON l.id=p.lead_id
-                            WHERE p.agent_id=? AND l.agent_id=? ORDER BY p.created_at DESC,p.id"""
-            count_sql = """SELECT COUNT(*) FROM installment_plans p JOIN leads l ON l.id=p.lead_id
-                           WHERE p.agent_id=? AND l.agent_id=?"""
-            args = [current_user()["id"], current_user()["id"]]
-        return list_response(conn, select_sql, count_sql, args, serialize_plan, parse_pagination(default_page_size=50))
 
-    @app.post("/api/installments/plans")
-    @require_auth
-    def create_plan():
-        data = parse_json_object()
-        conn = get_db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            lead_id = clean_text(data.get("leadId"), "Lead", required=True, max_length=100)
-            lead = get_visible_lead(conn, lead_id)
-            if lead["status"] not in PLAN_ELIGIBLE_STATUSES:
-                allowed = ", ".join(sorted(PLAN_ELIGIBLE_STATUSES))
-                raise ApiError(f"Installment plans are only available for leads in these stages: {allowed}.", 409)
-            total = parse_integer(data.get("totalAmount"), "Plan value", minimum=1, maximum=10**15)
-            down_payment = parse_integer(data.get("downPayment", 0), "Down payment", minimum=0, maximum=10**15, default=0)
-            count = parse_integer(data.get("installmentsCount"), "Installments", minimum=1, maximum=60)
-            frequency = enum_value(data.get("frequency", "Monthly"), "Frequency", FREQUENCIES)
-            start_date = parse_date(data.get("startDate"), "Start date")
-            if down_payment >= total:
-                raise ApiError("Down payment must be less than plan value.")
-            if conn.execute("SELECT 1 FROM installment_plans WHERE lead_id=?", (lead_id,)).fetchone():
-                raise ApiError("This lead already has an installment plan.", 409)
-            plan_id = make_id("plan")
-            now = iso_datetime()
-            deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
-            property_id = deal["property_id"] if deal is not None else None
-            property_title = lead["property_title"]
-            if property_id:
-                linked_property = conn.execute("SELECT title FROM properties WHERE id=?", (property_id,)).fetchone()
-                if linked_property is not None:
-                    property_title = linked_property["title"]
-            conn.execute(
-                """INSERT INTO installment_plans
-                   (id,lead_id,agent_id,property_title,property_id,deal_id,total_amount,down_payment,installments_count,frequency,start_date,status,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,'Active',?)""",
-                (
-                    plan_id, lead_id, lead["agent_id"], property_title, property_id,
-                    deal["id"] if deal is not None else None, total, down_payment, count, frequency, start_date, now,
-                ),
-            )
-            first_due = date.fromisoformat(start_date)
-            if down_payment > 0:
-                conn.execute(
-                    "INSERT INTO installments (id,plan_id,number,due_date,amount,paid_amount,status,paid_date) VALUES (?,?,?,?,?,0,'Pending',NULL)",
-                    (f"{plan_id}_i0", plan_id, 0, first_due.isoformat(), down_payment),
-                )
-            financed = total - down_payment
-            regular = financed // count
-            month_interval = 3 if frequency == "Quarterly" else 1
-            for number in range(1, count + 1):
-                due_date = add_months(first_due, number * month_interval)
-                amount = financed - regular * (count - 1) if number == count else regular
-                if amount <= 0:
-                    raise ApiError("Plan value is too small for the selected number of installments.")
-                conn.execute(
-                    "INSERT INTO installments (id,plan_id,number,due_date,amount,paid_amount,status,paid_date) VALUES (?,?,?,?,?,0,'Pending',NULL)",
-                    (f"{plan_id}_i{number}", plan_id, number, due_date.isoformat(), amount),
-                )
-            record_activity(conn, lead_id, lead["agent_id"], "plan_created", f"Created a {count} {frequency.lower()} installment plan for {lead['name']}", at=now)
-            conn.commit()
-            saved = conn.execute("SELECT * FROM installment_plans WHERE id=?", (plan_id,)).fetchone()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("The installment plan could not be created because it conflicts with existing data.", 409) from None
-        return jsonify(serialize_plan(saved)), 201
 
-    @app.get("/api/installments")
-    @require_auth
-    def get_installments():
-        conn = get_db()
-        plan_id = request.args.get("planId", "").strip()
-        clauses: list[str] = []
-        args: list[Any] = []
-        if current_user()["role"] == "admin":
-            if plan_id:
-                get_visible_plan(conn, plan_id)
-                clauses.append("i.plan_id=?")
-                args.append(plan_id)
-        else:
-            clauses.extend(["p.agent_id=?", "l.agent_id=?"])
-            args.extend([current_user()["id"], current_user()["id"]])
-            if plan_id:
-                get_visible_plan(conn, plan_id)
-                clauses.append("i.plan_id=?")
-                args.append(plan_id)
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        from_sql = " FROM installments i JOIN installment_plans p ON p.id=i.plan_id JOIN leads l ON l.id=p.lead_id"
-        select_sql = f"SELECT i.*{from_sql}{where} ORDER BY i.due_date,i.number,i.id"
-        count_sql = f"SELECT COUNT(*){from_sql}{where}"
-        return list_response(
-            conn,
-            select_sql,
-            count_sql,
-            args,
-            serialize_installment,
-            parse_pagination(default_page_size=50),
-        )
 
-    @app.get("/api/payments")
-    @require_auth
-    def get_payments():
-        conn = get_db()
-        if current_user()["role"] == "admin":
-            select_sql = "SELECT * FROM payments ORDER BY date DESC,created_at DESC,id"
-            count_sql = "SELECT COUNT(*) FROM payments"
-            args: list[Any] = []
-        else:
-            from_sql = """ FROM payments
-                         JOIN installment_plans p ON p.id=payments.plan_id
-                         JOIN leads l ON l.id=p.lead_id"""
-            scope = " WHERE p.agent_id=? AND l.agent_id=?"
-            select_sql = f"SELECT payments.*{from_sql}{scope} ORDER BY payments.date DESC,payments.created_at DESC,payments.id"
-            count_sql = f"SELECT COUNT(*){from_sql}{scope}"
-            args = [current_user()["id"], current_user()["id"]]
-        return list_response(
-            conn,
-            select_sql,
-            count_sql,
-            args,
-            serialize_payment,
-            parse_pagination(default_page_size=50),
-        )
 
-    @app.post("/api/payments")
-    @require_auth
-    def record_payment():
-        data = parse_json_object()
-        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idempotency_key):
-            raise ApiError("A valid Idempotency-Key header (1–128 letters, numbers, dots, underscores, colons or hyphens) is required.")
-        installment_id = clean_text(data.get("installmentId"), "Installment", required=True, max_length=100)
-        amount = parse_integer(data.get("amount"), "Payment amount", minimum=1, maximum=10**15)
-        method = enum_value(data.get("method", "Bank Transfer"), "Payment method", PAYMENT_METHODS)
-        reference = clean_text(data.get("reference"), "Payment reference", max_length=120)
-        request_fingerprint = json.dumps(
-            {"installmentId": installment_id, "amount": amount, "method": method, "reference": reference},
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        request_hash = hashlib.sha256(request_fingerprint.encode("utf-8")).hexdigest()
-        conn = get_db()
-        user_id = current_user()["id"]
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            prior = conn.execute(
-                "SELECT request_hash,response_json FROM payment_idempotency WHERE user_id=? AND idempotency_key=?",
-                (user_id, idempotency_key),
-            ).fetchone()
-            if prior is not None:
-                if prior["request_hash"] != request_hash:
-                    raise ApiError("This Idempotency-Key was already used for a different payment request.", 409)
-                saved_response = json.loads(prior["response_json"])
-                # Authorization can change after a transfer; never replay a response to a former owner.
-                get_visible_plan(conn, saved_response["plan"]["id"])
-                conn.commit()
-                response = jsonify(saved_response)
-                response.headers["Idempotent-Replay"] = "true"
-                return response, 200
-
-            installment = conn.execute("SELECT * FROM installments WHERE id=?", (installment_id,)).fetchone()
-            if installment is None:
-                raise ApiError("Installment not found.", 404)
-            plan = get_visible_plan(conn, installment["plan_id"])
-            outstanding = int(installment["amount"]) - int(installment["paid_amount"])
-            if outstanding <= 0:
-                raise ApiError("This installment is already fully paid.", 409)
-            if amount > outstanding:
-                raise ApiError(f"Payment amount cannot exceed the remaining balance of PKR {outstanding:,}.")
-            now = utc_now()
-            now_text = iso_datetime(now)
-            payment_date = datetime.now(PAKISTAN_TZ).date().isoformat()
-            paid_amount = int(installment["paid_amount"]) + amount
-            status = "Paid" if paid_amount == int(installment["amount"]) else "Partial"
-            receipt_no = f"RCP-{now.year}-{uuid.uuid4().hex[:8].upper()}"
-            payment_id = make_id("pay")
-            conn.execute(
-                "UPDATE installments SET paid_amount=?,status=?,paid_date=? WHERE id=?",
-                (paid_amount, status, payment_date, installment_id),
-            )
-            conn.execute(
-                """INSERT INTO payments
-                   (id,installment_id,plan_id,lead_id,property_id,deal_id,amount,date,method,reference,receipt_no,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    payment_id, installment_id, plan["id"], plan["lead_id"], plan["property_id"], plan["deal_id"],
-                    amount, payment_date, method, reference, receipt_no, now_text,
-                ),
-            )
-            siblings = conn.execute("SELECT status FROM installments WHERE plan_id=?", (plan["id"],)).fetchall()
-            if siblings and all(item["status"] == "Paid" for item in siblings):
-                conn.execute("UPDATE installment_plans SET status='Completed' WHERE id=?", (plan["id"],))
-            lead = conn.execute("SELECT name FROM leads WHERE id=?", (plan["lead_id"],)).fetchone()
-            record_activity(conn, plan["lead_id"], plan["agent_id"], "payment_received", f"Payment of PKR {amount:,} received from {lead['name'] if lead else 'client'} · {receipt_no}", at=now_text)
-            create_notification(
-                conn, plan["agent_id"], plan["lead_id"], "payment", "Payment received",
-                f"Payment of PKR {amount:,} · {receipt_no}", notification_id=f"payment_received_{payment_id}",
-            )
-            payment = conn.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
-            saved_installment = conn.execute("SELECT * FROM installments WHERE id=?", (installment_id,)).fetchone()
-            saved_plan = conn.execute("SELECT * FROM installment_plans WHERE id=?", (plan["id"],)).fetchone()
-            saved_response = {
-                "payment": serialize_payment(payment),
-                "installment": serialize_installment(saved_installment),
-                "plan": serialize_plan(saved_plan),
-            }
-            conn.execute(
-                """INSERT INTO payment_idempotency (user_id,idempotency_key,request_hash,response_json,created_at)
-                   VALUES (?,?,?,?,?)""",
-                (user_id, idempotency_key, request_hash, json.dumps(saved_response, ensure_ascii=False, separators=(",", ":")), now_text),
-            )
-            conn.commit()
-        except ApiError:
-            conn.rollback()
-            raise
-        except sqlite3.IntegrityError:
-            conn.rollback()
-            raise ApiError("The payment request conflicts with an existing record.", 409) from None
-        return jsonify(saved_response), 201
 
     @app.post("/api/demo/reset")
     @require_auth
@@ -3682,6 +1856,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             for table in (
                 "notifications", "activities", "payment_idempotency", "payments", "installments",
                 "installment_plans", "followups", "deals", "leads", "property_matches",
+                # campaigns is seeded with fixed ids and is not cascaded from leads
+                # (leads.campaign_id is SET NULL), so it must be cleared explicitly.
+                "campaigns",
             ):
                 conn.execute(f"DELETE FROM {table}")
             seed_demo_data(
@@ -3707,6 +1884,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     register_team_routes(app)
     register_notification_routes(app)
     register_public_inquiry_routes(app)
+    register_auth_routes(app)
+    register_payment_routes(app)
+    register_crm_routes(app)
 
     return app
 

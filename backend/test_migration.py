@@ -52,7 +52,7 @@ class MigrationTests(unittest.TestCase):
             def reject_column(conn, table, column, definition):  # noqa: ANN001
                 raise RuntimeError("injected migration failure")
 
-            with patch("backend.app.ensure_column", side_effect=reject_column):
+            with patch("backend.db.ensure_column", side_effect=reject_column):
                 with self.assertRaisesRegex(RuntimeError, "injected migration failure"):
                     initialize_database(app)
             self.assertEqual(self.snapshot(db_path), before)

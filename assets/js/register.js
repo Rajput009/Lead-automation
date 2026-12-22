@@ -3,7 +3,6 @@
   'use strict';
   var EQ = window.EQ;
   var U = EQ.utils;
-  if (EQ.api.mode() === 'mock') EQ.db.init();
   var existing = EQ.auth.current();
   if (existing) window.location.replace(existing.role === 'admin' ? 'pages/dashboard.html' : 'pages/agent-dashboard.html');
 

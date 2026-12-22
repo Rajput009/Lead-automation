@@ -98,7 +98,7 @@ The screenshots below were captured from the running application using only its 
 
 - Date ranges: last 30 days, 90 days, 6 months, 12 months, or all time.
 - Lead volume, conversion rate, pipeline value, hot-lead tracking, monthly trends, source conversion, temperature distribution, and pipeline funnel.
-- AI model algorithm/version, evaluated held-out metrics when available, sample-only mock data, feature importance, and honest baseline fallback.
+- AI model algorithm/version, evaluated held-out metrics when available, feature importance, and honest baseline fallback.
 - Agent-scoped reports for agents and full-team reports for admins.
 - CSV reports with spreadsheet-formula protection and a 5,000-row cap.
 
@@ -139,7 +139,7 @@ ESTATEIQ_API_TARGET=http://127.0.0.1:5000 npm run dev
 
 Open <http://localhost:8000/>. `assets/js/config.js` defaults to `apiBaseUrl: '/api'`. The browser calls only its own origin; `tools/dev-server.mjs` forwards API traffic to Flask from the server process. If the proxy target is not set, API requests intentionally return `503`. Text assets and proxied JSON are gzip-compressed; static assets are also revalidated with `ETag`s, so navigating between pages does not re-download unchanged JavaScript, CSS, or HTML. API payloads and response semantics are unchanged.
 
-To run only the frontend in mock mode, set `apiBaseUrl: null` in `assets/js/config.js` and run `npm run dev` without `ESTATEIQ_API_TARGET`.
+The frontend is live-backend only: `assets/js/api.js` always calls the Flask API, so `npm run dev` needs `ESTATEIQ_API_TARGET` for data pages (without it, API requests intentionally return `503`).
 
 ### Demo accounts
 
@@ -195,7 +195,7 @@ Nothing in Phases 2–5 reworks the Phase 1 foundation — consent, DNC, audit, 
 ## Tests
 
 ```bash
-npm test                         # existing frontend/mock API + static proxy tests
+npm test                         # frontend UI, CSV, payments, pagination, and dev-server tests
 .venv/bin/python -m unittest backend.test_backend
 npm run test:all                 # runs both suites (activate the venv first)
 ```
@@ -207,8 +207,12 @@ The backend test suite uses temporary SQLite databases and covers auth/session e
 ```text
 assets/css/ and assets/js/       Responsive frontend and browser API adapter
 assets/js/config.js              API base URL (/api by default) and CRM options
-assets/js/api.js                 Shared mock/live API adapter
-backend/app.py                   Flask API routes, auth, validation and SQLite schema
+assets/js/api.js                 Live API adapter (fetch → /api/*)
+backend/app.py                   Flask app factory, core routes, validation, shared helpers
+backend/db.py                    SQLite schema (SCHEMA), connections, atomic migrations
+backend/auth_routes.py           Auth/session endpoints, role guards, SQLite rate limits
+backend/payment_routes.py        Installment plans and idempotent payment endpoints
+backend/crm_routes.py            Phase 1 CRM routes (pipeline, tasks, comms, tags, campaigns, SLA)
 backend/seed.py                  Reproducible synthetic CRM seed data
 backend/scoring.py               Trained-model-only lead scoring
 backend/requirements.txt         Flask and timezone-data dependencies
@@ -218,7 +222,7 @@ ml/data/leads_synthetic.csv      5,000 synthetic, non-PII example rows
 ml/generate_synthetic.py         Reproducible CSV generator
 pages/                           Authenticated CRM screens
 tools/dev-server.mjs             Static server and optional same-origin /api proxy
-tests/                            Frontend mock API and dev-server tests
+tests/                            Frontend UI/CSV/pagination and dev-server tests
 docs/API_CONTRACT.md             API contract and integration notes
 docs/BACKEND_REFERENCE.md        Database schema, relationships, functions and handlers
 docs/CODE_REVIEW.md              Code-review findings and remediations

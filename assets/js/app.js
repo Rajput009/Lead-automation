@@ -45,7 +45,6 @@
   function shellMarkup(user, active, title, subtitle, eyebrow) {
     var dashHref = user.role === 'admin' ? 'dashboard.html' : 'agent-dashboard.html';
     var roleLabel = user.role === 'admin' ? 'Administrator' : 'Sales agent';
-    var mode = EQ.api.mode();
     return '<div class="app-shell" id="appShell">' +
       '<div class="sidebar-backdrop" id="sidebarBackdrop"></div>' +
       '<aside class="sidebar" id="sidebar" aria-label="Primary navigation">' +
@@ -59,7 +58,7 @@
             '<div class="dropdown"><button class="icon-button sidebar-user-menu" type="button" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Open account menu">' + EQ.icon('three-dots-vertical') + '</button>' +
               '<ul class="dropdown-menu dropdown-menu-end"><li><span class="dropdown-item-text"><b>' + U.esc(user.email) + '</b></span></li><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="../login.html" data-logout>' + EQ.icon('box-arrow-right') + ' Sign out</a></li></ul></div>' +
           '</div>' +
-          '<div class="sidebar-mode"><span class="mode-indicator"></span><span>' + (mode === 'mock' ? 'Demo data · saved in browser' : 'Connected to EstateIQ API') + '</span></div>' +
+          '<div class="sidebar-mode"><span class="mode-indicator"></span><span>' + 'Connected to EstateIQ API' + '</span></div>' +
         '</div>' +
       '</aside>' +
       '<div class="app-main">' +
@@ -88,8 +87,6 @@
     var originalRole = user.role;
     var originalName = user.name;
     var originalEmail = user.email;
-    if (EQ.api.mode() === 'mock') EQ.db.init();
-
     var body = document.body;
     var active = body.getAttribute('data-active') || 'dashboard';
     var title = body.getAttribute('data-title') || 'Dashboard';

@@ -73,7 +73,7 @@ function isApiPath(urlPath) {
 
 function proxyApi(req, res, requestUrl) {
   if (!API_TARGET) {
-    send(res, 503, MIME['.json'], JSON.stringify({ message: 'API proxy is not configured. Set ESTATEIQ_API_TARGET or keep EstateIQ in mock mode.' }));
+    send(res, 503, MIME['.json'], JSON.stringify({ message: 'API proxy is not configured. Set ESTATEIQ_API_TARGET to the Flask backend.' }));
     return;
   }
   let target;
@@ -211,7 +211,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`EstateIQ frontend: http://${HOST}:${PORT}`);
-  console.log(API_TARGET ? `API proxy: /api/* → ${API_TARGET}/api/*` : 'API proxy: off (mock mode is ready)');
+  console.log(API_TARGET ? `API proxy: /api/* → ${API_TARGET}/api/*` : 'API proxy: off (set ESTATEIQ_API_TARGET to forward /api/*)');
 });
 
 server.on('error', (error) => {

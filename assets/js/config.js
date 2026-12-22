@@ -13,11 +13,8 @@
     version: '1.0.0',
 
     // Same-origin Flask API path. The Node dev server forwards /api/* server-side
-    // to ESTATEIQ_API_TARGET; set this to null to return to browser mock mode.
+    // to ESTATEIQ_API_TARGET. The frontend is live-backend only.
     apiBaseUrl: '/api',
-
-    // Artificial delay (ms) for mock requests, so the UI behaves like a real app.
-    mockDelayMs: 60,
 
     currency: 'PKR',
     dateLocale: 'en-GB',
@@ -28,11 +25,10 @@
     pageSize: 8,
 
     storageKeys: {
-      db: 'estateiq.db.v1',
       session: 'estateiq.session'
     },
 
-    // Demo accounts shown on the login page (mock mode only).
+    // Demo accounts prefill the login form (the backend authenticates them).
     demoAccounts: [
       { label: 'Admin', email: 'admin@estateiq.com', password: 'Admin@123', role: 'admin' },
       { label: 'Sales agent', email: 'ayesha@estateiq.com', password: 'Agent@123', role: 'agent' }

@@ -210,7 +210,7 @@ def draw_crm():
 def draw_phase1():
     """The 10 Phase 1 CRM tables (tasks, communications, contact_consents, tags,
     lead_tags, campaigns, automation_rules, automation_runs, pipeline_stages,
-    sla_policies) with their real foreign keys from backend/app.py."""
+    sla_policies) with their real foreign keys from backend/db.py."""
     fig, ax = setup((16.5, 12.4), "EstateIQ | Phase 1 CRM entity–relationship diagram",
                     "The 10 Phase 1 tables: pipeline_stages, contact_consents, communications, tasks, tags, lead_tags, campaigns, automation_rules, automation_runs, sla_policies.",
                     ylim=11.9, title_y=11.52, sub_y=11.14)
@@ -314,7 +314,7 @@ def draw_phase1():
              label_at=(4.62, 5.60), fontsize=6.2)  # leads → lead_tags (left corridor, under tasks)
     relation(ax, [(3.9, 1.10), (4.5, 1.10)], "1 : 0..N", label_at=(4.2, 1.38), fontsize=6.2)  # tags → lead_tags
 
-    ax.text(0.5, 10.80, "10 Phase 1 + 11 CRM/identity/property (estateiq_erd_crm.png) + 4 finance (estateiq_erd_finance.png) + schema_migrations = 26 tables in backend/app.py.",
+    ax.text(0.5, 10.80, "10 Phase 1 + 11 CRM/identity/property (estateiq_erd_crm.png) + 4 finance (estateiq_erd_finance.png) + schema_migrations = 26 tables in backend/db.py.",
             fontsize=8.0, color=MUTED, ha="left", va="center", fontfamily="DejaVu Sans")
     fig.savefig(f"{OUT}/estateiq_erd_phase1.png", dpi=220, bbox_inches="tight", facecolor=WHITE)
     plt.close(fig)

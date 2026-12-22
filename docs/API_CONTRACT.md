@@ -1,6 +1,6 @@
 # EstateIQ API contract and backend
 
-The contract below is implemented by the Flask/SQLite service in `backend/app.py`; seed data and trained-model-only scoring are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
+The contract below is implemented by the Flask/SQLite service rooted in `backend/app.py` (endpoint groups registered from `backend/auth_routes.py`, `backend/payment_routes.py`, `backend/crm_routes.py`, `backend/property_routes.py`, `backend/team_routes.py`, and `backend/public_routes.py`); seed data and trained-model-only scoring are in `backend/seed.py` and `backend/scoring.py`. The frontend adapter is `assets/js/api.js`; `assets/js/config.js` defaults to `apiBaseUrl: '/api'` so requests go through the included same-origin Node proxy. Do not configure browser-facing preview code to call `localhost` or `127.0.0.1`; those addresses point to the viewer's own machine, not the Arena sandbox. See the root `README.md` for install/run instructions.
 
 ## Request and response conventions
 

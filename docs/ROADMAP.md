@@ -10,7 +10,7 @@
 
 | Hook | Location | Consumed by |
 |---|---|---|
-| Consent gate + DNC block (`403`) | `create_communication`, `record_consent` in `backend/app.py` | Phase 2 send gate |
+| Consent gate + DNC block (`403`) | `create_communication`, `record_consent` in `backend/crm_routes.py` | Phase 2 send gate |
 | Communication status machine (`Draft/Queued/Sent/Delivered/Failed/Received`) | `communications` table + `_communication_values` | Phase 2 lifecycle |
 | Inbound records (`direction: Inbound`) | `communications` | Phases 3–4 (AI reads the thread) |
 | Stored rules: `automation_rules` (trigger/condition/action JSON) + empty `automation_runs` | schema v2 | Phase 5 engine |

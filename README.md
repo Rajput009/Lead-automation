@@ -208,7 +208,11 @@ The backend test suite uses temporary SQLite databases and covers auth/session e
 assets/css/ and assets/js/       Responsive frontend and browser API adapter
 assets/js/config.js              API base URL (/api by default) and CRM options
 assets/js/api.js                 Shared mock/live API adapter
-backend/app.py                   Flask API routes, auth, validation and SQLite schema
+backend/app.py                   Flask app factory, core routes, validation, shared helpers
+backend/db.py                    SQLite schema (SCHEMA), connections, atomic migrations
+backend/auth_routes.py           Auth/session endpoints, role guards, SQLite rate limits
+backend/payment_routes.py        Installment plans and idempotent payment endpoints
+backend/crm_routes.py            Phase 1 CRM routes (pipeline, tasks, comms, tags, campaigns, SLA)
 backend/seed.py                  Reproducible synthetic CRM seed data
 backend/scoring.py               Trained-model-only lead scoring
 backend/requirements.txt         Flask and timezone-data dependencies

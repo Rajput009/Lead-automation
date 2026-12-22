@@ -29,7 +29,7 @@
 1. **Channel adapter layer** — new package `backend/channels/`:
    - `base.py` — `send(message) → provider_id` interface + status callback contract;
    - `sms_whatsapp.py`, `email.py` — provider adapters (env-configured credentials, never stored in the DB);
-   - `mock.py` — deterministic fake adapter used by tests and mock-mode.
+   - `mock.py` — deterministic fake adapter used by tests and keyless demos.
 2. **Send endpoint** — `POST /api/communications/{id}/send`:
    - re-checks DNC (`403`) and consent (`Granted` required for `WhatsApp/SMS/Email/Call`);
    - transitions `Draft → Queued → Sent`, stores `provider` + `provider_message_id` + `queued_at`;
@@ -42,7 +42,7 @@
 
 **Compliance:** nothing sends without `Granted` consent and without `do_not_contact = 0` — both already enforced; Phase 2 makes them operational. Every send is an activity + a communication row (audit complete).
 
-**Tests:** `backend/test_phase2.py` (gate re-checks, state machine, webhook signature, STOP keyword), mock adapter parity in `tests/phase2-api.test.cjs`.
+**Tests:** `backend/test_phase2.py` (gate re-checks, state machine, webhook signature, STOP keyword), adapter behavior in `tests/phase2-api.test.cjs`.
 
 ---
 
@@ -81,7 +81,7 @@
 
 **Schema (pick one at implementation time):** additive `communications.transcript` + `recording_url`, or a `call_transcripts` table (`id`, `communication_id FK`, `duration_seconds`, `transcript_text`, `created_at`).
 
-**Tests:** consent gate on calls, timeline rendering data-shape, adapter mock parity.
+**Tests:** consent gate on calls, timeline rendering data-shape, adapter behavior.
 
 ---
 
@@ -109,10 +109,10 @@
 ## Cross-phase engineering rules
 
 1. **Migration discipline:** additive columns only; first `iso_datetime()` inside the transaction; `backend/test_migration.py` (empty-DB rollback, populated-DB fail+retry no-op, concurrency) stays green for every schema change.
-2. **Dual-mode parity:** every new API method ships with its mock implementation in `assets/js/api.js` + `assets/js/mock-db.js` so the app runs keyless.
-3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite; current baseline **57 backend + 61 frontend**.
+2. **Live-only frontend (done):** the browser mock database and all mock fallbacks were removed; every `EQ.api` method calls the Flask API, so new API methods need only the live path.
+3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite; current baseline **65 backend + 10 frontend**.
 4. **Docs with the phase:** `API_CONTRACT.md`, `DATABASE_DOCUMENTATION.md`, `FUNCTION_REFERENCE.md`, and this roadmap are updated in the same change-set.
-5. **Roles unchanged:** Admin + Agent only. Provider/LLM/voice keys are env-only; adapters have mock fallbacks; no new infrastructure beyond a worker loop if the send queue needs it.
+5. **Roles unchanged:** Admin + Agent only. Provider/LLM/voice keys are env-only; adapters must degrade gracefully when keys are absent; no new infrastructure beyond a worker loop if the send queue needs it.
 
 ## Suggested order and why
 

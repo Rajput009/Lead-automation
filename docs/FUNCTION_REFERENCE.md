@@ -419,9 +419,9 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 
 ---
 
-## 4. Frontend core — `assets/js/` (228 functions)
+## 4. Frontend core — `assets/js/` (195 functions)
 
-Script order on every page: `icons → config → storage → utils → mock-db → matching → api → auth → app → page script`.
+Script order on every page: `icons → config → storage → utils → matching → api → auth → app → page script`.
 
 ### 4.1 `icons.js` (1)
 
@@ -455,11 +455,11 @@ Script order on every page: `icons → config → storage → utils → mock-db 
 
 | Function | Purpose |
 |---|---|
-| `current()` | Current signed-in user (expiry-checked; in mock mode re-reads role/profile from the DB). |
-| `refresh(prefetched)` | Revalidates the session against `/auth/me` in live mode. |
+| `current()` | Current signed-in user (expiry-checked against the stored token). |
+| `refresh(prefetched)` | Revalidates the session against `/auth/me`. |
 | `login(email, password, rememberMe)` | Signs in; stores session; returns the user. |
 | `register(details)` | Creates an account (agent role) and signs in. |
-| `logout()` | Ends the session (server revoke in live mode) and clears storage. |
+| `logout()` | Ends the session (server revoke) and clears storage. |
 | `requireAuth()` | Redirects to `login.html` unless a valid session exists; returns the user. |
 | `isAdmin()` / `canManageTeam()` | Role gates used by pages and the sidebar. |
 | `safeUser`, `sessionRemembered`, `sessionExpiry`, `isExpired` | Internal: strips a user to safe fields; computes/remembers session expiry (7d remembered, 12h tab). |
@@ -479,15 +479,11 @@ Script order on every page: `icons → config → storage → utils → mock-db 
 
 Also exported: `EQ.app.ready` — a promise resolving after bootstrap settles, which pages await before first render.
 
-### 4.6 `api.js` (112) — `EQ.api` dual-mode layer
+### 4.6 `api.js` (84) — `EQ.api` live API layer
 
-Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a **mock** path (in-browser DB), selected by `mode()`. Internals:
+Live-only adapter: every method issues `fetch` to `/api/...` with bearer/session auth; the browser mock database was removed. Internals:
 
-**Request plumbing (8):** `mode` (live vs mock detection), `request(method, path, payload, mock, requestOptions)` (the single fetch/mock dispatcher), `queryString` (filter → query string), `pageResult` (pagination envelope), `wait` (mock delay), `clone` (deep copy), `db`/`persist` (mock DB handle + save).
-
-**Mock domain helpers (17):** `leadById`, `activeStageNames`, `firstActiveStageName` (default stage = first active by position), `resolveMockLeadStage` (Deal-stage → lead-pipeline mapping), `syncMockContactClocks` (mirror of backend contact-clock rebuild), `applyLeadFilters` (all list filters incl. Phase 1), `sortLeadRows`/`sortNewest`, `recalculate` (score/temperature/probability), `predictionFeaturesFromLead`, `syncMockDeal` (lead↔deal↔property sync on stage change), `activity`, `notify`, `agentName`, `publicUser`, `restoreDb` (rollback on mock errors), `parseWholeAmount`.
-
-**Mock auth (9):** `validMockEmail`, `validMockPassword`, `digestMockPassword`, `setMockPassword`, `verifyMockPassword`, `readMockPasswordRecords`, `writeMockPasswordRecords`, `randomMockSalt`, `revokeMockUserSessions`.
+**Internals (4):** `mode` (always `'api'`), `request(method, path, payload, requestOptions)` (the single fetch dispatcher; carries `Authorization`, `X-EstateIQ-Token`, and optional custom headers such as `Idempotency-Key`), `queryString` (filter → query string), `predictionFeaturesFromLead` (feature extraction for `POST /ml/predict`).
 
 **Public methods (81)** — grouped by domain (each shows its live endpoint):
 
@@ -502,7 +498,7 @@ Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a 
 | Tasks — Phase 1 (5) | `getTasks`, `createTask`, `updateTask`, `completeTask`, `deleteTask` |
 | Communications — Phase 1 (4) | `getCommunications`, `createCommunication`, `updateCommunication`, `deleteCommunication` |
 | Consent — Phase 1 (2) | `getConsents`, `recordConsent` |
-| Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` (+ `getLeadTagsSync` mock helper) |
+| Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` |
 | Campaigns — Phase 1 (3) | `getCampaigns`, `createCampaign`, `updateCampaign` |
 | Automation — Phase 1 (4) | `getAutomationRules`, `createAutomationRule`, `updateAutomationRule`, `getAutomationRuns` (stored-only) |
 | SLA — Phase 1 (3) | `getSLAPolicies`, `createSLAPolicy`, `updateSLAPolicy` |
@@ -513,20 +509,11 @@ Every public method exists twice: a **live** path (`fetch` to `/api/...`) and a 
 | Notifications (3) | `getNotifications`, `markNotificationRead`, `markAllNotificationsRead` |
 | Public/misc (3) | `submitInquiry`, `downloadBackup`, `resetDemo` |
 
-### 4.7 `mock-db.js` (13) — `EQ.db` in-browser database
-
-| Function | Purpose |
-|---|---|
-| `init()` | Creates/validates the seeded DB in `localStorage` (bumps `DB_VERSION` to reseed). |
-| `seed()` | Generates the full demo dataset: users, 60 leads with scores/activities/follow-ups/deals/plans/payments, plus Phase 1 data (stages, tags, campaigns, tasks, communications, consents, rules, SLA). |
-| `get()` / `save()` / `reset()` | Read/persist/wipe the DB. |
-| `mulberry32`, `iso`, `isoDate`, `addDays`, `addMonths`, `int`, `pick`, `pickWeighted` | Deterministic RNG and date helpers used by `seed()`. |
-
-### 4.8 `matching.js` (9) — browser-side matcher (parity with `backend/matching.py`)
+### 4.7 `matching.js` (9) — browser-side matcher (parity with `backend/matching.py`)
 
 `number`, `integer`, `text`, `normalize`, `normalizeType`, `locationMatches`, `typeMatches`, `scoreProperty`, `matchProperties` — same scoring rules (location 30 / budget 30 / type 20 / size+bedrooms 20) used for live preview before the API responds.
 
-### 4.9 `auth-page scripts` (11)
+### 4.8 `auth-page scripts` (11)
 
 | File | Functions |
 |---|---|
@@ -630,10 +617,10 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 | Backend production (`backend/*.py`, excl. tests) | 11 | **193** (incl. 82 route handlers) |
 | Backend tests | 6 | **93** (65 cases + 28 helpers) |
 | **Backend total** | 17 | **286** |
-| Frontend core (`assets/js/*.js`) | 10 | **228** |
+| Frontend core (`assets/js/*.js`) | 9 | **195** |
 | Frontend page scripts (`assets/js/pages/*.js`) | 13 | **121** |
 | Frontend auth/public page scripts | 4 | **11** |
-| **Frontend total** | 27 | **360** |
-| **Grand total** | 44 | **646** |
+| **Frontend total** | 26 | **327** |
+| **Grand total** | 43 | **613** |
 
 Companion documents: `docs/API_CONTRACT.md` (request/response contracts), `docs/DATABASE_DOCUMENTATION.md` (schema and data dictionary).

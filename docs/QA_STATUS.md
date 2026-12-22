@@ -1,10 +1,10 @@
 # EstateIQ full-stack QA status
 
-**Checked:** 16 December 2026 · **Scope:** responsive CRM frontend, Flask/SQLite API, same-origin development proxy, property matching, Booking, payments, public inquiry, notifications, team management, customer response, Mock/Live parity, and review regressions
+**Checked:** 16 December 2026 · **Scope:** responsive CRM frontend, Flask/SQLite API, same-origin development proxy, property matching, Booking, payments, public inquiry, notifications, team management, customer response, and review regressions
 
 ## Current automated checks
 
-- `npm test` — **63/63 frontend tests passed**. Original coverage remains, plus Deal/Lead/property synchronization, conflicts and atomic rollback, invalid-stage rollback, Deal-only cleanup, customer response + disposition + contract validation + safe disposition lookup, Deal/payment/follow-up notification cleanup and events, team validation/sanitization/revocation, agent scope, Flat vs Apartment, real zero + invalid matching price rejection, relative image paths, rendered-critical Booking fields, non-negative whole-number Booking amounts, `bookingAmount <= agreedPrice`, rendered matching, conversion checks, batched matching summary, shell bootstrap aggregation, and gzip/ETag revalidation in the development server.
+- `npm test` — **10/10 frontend tests passed** across 6 suites (auth UI, CSV export, CSV import, dev-server, payments form, pagination). The two mock-API parity suites were deleted with the browser mock database; `assets/js/api.js` is now a live-only adapter. Coverage remains, plus Deal/Lead/property synchronization, conflicts and atomic rollback, invalid-stage rollback, Deal-only cleanup, customer response + disposition + contract validation + safe disposition lookup, Deal/payment/follow-up notification cleanup and events, team validation/sanitization/revocation, agent scope, Flat vs Apartment, real zero + invalid matching price rejection, relative image paths, rendered-critical Booking fields, non-negative whole-number Booking amounts, `bookingAmount <= agreedPrice`, rendered matching, conversion checks, batched matching summary, shell bootstrap aggregation, and gzip/ETag revalidation in the development server.
 - `.venv\Scripts\python.exe -m unittest discover` — **65/65 backend tests passed** against temporary SQLite databases. Original coverage remains, plus Flat vs Apartment, real zero + invalid matching price rejection, Deal/Lead/property synchronization, conflicts, atomic rollback, concurrent property updates, deletion, customer response, notifications, atomic/versioned migration, populated-database preservation, retry, rollback, concurrent initialization, batched matching summary, and scoped shell bootstrap counts. The repository's documented POSIX equivalent is `.venv/bin/python -m unittest discover`.
 - JavaScript syntax checks (`node --check` across app scripts, pages, tools and tests) — passed.
 - Python compilation checks (`backend/*.py`, `ml/generate_synthetic.py`) — passed.
@@ -47,7 +47,7 @@ The following manual integration results predate the current remediation pass an
 - Flask health/login/token flow worked through the same-origin proxy; unauthenticated protected calls were rejected.
 - Chromium admin and agent checks covered eight CRM views at 390 px and 1440 px: **32 role/view/viewport combinations passed**, with no page errors, failed API responses, or horizontal overflow.
 - Live creation of a lead, follow-up, installment plan, and partial payment worked. The test used synthetic data and was cleaned up at the time. Current automated tests now enforce the financial-history deletion guard.
-- Analytics renders **Evaluated model** metrics when `evaluated` is true, marks mock data as sample-only, displays unavailable metrics as dashes, and does not claim unevaluated model performance. Scoring itself now fails closed when no trained model is loaded.
+- Analytics renders **Evaluated model** metrics when `evaluated` is true, displays unavailable metrics as dashes, and does not claim unevaluated model performance. Scoring itself now fails closed when no trained model is loaded.
 
 ## Earlier mock-mode responsive review
 
@@ -72,16 +72,16 @@ The following manual integration results predate the current remediation pass an
 
 ## Test strategy for Phases 2–5
 
-Baseline today: **57 backend** (`unittest discover`, incl. 3 migration-atomicity tests) + **61 frontend** (`npm test`) green. Each later phase extends both sides:
+Baseline today: **65 backend** (`unittest discover`, incl. 3 migration-atomicity tests) + **10 frontend** (`npm test`, 6 suites) green. Each later phase extends both sides:
 
 | Phase | Backend suite | Frontend suite | Key assertions |
 |---|---|---|---|
-| 2 — Sending | `backend/test_phase2.py` | `tests/phase2-api.test.cjs` | DNC/consent re-check at send site (`403`), `Draft→Queued→Sent` state machine, webhook signature rejection, STOP keyword → `OptedOut` + DNC, mock adapter used when no keys |
+| 2 — Sending | `backend/test_phase2.py` | `tests/phase2-api.test.cjs` | DNC/consent re-check at send site (`403`), `Draft→Queued→Sent` state machine, webhook signature rejection, STOP keyword → `OptedOut` + DNC |
 | 3 — AI replies | `backend/test_phase3.py` | `tests/phase3-api.test.cjs` | Suggest-reply requires lead access, template fallback without API key, audit activity written, **no status change** (never writes `Sent`) |
 | 4 — AI calling | `backend/test_phase4.py` | `tests/phase4-api.test.cjs` | `Call`-channel consent gate, call logged as `communications` on the timeline, transcript shape |
 | 5 — Automation | `backend/test_phase5.py` | `tests/phase5-api.test.cjs` | Per-trigger evaluation, actions only from Phase 1 primitives, rule-sent message to DNC lead **impossible**, `automation_runs` audit rows, dry-run writes nothing, kill-switch stops execution |
 
 Regression invariants that must hold through every phase:
 1. `backend/test_migration.py` stays green (additive-only, atomic, retry-safe, concurrency-safe).
-2. Existing suites (57 + 61) stay green — no gate/DNC/consent behavior changes without an explicit contract update in `API_CONTRACT.md`.
-3. Mock-mode parity: every live endpoint has a mock implementation; keyless demo still works.
+2. Existing suites (65 + 10) stay green — no gate/DNC/consent behavior changes without an explicit contract update in `API_CONTRACT.md`.
+3. Frontend stays live-backend only: no mock fallbacks and no browser-side database; repository-wide searches for the removed mock identifiers stay empty.

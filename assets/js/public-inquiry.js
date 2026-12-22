@@ -4,7 +4,6 @@
   var EQ = window.EQ, U = EQ.utils;
   var form = document.getElementById('publicInquiryForm');
   var alert = document.getElementById('inquiryAlert');
-  if (EQ.api.mode() === 'mock') EQ.db.init();
 
   function field(name) { var el = form.elements[name]; return el ? String(el.value || '').trim() : ''; }
   function numberOrNull(name) { var value = field(name); return value === '' ? null : Number(value); }

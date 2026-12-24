@@ -187,7 +187,7 @@ A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`P
 
 ## Phase 1 CRM foundation (schema version 2)
 
-Phase 1 adds CRM foundation only: manual communication logging, message drafts, consent/do-not-contact, general tasks, tags, campaigns, configurable pipeline stages, stored-but-not-executed automation rules, and SLA policies. **No outbound WhatsApp/SMS/email is ever sent by the system** — `Sent`/`Delivered`/`Read` statuses only mark records an operator entered manually. AI replies, AI calling, and automation execution belong to Phases 2–5 — the planned endpoints and schema deltas for those phases are documented in `docs/ROADMAP.md`.
+Phase 1 adds CRM foundation: manual communication logging, message drafts, consent/do-not-contact, general tasks, tags, campaigns, configurable pipeline stages, stored-but-not-executed automation rules, and SLA policies. Phase 1 itself never sends anything — statuses entered by hand are manual markers. Phase 2 (next section) added real provider sending for `Draft` records behind the same consent/DNC gates; AI replies, AI calling, and automation execution belong to Phases 3–5 — the planned endpoints and schema deltas for those phases are documented in `docs/ROADMAP.md`.
 
 ### Pipeline settings (admin)
 
@@ -210,7 +210,7 @@ Task shape: `id`, `leadId`, `agentId`, `title`, `type`, `priority`, `status`, `d
 ### Communications (manual logging + drafts)
 
 - `GET /leads/{leadId}/communications` — newest-first timeline of communication records.
-- `POST /leads/{leadId}/communications` — `{ "channel", "direction", "status", "subject", "body", "outcome", "occurredAt" }`. Channels: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. Directions: `Outbound`, `Inbound`, `Internal`. Statuses: `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`.
+- `POST /leads/{leadId}/communications` — `{ "channel", "direction", "status", "subject", "body", "outcome", "occurredAt" }`. Channels: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. Directions: `Outbound`, `Inbound`, `Internal`. Statuses: `Logged`, `Draft`, `Queued` (set only by the Phase 2 send flow), `Sent`, `Delivered`, `Read`, `Failed`, `Received`. Every communication payload also carries the Phase 2 delivery fields `provider`, `providerMessageId` and `queuedAt` (empty until a draft is actually sent).
 - `PATCH /communications/{id}` and `DELETE /communications/{id}` — owner or admin.
 
 Business rules enforced by the API:
@@ -256,6 +256,44 @@ Starter rules seeded on migration (all inactive): new-lead first-contact task, h
 - `POST /sla/policies` (admin), `PATCH /sla/policies/{id}` (admin) — unique name; hours 1–720.
 
 SLA evaluation runs during `GET /bootstrap`/`GET /notifications` synchronization: (1) leads with no outbound contact since `stage_entered_at` beyond `firstResponseHours` raise a `sla_first_*` notification for the owner (plus `sla_first_*_a{admin}` escalations when `escalateToAdmin`); (2) tasks overdue beyond `followupOverdueHours` raise `task_escal_*` admin notifications. Notification ids are deterministic, so repeats never duplicate them, and resolved breaches are retired automatically.
+
+## Phase 2 — Provider sending (schema version 3)
+
+Phase 2 makes drafts real: an operator sends a reviewed `Draft` through a channel adapter, provider webhooks report delivery and inbound messages, and STOP/UNSUBSCRIBE keywords record an opt-out. Nothing sends automatically — automation execution remains Phase 5.
+
+### `POST /communications/{id}/send` (owner or admin)
+
+Hand an outbound `Draft` on `WhatsApp`/`SMS`/`Email` to the configured provider. Re-checks the Phase 1 gates at the send site, then drives the state machine:
+
+1. **`Draft → Queued`** — gates pass, `queued_at` is stamped and committed (a crash mid-send leaves an honest, visible `Queued` record; edit it back to `Draft` to retry).
+2. **Adapter call** (outside the transaction — no network I/O under `BEGIN IMMEDIATE`).
+3. **`Queued → Sent`** — stores `provider` + `providerMessageId`, moves `occurredAt` to the real contact moment, writes a `communication_sent` activity and rebuilds the contact clocks. **`Queued → Failed`** on a provider error — the record is persisted with `provider`/`queuedAt`, a `communication_send_failed` activity is written, and the endpoint returns 502.
+
+Errors: `400` (not outbound / not a sendable channel / no phone or email on file), `403` (DNC set, or latest per-channel consent not `Granted`), `404` (not found or not visible), `409` (not a `Draft` — already sent, failed, etc.). `Call` sending is explicitly reserved for Phase 4. Success returns the updated communication (200).
+
+### `POST /webhooks/provider` (public; signature-verified)
+
+No session auth — instead every request must carry `X-EstateIQ-Signature: sha256=<hex>` computed as HMAC-SHA256 over the **raw request body** with the secret from `ESTATEIQ_WEBHOOK_SECRET` (config `PROVIDER_WEBHOOK_SECRET`). Missing secret → `503` (fail closed); bad signature → `401`; unknown `providerMessageId` → `404`; unknown `event` → `400`.
+
+Events:
+
+- `{ "event": "delivered" | "failed", "providerMessageId": "..." }` — moves a `Queued`/`Sent` communication to `Delivered`/`Failed` and writes a `communication_delivered` / `communication_failed` activity. Idempotent: a repeat callback for an already-settled message is a no-op `200`.
+- `{ "event": "inbound", "channel": "WhatsApp|SMS|Email|Call", "from": "+92 300 …", "body": "…", "providerMessageId": "…", "subject"?, "provider"?, "occurredAt"?, "leadId"? }` — matches a lead by explicit `leadId`, then email (case-insensitive), then phone (normalized: spaces/dashes/parens/dots/`+` ignored, ≥7 digits). On a match it creates an `Inbound`/`Received` communication (agent `null`), rebuilds the contact clocks and writes a `communication_logged` activity → `201`. No match → `202 { "processed": false }` (the provider is not told whether the lead exists).
+
+**Opt-out keywords:** an inbound body of exactly `STOP` or `UNSUBSCRIBE` (case-insensitive, surrounding punctuation ignored) additionally records an `OptedOut` consent with `source: "Provider webhook"` and flips the lead's `doNotContact` flag — the same semantics as `POST /leads/{id}/consents`, so every subsequent outbound draft/send is blocked with `403`.
+
+### `GET /channels/status` (any authenticated user)
+
+Read-only provider indicator for pipeline settings — never exposes credentials:
+
+```json
+{ "channels": { "WhatsApp": { "provider": "mock", "live": false }, "SMS": { "provider": "mock", "live": false },
+                "Email": { "provider": "mock", "live": false } }, "webhook": { "configured": true } }
+```
+
+`live: false` means the adapter fell back to the deterministic mock (`provider: "mock"`), which is what tests and keyless demos use. Live adapters activate from env-only credentials: `ESTATEIQ_TWILIO_ACCOUNT_SID` / `ESTATEIQ_TWILIO_AUTH_TOKEN` / `ESTATEIQ_TWILIO_FROM` for WhatsApp+SMS, `ESTATEIQ_SMTP_HOST` (plus optional `ESTATEIQ_SMTP_PORT`/`ESTATEIQ_SMTP_USER`/`ESTATEIQ_SMTP_PASSWORD`/`ESTATEIQ_SMTP_FROM`) for Email.
+
+Compliance summary: nothing leaves the building without `Granted` consent and `do_not_contact = 0`, both re-checked inside the send transaction; every send/failure/delivery/inbound is an activity row plus a communication row (audit complete). The mock adapter's provider id is deterministic (`mock-{communicationId}`) so tests can build webhook payloads without credentials.
 
 ## Property inventory, matching and Booking
 

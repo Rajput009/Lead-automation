@@ -141,8 +141,8 @@ def register_crm_routes(app) -> None:
         occurred_at = parse_timestamp(data.get("occurredAt"), "Occurred at") if data.get("occurredAt") else iso_datetime()
         if status == "Draft" and direction != "Outbound":
             raise ApiError("Only outbound communications can be drafts.")
-        if status in {"Sent", "Delivered", "Read"} and direction != "Outbound":
-            raise ApiError("Only outbound communications can be marked Sent, Delivered or Read.")
+        if status in {"Queued", "Sent", "Delivered", "Read"} and direction != "Outbound":
+            raise ApiError("Only outbound communications can be marked Queued, Sent, Delivered or Read.")
         if status == "Received" and direction != "Inbound":
             raise ApiError("Only inbound communications can be marked Received.")
         return {

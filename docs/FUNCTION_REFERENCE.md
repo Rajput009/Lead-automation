@@ -65,7 +65,7 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `serialize_activity(row)` | Activity/audit event. |
 | `serialize_pipeline_stage(row)` | Pipeline stage (name, position, color, won/lost/active flags). |
 | `serialize_consent(row)` | Consent history record (channel, status, source, recorder). |
-| `serialize_communication(row)` | Communication timeline record (channel/direction/status/body/…). |
+| `serialize_communication(row)` | Communication timeline record (channel/direction/status/body/… plus Phase 2 `provider`, `providerMessageId`, `queuedAt`). |
 | `serialize_task(row)` | General task with owner, due date, status. |
 | `serialize_tag(row)` | Tag (name, color). |
 | `serialize_campaign(row)` | Campaign (name, source, status, notes). |
@@ -117,9 +117,9 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `scrub_log_path(value)` | Redacts credentials/query strings from request paths before logging. |
 | `main()` | Development entrypoint (`host`/`port` from env, optional auto-reload). |
 
-### 1.11 HTTP route handlers (82)
+### 1.11 HTTP route handlers (85)
 
-Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `register_payment_routes` (5), `register_crm_routes` (32), `register_property_routes` (12), `register_team_routes`/`register_notification_routes` (7), and `register_public_inquiry_routes` (1). Every one returns JSON; list endpoints accept optional pagination.
+Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `register_payment_routes` (5), `register_crm_routes` (32), `register_channel_routes` (3, Phase 2), `register_property_routes` (12), `register_team_routes`/`register_notification_routes` (7), and `register_public_inquiry_routes` (1). Every one returns JSON; list endpoints accept optional pagination.
 
 **System, auth, and shell (13)**
 
@@ -189,6 +189,9 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 | `POST /api/leads/<lead_id>/communications` | `create_communication` | Log a record/draft; enforces DNC block (403) and consent gate for `Sent`+ outbound. |
 | `PATCH /api/communications/<comm_id>` | `update_communication` | Edit a record (same guards). |
 | `DELETE /api/communications/<comm_id>` | `delete_communication` | Remove a record (owner or admin). |
+| `POST /api/communications/<comm_id>/send` | `send_communication` (Phase 2) | Gated send: re-checks DNC/consent, `Draft → Queued → Sent`/`Failed` through the channel adapter (§2.11). |
+| `POST /api/webhooks/provider` | `provider_webhook` (Phase 2) | Signature-verified provider callbacks: `delivered`/`failed` transitions + `inbound` records + STOP/UNSUBSCRIBE opt-out (§2.11). |
+| `GET /api/channels/status` | `get_channels_status` (Phase 2) | Read-only provider indicator (live vs mock, webhook secret present). |
 | `GET /api/leads/<lead_id>/consents` | `get_lead_consents` | Consent history for the lead. |
 | `POST /api/leads/<lead_id>/consents` | `record_consent` | Record consent; `OptedOut`/`Denied` sets DNC, `Granted` clears it; writes activity. |
 
@@ -275,7 +278,7 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 
 ---
 
-## 2. Backend modules — route registrars and domain modules (113 functions)
+## 2. Backend modules — route registrars and domain modules (130 functions)
 
 ### 2.1 `backend/matching.py` (9) — property matcher
 
@@ -358,7 +361,7 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 | `close_db(_error)` | Teardown hook committing/rolling back and closing the request connection. |
 | `ensure_column(conn, table, column, definition)` | Additive-only `ALTER TABLE … ADD COLUMN` (no-op if present) — the sole schema-mutation primitive. |
 | `initialize_database(app)` | Runs `SCHEMA`, executes versioned atomic migrations recorded in `schema_migrations`, seeds an empty DB (demo users/leads + Phase 1 data), repairs stale child-owner fields; concurrency-safe via `BEGIN IMMEDIATE`. |
-| *(module-level)* `SCHEMA`, `SCHEMA_VERSION` | Data, not functions: the full DDL string (25 tables + trigger + indexes; `schema_migrations` is created by `initialize_database`) and current schema version (2). |
+| *(module-level)* `SCHEMA`, `SCHEMA_VERSION` | Data, not functions: the full DDL string (25 tables + trigger + indexes; `schema_migrations` is created by `initialize_database`) and current schema version (3 — Phase 2 adds `Queued` + provider columns via the transactional `communications` rebuild). |
 
 ### 2.8 `backend/auth_routes.py` (16) — sessions, guards, rate limiting
 
@@ -402,20 +405,39 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 | `get_automation_rules` · `create_automation_rule` · `update_automation_rule` · `get_automation_runs` | Stored automation rules and their run ledger (rules never execute server-side) (§1.11). |
 | `get_sla_policies` · `create_sla_policy` · `update_sla_policy` | SLA policies computed from the oldest active task per priority (§1.11). |
 
+### 2.11 `backend/channels/` (17) — Phase 2 provider adapters and sending routes
+
+| Function | Purpose |
+|---|---|
+| `register_channel_routes(app)` | Registers `POST /api/communications/<id>/send`, `POST /api/webhooks/provider`, `GET /api/channels/status` (§1.11). |
+| `send_communication` (route) | Re-checks DNC (403) + per-channel `Granted` consent (403), stamps `queued_at` and commits `Draft → Queued`, calls the adapter outside the transaction, then persists `Queued → Sent` (+ `provider`, `providerMessageId`, `communication_sent` activity, clock rebuild) or `Queued → Failed` (activity + 502). |
+| `provider_webhook` (route) | HMAC-SHA256 signature check over the raw body (`X-EstateIQ-Signature`, secret `ESTATEIQ_WEBHOOK_SECRET`; fail-closed 503/401), then idempotent `delivered`/`failed` transitions, inbound `Received` records matched by `leadId`/email/phone, and STOP/UNSUBSCRIBE → `OptedOut` consent + DNC flip. |
+| `get_channels_status` (route) | Read-only provider indicator for pipeline settings (never exposes secrets). |
+| `resolve_adapter(channel)` | Live adapter when its env credentials exist, otherwise the deterministic `MockAdapter` (keyless fallback). |
+| `adapter_status(webhook_configured)` | `{channels: {WhatsApp/SMS/Email: {provider, live}}, webhook: {configured}}` payload. |
+| `_normalize_phone(value)` | Strips spaces/dashes/`+`/parens/dots so inbound webhook numbers match stored leads (mirrored in SQL for the column expression). |
+| `_opt_out_keyword(body)` | Normalizes an inbound body and returns `STOP`/`UNSUBSCRIBE` when it is exactly an opt-out keyword. |
+| `ChannelAdapter.is_configured` · `ChannelAdapter.send` | Adapter interface: `send(message) → provider_id`; subclasses set `name`/`channels`. |
+| `SmsWhatsAppAdapter` (`twilio`) | Twilio REST sender for WhatsApp/SMS (`ESTATEIQ_TWILIO_*` env); raises `ProviderError`/`NotConfiguredError`. |
+| `EmailAdapter` (`smtp`) | `smtplib` sender for Email (`ESTATEIQ_SMTP_*` env); mints an `smtp-<uuid>` provider id. |
+| `MockAdapter` (`mock`) | Always configured; returns `mock-<communicationId>` so tests and demos need no credentials. |
+| `OutboundMessage` (dataclass) | Frozen send payload: `communication_id`, `lead_id`, `channel`, `to`, `subject`, `body`. |
+
 ---
 
-## 3. Backend tests (93 functions)
+## 3. Backend tests (115 functions)
 
-64 test cases + 26 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
+75 test cases + 40 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
 
 | Suite | Test cases | What it covers |
 |---|---|---|
 | `test_backend.py` | 9 | Core API: session-cookie auth, health/auth scope, pagination compatibility, ML predict/filters/owner enforcement, installment plans + idempotent payments + delete protection, ML metrics/trained-model edge cases, follow-up completion activity, plan validation rollback. Helpers: `setUp`, `tearDown`, `_auth_headers`, `lead_payload`, `create_lead`. |
 | `test_improvements.py` | 8 | Duplicate-lead guard (`allowDuplicate`), quick-log contact recording, reset-token secrecy, auth rate limiting with trusted proxy chain, forgot/reset flow, admin-only backup, CSV import with duplicate skipping, `lost_reason` on Closed Lost. Helpers: `setUp`, `tearDown`, `_auth`, `payload`. |
-| `test_regressions.py` | 13 | Password-reset code secrecy/demo-mode disclosure, reset rate limiting, per-client failed-attempt counting, log-path credential redaction, `/auth/me` safe role, `lost_reason` blank unless Closed Lost, Closed-Won delete protection, reschedule keeps destination owner, matching-summary batching + agent scope, bootstrap shell counts in one request, half-score rounding parity with mock. Helpers: `make_app`, `auth`, `lead_payload`. |
+| `test_regressions.py` | 14 | Password-reset code secrecy/demo-mode disclosure, reset rate limiting, per-client failed-attempt counting, log-path credential redaction, `/auth/me` safe role, `lost_reason` blank unless Closed Lost, Closed-Won delete protection, reschedule keeps destination owner, matching-summary batching + agent scope, bootstrap shell counts in one request, half-score rounding parity with mock. Helpers: `make_app`, `auth`, `lead_payload`. |
 | `test_new_features.py` | 13 | Matching rules (Flat≠Apartment, real zero price valid, invalid prices never earn budget, optional size not penalized, ranking/ties), property↔booking↔payment↔deal lifecycle, deal/lead/property sync + conflicts + delete release, sold-lead delete protection, concurrent property PATCH, invalid deal-stage atomic rollback, public inquiry rules, team last-admin protection, in-app notifications + customer response. Helpers: `setUp`, `tearDown`, `_auth`, `_property_payload`, `_lead_payload`, `patch`. |
 | `test_migration.py` | 3 | Migration safety: failed migration on populated DB is atomic + retryable no-op; failed new migration rolls back all created schema on empty DB; concurrent initialization is serialized. Helpers: `make_app`, `snapshot`, `reject_column`, `run_migration`. |
 | `test_phase1.py` | 18 | Phase 1: migration seeds (stages/SLA/tags/rules), bootstrap `crm` + `taskCounts`, stage lifecycle (rename moves leads, used-stage 409, agent 403), reorder validation, task lifecycle + agent scoping, communications (draft/consent gate/DNC block/opt-out clears), tags attach-detach + filter, campaign admin + filters, automation stored-not-executed + empty runs, SLA CRUD, new lead fields round-trip; review fixes: draft-safe contact clocks + edit/delete recompute, default stage = first active stage (leads + public inquiries), ≥1 active stage guard, deal-stage → lead-stage resolver, task created Completed stamps `completedAt`. Helpers: `setUp`, `tearDown`, `_auth_headers`, `_first_lead`. |
+| `test_phase2.py` | 10 | Phase 2: send-site gate re-checks (consent 403, DNC 403 even with consent, non-draft 409, non-sendable channel/visibility 400/404), `Draft → Queued → Sent` observed mid-adapter via a second connection, provider failure → persisted `Failed` + 502, webhook signature rejection (401) and fail-closed without a secret (503), idempotent `delivered`/`failed` callbacks, inbound record + phone matching (202 on no match), STOP → `OptedOut` + DNC + subsequent send blocked, mock adapter determinism, `/channels/status` mock fallback, and the v2→v3 `communications` rebuild (Queued CHECK + provider columns + data preserved). Helpers: `setUp`, `tearDown`, `_auth_headers`, `_first_lead`, `_create_draft`, `_grant_consent`, `_send`, `_sign`, `_post_webhook`, `_activity_types`, `_communication_from_timeline`. |
 
 ---
 
@@ -479,13 +501,13 @@ Script order on every page: `icons → config → storage → utils → matching
 
 Also exported: `EQ.app.ready` — a promise resolving after bootstrap settles, which pages await before first render.
 
-### 4.6 `api.js` (84) — `EQ.api` live API layer
+### 4.6 `api.js` (87) — `EQ.api` live API layer
 
 Live-only adapter: every method issues `fetch` to `/api/...` with bearer/session auth; the browser mock database was removed. Internals:
 
 **Internals (4):** `mode` (always `'api'`), `request(method, path, payload, requestOptions)` (the single fetch dispatcher; carries `Authorization`, `X-EstateIQ-Token`, and optional custom headers such as `Idempotency-Key`), `queryString` (filter → query string), `predictionFeaturesFromLead` (feature extraction for `POST /ml/predict`).
 
-**Public methods (81)** — grouped by domain (each shows its live endpoint):
+**Public methods (83)** — grouped by domain (each shows its live endpoint):
 
 | Domain | Methods |
 |---|---|
@@ -497,6 +519,7 @@ Live-only adapter: every method issues `fetch` to `/api/...` with bearer/session
 | Pipeline — Phase 1 (5) | `getPipelineStages`, `createPipelineStage`, `updatePipelineStage`, `deletePipelineStage`, `reorderPipelineStages` |
 | Tasks — Phase 1 (5) | `getTasks`, `createTask`, `updateTask`, `completeTask`, `deleteTask` |
 | Communications — Phase 1 (4) | `getCommunications`, `createCommunication`, `updateCommunication`, `deleteCommunication` |
+| Sending — Phase 2 (2) | `sendCommunication` (`POST /communications/{id}/send`), `getChannelStatus` (`GET /channels/status`) |
 | Consent — Phase 1 (2) | `getConsents`, `recordConsent` |
 | Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` |
 | Campaigns — Phase 1 (3) | `getCampaigns`, `createCampaign`, `updateCampaign` |
@@ -551,7 +574,7 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 | `leadExportColumns()` | Column definition for CSV export of the filtered set. |
 | `slaBadge` · `userName` · `value` | Small cell helpers (SLA/first-response badge, agent name, generic cell accessor). |
 
-### 5.3 `lead-detail.js` (16)
+### 5.3 `lead-detail.js` (18)
 
 | Function | Purpose |
 |---|---|
@@ -560,7 +583,8 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 | `preferencesPanel` | Contact preferences form + consent history + **DNC switch** (with confirm). |
 | `savePreferences` | Persists preferred channel/language/priority/nextAction via `updateLead`. |
 | `tagsPanel` | Attached tags with attach/detach/create controls. |
-| `communicationsPanel` | Unified timeline section + **log communication** modal (channel/direction/status/body) and delete. |
+| `communicationsPanel` | Unified timeline section + **log communication** modal (channel/direction/status/body), Phase 2 **Send** button on outbound drafts, delivery-status pill, and delete. |
+| `commStatusPill` · `canSendCommunication` | Phase 2 display helpers: colored status pill; Send is limited to `Draft` + `Outbound` + WhatsApp/SMS/Email for the lead owner/admin. |
 | `tasksPanel` · `taskItem` | Open tasks list with complete/delete + create-task modal. |
 | `timelineRow` | Merged timeline row (activities + communications, sorted newest-first). |
 | `quickLogPanel` | Quick contact log form (updates `lastContactAt`/`lastOutboundAt`). |

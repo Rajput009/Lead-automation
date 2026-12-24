@@ -94,7 +94,7 @@ TASK_STATUSES = {"Pending", "InProgress", "Completed", "Cancelled"}
 TASK_PRIORITIES = {"Low", "Normal", "High", "Urgent"}
 COMMUNICATION_CHANNELS = {"Call", "WhatsApp", "SMS", "Email", "Meeting", "Note"}
 COMMUNICATION_DIRECTIONS = {"Outbound", "Inbound", "Internal"}
-COMMUNICATION_STATUSES = {"Logged", "Draft", "Sent", "Delivered", "Read", "Failed", "Received"}
+COMMUNICATION_STATUSES = {"Logged", "Draft", "Queued", "Sent", "Delivered", "Read", "Failed", "Received"}
 CONSENT_CHANNELS = {"WhatsApp", "SMS", "Email", "Call"}
 CONSENT_STATUSES = {"Granted", "Denied", "OptedOut", "Unknown"}
 CAMPAIGN_STATUSES = {"Active", "Paused", "Completed"}
@@ -455,6 +455,8 @@ def serialize_communication(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"], "leadId": row["lead_id"], "agentId": row["agent_id"], "channel": row["channel"],
         "direction": row["direction"], "status": row["status"], "subject": row["subject"], "body": row["body"],
         "outcome": row["outcome"], "occurredAt": row["occurred_at"], "createdAt": row["created_at"], "updatedAt": row["updated_at"],
+        # Phase 2 provider delivery fields (empty until a draft is actually sent).
+        "provider": row["provider"], "providerMessageId": row["provider_message_id"], "queuedAt": row["queued_at"],
     }
 
 
@@ -1012,6 +1014,7 @@ def __getattr__(name: str):
 
 
 def create_app(config: dict[str, Any] | None = None) -> Flask:
+    from .channels.routes import register_channel_routes
     from .crm_routes import register_crm_routes
     from .payment_routes import register_payment_routes
     from .auth_routes import current_user, require_admin, require_auth, register_auth_routes
@@ -1034,6 +1037,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         HOT_SCORE_THRESHOLD=70,
         WARM_SCORE_THRESHOLD=40,
         DEMO_RESET_ENABLED=os.environ.get("ESTATEIQ_DEMO_RESET", "0").lower() in {"1", "true", "yes"},
+        # Phase 2: HMAC secret for signature-verified provider webhooks.
+        # Empty by default (keyless installs fail closed with 503 until set).
+        PROVIDER_WEBHOOK_SECRET=os.environ.get("ESTATEIQ_WEBHOOK_SECRET", ""),
         MAX_CONTENT_LENGTH=1_000_000,
     )
     if config:
@@ -1943,6 +1949,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     register_auth_routes(app)
     register_payment_routes(app)
     register_crm_routes(app)
+    register_channel_routes(app)
 
     return app
 

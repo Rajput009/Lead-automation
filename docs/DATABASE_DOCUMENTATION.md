@@ -13,7 +13,7 @@
 
 ## Abstract
 
-EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. Schema version 2 adds the Phase 1 CRM foundation: configurable pipeline stages, contact-preference and consent records with a do-not-contact flag, a unified manual communications timeline (including message drafts), general tasks, tags with many-to-many lead assignments, marketing campaigns, stored-but-not-executed automation rules with an empty runs audit table, and SLA policies that drive notification/escalation rules. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
+EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. Schema version 2 adds the Phase 1 CRM foundation: configurable pipeline stages, contact-preference and consent records with a do-not-contact flag, a unified manual communications timeline (including message drafts), general tasks, tags with many-to-many lead assignments, marketing campaigns, stored-but-not-executed automation rules with an empty runs audit table, and SLA policies that drive notification/escalation rules. Schema version 3 (Phase 2) widens `communications.status` with the `Queued` send state and adds the provider delivery columns `provider`, `provider_message_id` and `queued_at`; because SQLite cannot `ALTER` a CHECK constraint, pre-existing databases get a transactional table rebuild of `communications` inside the same atomic migration. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
 
 This report presents the system context, entity-relationship diagrams, relationship/cardinality explanations, a complete column-level data dictionary, integrity and deletion rules, indexes, example transaction workflows, design observations, and the complete current SQL schema. The included seed records are synthetic demonstration data; they are not real customer records and must not be used to support real-world model-performance claims.
 
@@ -212,7 +212,7 @@ Admin lead reassignment occurs in a write transaction. It changes `leads.agent_i
 | `campaign_id` | `TEXT` | NULL | FK → `campaigns.id`, SET NULL | Optional marketing/campaign attribution. |
 | `priority` | `TEXT` | NOT NULL, `Normal` | API enum validation | `Low`, `Normal`, `High`, `Urgent`. |
 | `stage_entered_at` | `TEXT` | NULL | — | Timestamp of the last pipeline-stage entry; drives the SLA first-response check. |
-| `last_outbound_at` | `TEXT` | NULL | — | Timestamp of the most recent QUALIFYING outbound contact: `Logged`/`Sent`/`Delivered`/`Read` communications or a completed follow-up (quick-log). Drafts/Failed never stamp it; recomputed from history on communication edit/delete. NULL = no qualifying outbound contact. |
+| `last_outbound_at` | `TEXT` | NULL | — | Timestamp of the most recent QUALIFYING outbound contact: `Logged`/`Sent`/`Delivered`/`Read` communications or a completed follow-up (quick-log). Drafts/`Queued`/`Failed` never stamp it; recomputed from history on communication edit/delete. NULL = no qualifying outbound contact. |
 | `last_inbound_at` | `TEXT` | NULL | — | Timestamp of the most recent inbound communication record. |
 
 The API validates the remaining lead enums (including `status` against active `pipeline_stages`, `priority`, and `campaign_id`) and checks `budget_min <= budget_max`; most of those rules are not `CHECK` constraints in SQLite. A direct SQL writer must apply equivalent validation itself.
@@ -345,22 +345,25 @@ Migration v2 seeds the eight original stages (`New` → `Closed Lost`). Renaming
 
 The API treats the latest record per lead+channel as authoritative: `OptedOut`/`Denied` sets `leads.do_not_contact`; a later `Granted` clears it.
 
-### 4.13 `communications` — unified timeline (manual logging + drafts)
+### 4.13 `communications` — unified timeline (manual logging + drafts + provider sends)
 
 | Column | SQLite type | Null / default | Key / constraint | Meaning |
 |---|---|---|---|---|
 | `id` | `TEXT` | NOT NULL | PK | Communication record (`comm_…`). |
 | `lead_id` | `TEXT` | NOT NULL | FK → `leads.id`, CASCADE, indexed | Associated lead. |
-| `agent_id` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT | User who logged it. |
+| `agent_id` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT | User who logged it; NULL for webhook-created inbound records. |
 | `channel` | `TEXT` | NOT NULL | — | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. |
 | `direction` | `TEXT` | NOT NULL | — | `Outbound`, `Inbound`, `Internal`. |
-| `status` | `TEXT` | NOT NULL | — | `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. |
+| `status` | `TEXT` | NOT NULL | — | `Logged`, `Draft`, `Queued`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. `Queued` (schema v3) is written only by the send flow: gates passed, awaiting/undergoing the provider call. |
 | `subject`, `body` | `TEXT` | NOT NULL, `''` | — | Optional subject and content. |
 | `outcome` | `TEXT` | NOT NULL, `''` | — | Optional call outcome. |
-| `occurred_at` | `TEXT` | NOT NULL | — | When the interaction happened (defaults to now). |
+| `occurred_at` | `TEXT` | NOT NULL | — | When the interaction happened (defaults to now; moved to the send moment on a successful Phase 2 send). |
 | `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Record timestamps. |
+| `provider` | `TEXT` | NOT NULL, `''` | — | Phase 2 (schema v3): adapter that handled the send — `mock`, `twilio`, `smtp`, or the webhook-reported provider for inbound records. |
+| `provider_message_id` | `TEXT` | NOT NULL, `''` | — | Phase 2 (schema v3): provider-side id (`mock-{id}` from the mock adapter); webhook callbacks correlate on it. |
+| `queued_at` | `TEXT` | NULL | — | Phase 2 (schema v3): when the record entered the send queue (`Draft → Queued`); NULL until sent. |
 
-Phase 1 never sends anything: `Sent`/`Delivered`/`Read` are manual markers. The API enforces the DNC block, consent gate, and direction/status consistency described in `docs/API_CONTRACT.md`.
+The API enforces the DNC block, consent gate, and direction/status consistency described in `docs/API_CONTRACT.md`. Phase 1 statuses entered by hand were manual markers; since schema version 3, `Queued`/`Sent`/`Delivered`/`Failed` can also be driven by the Phase 2 send endpoint and signature-verified provider webhooks — still only after the consent/DNC gates pass. Manual call logging (no provider) remains the fallback for the `Call` channel.
 
 ### 4.14 `tasks` — general tasks (separate from `followups`)
 
@@ -431,7 +434,7 @@ SQLite enforces the constraints written in DDL. The API adds rules that are inte
 | Lead stage | Must match an active row in `pipeline_stages` (seeded: `New`, `Contacted`, `Qualified`, `Site Visit`, `Negotiation`, `Booking`, `Closed Won`, `Closed Lost`). |
 | Lead priority | `Low`, `Normal`, `High`, `Urgent`. |
 | Task type / priority / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General` / `Low`, `Normal`, `High`, `Urgent` / `Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`. |
-| Communication channel / direction / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note` / `Outbound`, `Inbound`, `Internal` / `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. Outbound-only statuses: `Draft`, `Sent`, `Delivered`, `Read`; inbound-only: `Received`. |
+| Communication channel / direction / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note` / `Outbound`, `Inbound`, `Internal` / `Logged`, `Draft`, `Queued`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. Outbound-only statuses: `Draft`, `Queued`, `Sent`, `Delivered`, `Read`; inbound-only: `Received`. `Queued` is set only by the Phase 2 send flow. |
 | Consent status | `Granted`, `Denied`, `OptedOut`, `Unknown` for `WhatsApp`, `SMS`, `Email`, `Call`. `OptedOut`/`Denied` set `do_not_contact`; `Granted` clears it. |
 | Outbound communication guard | New outbound records are rejected while `do_not_contact = 1`; `Sent`/`Delivered`/`Read` require the latest per-channel consent to be `Granted`. No outbound sending occurs in Phase 1. |
 | Automation execution | `automation_rules` are stored configuration only; `execution_enabled` is reported as `false` and `automation_runs` stays empty until Phases 2–5. |
@@ -539,7 +542,7 @@ The current EstateIQ database contains all implemented tables organized around u
 
 ## Appendix A — Complete current SQL schema
 
-The following DDL is generated directly from `SCHEMA` in `backend/db.py` (schema version 2). The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
+The following DDL is generated directly from `SCHEMA` in `backend/db.py` (schema version 3). The `schema_migrations` bookkeeping table, additive `ensure_column` migration steps, and the Phase 2 transactional rebuild of `communications` (widening the `status` CHECK to allow `Queued`) are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -770,13 +773,16 @@ CREATE TABLE IF NOT EXISTS communications (
     agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     channel TEXT NOT NULL CHECK(channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')),
     direction TEXT NOT NULL CHECK(direction IN ('Outbound','Inbound','Internal')),
-    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Sent','Delivered','Read','Failed','Received')),
+    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Queued','Sent','Delivered','Read','Failed','Received')),
     subject TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL DEFAULT '',
     occurred_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    queued_at TEXT
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,

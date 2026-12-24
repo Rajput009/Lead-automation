@@ -1,6 +1,6 @@
 # EstateIQ Roadmap — Phases 2–5
 
-**Status:** Phase 1 (CRM foundation) is **complete** (schema v2, 26 tables, 82 endpoints, 57 backend + 61 frontend tests green). This document is the operational plan for the remaining phases: what gets built, where it plugs into existing code, what schema it needs, and how it is verified.
+**Status:** Phase 1 (CRM foundation) is **complete** (schema v2, 26 tables, 82 endpoints). **Phase 2 (real sending) is complete** (schema v3: `Queued` CHECK widening + `provider`/`provider_message_id`/`queued_at` columns via transactional table rebuild; `backend/channels/` adapter package with mock fallback; gated send endpoint; signature-verified webhooks; STOP/UNSUBSCRIBE opt-out; Send UI + provider indicator; `backend/test_phase2.py` (10) + `tests/phase2-api.test.cjs` (4) — baseline now **75 backend + 14 frontend tests green**). This document is the operational plan for the remaining phases: what gets built, where it plugs into existing code, what schema it needs, and how it is verified.
 
 > Academic summary of the same plan: `docs/FYP_DOCUMENTATION.md` → Chapter 5.
 
@@ -21,9 +21,11 @@
 
 ---
 
-## Phase 2 — Real WhatsApp/SMS/Email Sending (manual send first)
+## Phase 2 — Real WhatsApp/SMS/Email Sending (manual send first) ✅ **complete**
 
 **Goal:** operators can send a reviewed draft through real providers, with compliance enforced by the Phase 1 gates.
+
+> **Delivered:** everything below shipped as specified, with one sequencing detail made explicit — because SQLite cannot `ALTER` a CHECK constraint, the `Queued` status arrived via a transactional `communications` table rebuild inside the existing atomic migration path (`SCHEMA_VERSION 2 → 3`), exactly as `docs/FYP_DOCUMENTATION.md` §5.1 planned. The send flow persists `Draft → Queued` (committed `queued_at`) *before* the adapter call, then `Queued → Sent` or `Queued → Failed`; adapters run outside the transaction so no network I/O happens under `BEGIN IMMEDIATE`. Keyless environments resolve to the deterministic mock adapter (`mock-{communicationId}`), and the webhook fails closed (503) when `ESTATEIQ_WEBHOOK_SECRET` is unset. `POST /channels/status` powers the read-only provider indicator in pipeline settings.
 
 **Build**
 1. **Channel adapter layer** — new package `backend/channels/`:
@@ -110,7 +112,7 @@
 
 1. **Migration discipline:** additive columns only; first `iso_datetime()` inside the transaction; `backend/test_migration.py` (empty-DB rollback, populated-DB fail+retry no-op, concurrency) stays green for every schema change.
 2. **Live-only frontend (done):** the browser mock database and all mock fallbacks were removed; every `EQ.api` method calls the Flask API, so new API methods need only the live path.
-3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite; current baseline **65 backend + 10 frontend**.
+3. **Tests both sides:** each phase adds `backend/test_phaseN.py` and a frontend suite; current baseline **75 backend + 14 frontend** (after Phase 2).
 4. **Docs with the phase:** `API_CONTRACT.md`, `DATABASE_DOCUMENTATION.md`, `FUNCTION_REFERENCE.md`, and this roadmap are updated in the same change-set.
 5. **Roles unchanged:** Admin + Agent only. Provider/LLM/voice keys are env-only; adapters must degrade gracefully when keys are absent; no new infrastructure beyond a worker loop if the send queue needs it.
 

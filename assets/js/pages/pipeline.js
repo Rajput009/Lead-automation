@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var EQ = window.EQ, U = EQ.utils, host = EQ.app.content(), user = EQ.app.user();
-  var stages = [], tags = [], policies = [], rules = [];
+  var stages = [], tags = [], policies = [], rules = [], channelStatus = null;
   var editingStageId = null, editingRuleId = null;
 
   if (!user || user.role !== 'admin') {
@@ -60,6 +60,17 @@
           '<td class="text-right"><button class="btn btn-light btn-sm" type="button" data-edit-rule="' + U.esc(r.id) + '">' + EQ.icon('pencil-square') + '</button></td></tr>';
       }).join('') : '<tr><td colspan="5" class="text-muted">No rules stored yet.</td></tr>') +
       '</tbody></table></div></section>' +
+
+      '<section class="card-panel mb-16"><div class="section-heading"><div><h2 class="section-title">Sending providers</h2><p class="section-subtitle">Read-only view of the provider credentials found in server environment variables — keys are never stored in the database.</p></div>' +
+      ((channelStatus && channelStatus.webhook && channelStatus.webhook.configured)
+        ? '<span class="pill pill-green">' + EQ.icon('shield-check') + 'Webhook signature verified</span>'
+        : '<span class="pill pill-orange">' + EQ.icon('shield-fill-exclamation') + 'Webhook secret not set</span>') + '</div>' +
+      '<div class="info-list">' + ['WhatsApp', 'SMS', 'Email'].map(function (ch) {
+        var s = (channelStatus && channelStatus.channels && channelStatus.channels[ch]) || { provider: 'mock', live: false };
+        return '<div class="info-row"><span>' + U.esc(ch) + '</span><strong><span class="pill ' + (s.live ? 'pill-green' : 'pill-gray') + '">' +
+          (s.live ? 'Live · ' + U.esc(s.provider) : 'Mock fallback · ' + U.esc(s.provider)) + '</span></strong></div>';
+      }).join('') + '</div>' +
+      '<p class="field-help mt-2">' + EQ.icon('key-fill') + ' Live sending activates when <code>ESTATEIQ_TWILIO_*</code> / <code>ESTATEIQ_SMTP_*</code> credentials and <code>ESTATEIQ_WEBHOOK_SECRET</code> are present on the server. Without keys, sends use the deterministic mock adapter so tests and demos keep working.</p></section>' +
 
       '<div class="modal fade" id="stageModal" tabindex="-1" aria-hidden="true"><div class="modal-dialog modal-dialog-centered"><div class="modal-content"><form id="stageForm"><div class="modal-header"><div><h5 class="modal-title" id="stageModalTitle">Add stage</h5><div class="field-help">Stage names become the pipeline statuses everywhere in EstateIQ.</div></div><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div><div class="modal-body"><div class="row g-3">' +
       '<div class="col-sm-6"><label class="form-label" for="stageName">Name</label><input class="form-control" id="stageName" type="text" maxlength="60" required placeholder="e.g. Site Visit"></div>' +
@@ -189,10 +200,11 @@
       EQ.api.getPipelineStages(true),
       EQ.api.getTags(),
       EQ.api.getSLAPolicies(),
-      EQ.api.getAutomationRules()
+      EQ.api.getAutomationRules(),
+      EQ.api.getChannelStatus().catch(function () { return null; })
     ]).then(function (r) {
       stages = r[0].slice().sort(function (a, b) { return a.position - b.position; });
-      tags = r[1]; policies = r[2]; rules = r[3];
+      tags = r[1]; policies = r[2]; rules = r[3]; channelStatus = r[4];
       render();
     }).catch(function (err) { host.innerHTML = '<div class="card-panel">' + U.emptyState({ title: 'Settings could not load', text: err.message }) + '</div>'; });
   }

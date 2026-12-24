@@ -1,10 +1,18 @@
 """SQLite connection handling, the full EstateIQ schema, and atomic migrations.
 
-The schema string here defines all 26 tables (16 original + 10 Phase 1),
-the ``prevent_lead_delete_with_installment_plan`` trigger, and the schema
+The schema string here defines all 26 tables (16 original + 10 Phase 1), the
+``prevent_lead_delete_with_installment_plan`` trigger, and the schema
 indexes. ``initialize_database`` applies everything in ONE immediate
 transaction guarded by ``schema_migrations`` (SCHEMA_VERSION), so concurrent
 startups serialize and a failed migration rolls back completely.
+
+Schema version 3 (Phase 2) widens ``communications.status`` to allow
+``Queued`` and adds the provider columns (``provider``,
+``provider_message_id``, ``queued_at``). SQLite cannot ``ALTER`` a CHECK
+constraint, so a pre-existing table is rebuilt transactionally (rename →
+recreate final shape → copy → drop → reindex) inside the same guarded
+transaction; fresh databases receive the final shape directly from
+``COMMUNICATIONS_DDL``.
 """
 from __future__ import annotations
 
@@ -20,6 +28,28 @@ import json
 
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+# Phase 2 (schema v3): communications is defined exactly once here and injected
+# into SCHEMA below; the same DDL transactionally rebuilds the table for
+# pre-Queued databases (SQLite cannot ALTER a CHECK constraint).
+COMMUNICATIONS_DDL = """CREATE TABLE IF NOT EXISTS communications (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')),
+    direction TEXT NOT NULL CHECK(direction IN ('Outbound','Inbound','Internal')),
+    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Queued','Sent','Delivered','Read','Failed','Received')),
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    queued_at TEXT
+);"""
 
 
 SCHEMA = """
@@ -245,20 +275,7 @@ CREATE TABLE IF NOT EXISTS contact_consents (
     recorded_at TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS communications (
-    id TEXT PRIMARY KEY,
-    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-    channel TEXT NOT NULL CHECK(channel IN ('Call','WhatsApp','SMS','Email','Meeting','Note')),
-    direction TEXT NOT NULL CHECK(direction IN ('Outbound','Inbound','Internal')),
-    status TEXT NOT NULL CHECK(status IN ('Logged','Draft','Sent','Delivered','Read','Failed','Received')),
-    subject TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL DEFAULT '',
-    occurred_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+""" + COMMUNICATIONS_DDL + """
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
@@ -365,7 +382,7 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def initialize_database(app: Flask) -> None:
@@ -420,30 +437,46 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         ensure_column(conn, "leads", "stage_entered_at", "TEXT")
         ensure_column(conn, "leads", "last_outbound_at", "TEXT")
         ensure_column(conn, "leads", "last_inbound_at", "TEXT")
+        # Phase 2 (schema v3) provider columns on communications (existing databases).
+        ensure_column(conn, "communications", "provider", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "communications", "provider_message_id", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "communications", "queued_at", "TEXT")
+        # Phase 2 widens communications.status to include 'Queued'. SQLite cannot
+        # ALTER a CHECK constraint, so a pre-Queued table is rebuilt inside this
+        # same transaction: rename → recreate the final shape from
+        # COMMUNICATIONS_DDL → copy rows → drop the old table → reindex. Fresh
+        # databases already have the final shape, so the guard skips them.
+        _comm_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='communications'").fetchone()
+        if _comm_row is not None and "Queued" not in (_comm_row["sql"] or ""):
+            conn.execute("ALTER TABLE communications RENAME TO communications_pre_v3")
+            conn.execute(COMMUNICATIONS_DDL)
+            conn.execute("INSERT INTO communications SELECT * FROM communications_pre_v3")
+            conn.execute("DROP TABLE communications_pre_v3")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_communications_lead_occurred ON communications(lead_id, occurred_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_deal_date ON payments(deal_id, date DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact)")
         # One-shot data migration flag: backfills below must run only when this
         # version is first applied so retries stay no-ops (migration atomicity tests).
-        v2_first_apply = (
+        first_apply = (
             conn.execute("SELECT 1 FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)).fetchone() is None
         )
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (?,?)", (SCHEMA_VERSION, iso_datetime()))
         # Phase 1 seed data: configurable pipeline, default SLA, starter (disabled) automation rules, starter tags.
         _now = iso_datetime()
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
+        if first_apply and conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
             for _name, _pos, _color, _won, _lost in DEFAULT_PIPELINE_STAGES:
                 conn.execute(
                     "INSERT OR IGNORE INTO pipeline_stages (id,name,position,color,is_won,is_lost,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (make_id("stage"), _name, _pos, _color, _won, _lost, 1, _now, _now),
                 )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0] == 0:
+        if first_apply and conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0] == 0:
             conn.execute(
                 "INSERT OR IGNORE INTO sla_policies (id,name,first_response_hours,followup_overdue_hours,escalate_to_admin,is_active,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
                 (make_id("sla"), "Default SLA", 24, 24, 1, 1, _now, _now),
             )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0] == 0:
+        if first_apply and conn.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0] == 0:
             _starter_rules = [
                 ("New lead → create first-contact task", "lead_created", {"stage": "New"}, {"action": "create_task", "taskType": "Call", "dueHours": 24}),
                 ("High-score lead → draft welcome message", "lead_created", {"minScore": 70}, {"action": "create_draft", "channel": "WhatsApp"}),
@@ -455,7 +488,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
                     "INSERT INTO automation_rules (id,name,trigger_type,condition_json,action_json,is_active,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (make_id("rule"), _rname, _trigger, json.dumps(_cond), json.dumps(_act), 0, None, _now, _now),
                 )
-        if v2_first_apply and conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0:
+        if first_apply and conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0:
             for _tag, _color in [("Hot", "#e5484d"), ("VIP", "#7c3aed"), ("Investor", "#2563eb"), ("Ready to Buy", "#059669")]:
                 conn.execute(
                     "INSERT OR IGNORE INTO tags (id,name,color,created_by,created_at) VALUES (?,?,?,?,?)",
@@ -469,8 +502,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
                 iterations=app.config["PASSWORD_ITERATIONS"],
                 commit=False,
             )
-        if v2_first_apply:
-            # One-shot v2 data migration: give every lead a stage-entry timestamp
+        if first_apply:
+            # One-shot stage-entry backfill: give every lead a stage-entry timestamp
             # (and every seeded lead one too) so SLA timers have a start point.
             conn.execute("UPDATE leads SET stage_entered_at=created_at WHERE stage_entered_at IS NULL")
         # Repair denormalized owner columns left stale by pre-fix lead transfers.

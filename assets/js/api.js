@@ -350,7 +350,7 @@
     },
 
     /* ------------------------------------------------------------------
-       Phase 1 — communications (manual logging + drafts, no sending)
+       Phase 1 — communications (manual logging + drafts)
        ------------------------------------------------------------------ */
     getCommunications: function (leadId) {
       return request('GET', '/leads/' + encodeURIComponent(leadId) + '/communications', null);
@@ -366,6 +366,17 @@
 
     deleteCommunication: function (id) {
       return request('DELETE', '/communications/' + encodeURIComponent(id), null);
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 2 — provider sending (consent + DNC re-checked server-side)
+       ------------------------------------------------------------------ */
+    sendCommunication: function (id) {
+      return request('POST', '/communications/' + encodeURIComponent(id) + '/send', {});
+    },
+
+    getChannelStatus: function () {
+      return request('GET', '/channels/status', null);
     },
 
     /* ------------------------------------------------------------------

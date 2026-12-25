@@ -129,6 +129,9 @@ def sweep():
         return dict(executed=0, failed=0)
     executed = failed = 0
     with transaction() as conn:
+        from .monitoring import is_subsystem_paused
+        if is_subsystem_paused(conn, "global"):
+            return dict(executed=0, failed=0, paused=True)
         rows = conn.execute("""SELECT * FROM automation_rules WHERE is_active=1
                             AND trigger_type IN (?,?) ORDER BY created_at,id""", TIMERS).fetchall()
         for row in rows:
@@ -160,6 +163,18 @@ def worker(app):
                     process_nurture()
                 except Exception:
                     app.logger.exception("Nurture sequence check failed")
+                try:
+                    from .workflows import process_due_workflow_actions
+                    with transaction() as conn:
+                        process_due_workflow_actions(conn)
+                except Exception:
+                    app.logger.exception("Delayed workflow action check failed")
+                try:
+                    from .scheduling import process_due_reminders
+                    with transaction() as conn:
+                        process_due_reminders(conn)
+                except Exception:
+                    app.logger.exception("Appointment reminder check failed")
         time.sleep(60)
 
 

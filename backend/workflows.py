@@ -460,10 +460,12 @@ def evaluate_lead(conn: sqlite3.Connection, row: sqlite3.Row, lead: sqlite3.Row)
     return True, "Matched"
 
 
-def _run_action(conn: sqlite3.Connection, wf_row: sqlite3.Row, act: dict[str, Any], lead: sqlite3.Row, now: str, depth: int) -> str:
+def _run_action(conn: sqlite3.Connection, wf_row: sqlite3.Row, act: dict[str, Any], lead: sqlite3.Row, now: str, depth: int, *, ignore_wf_delay: bool = False) -> str:
     kind = act["action"]
     lid, owner = lead["id"], lead["agent_id"]
-    delay = int(act.get("delayHours", 0)) + int(wf_row["delay_hours"])
+    delay = 0 if ignore_wf_delay else int(act.get("delayHours", 0)) + int(wf_row["delay_hours"])
+    if delay > 0 and kind in ("create_draft", "notify", "recommend_properties", "trigger_workflow"):
+        return _schedule_delayed_action(conn, wf_row, act, lead, delay, depth, utc_now())
     title = act.get("title") or f"{wf_row['name']} · {kind.replace('_', ' ').title()}"
     if kind == "create_task":
         due = iso_datetime(utc_now() + timedelta(hours=int(act.get("dueHours", 24)) + delay))
@@ -513,7 +515,14 @@ def _run_action(conn: sqlite3.Connection, wf_row: sqlite3.Row, act: dict[str, An
     if kind == "send_message":
         from .auto_messaging import enqueue_for_rule
         synth = {"id": wf_row["id"], "name": wf_row["name"], "triggerType": wf_row["trigger_type"], "action": act}
-        status, detail = enqueue_for_rule(conn, synth, lead, event_ref=f"{wf_row['id']}|v{wf_row['version']}|{lead['status']}")
+        status, detail = enqueue_for_rule(
+            conn,
+            synth,
+            lead,
+            event_ref=f"{wf_row['id']}|v{wf_row['version']}|{lead['status']}",
+            workflow_id=wf_row["id"],
+            delay_hours=delay,
+        )
         return f"send_message:{status}({detail})"
     if kind == "trigger_workflow":
         target = conn.execute("SELECT * FROM workflows WHERE id=?", (act["workflowId"],)).fetchone()
@@ -522,6 +531,66 @@ def _run_action(conn: sqlite3.Connection, wf_row: sqlite3.Row, act: dict[str, An
             return f"trigger_workflow:{act['workflowId']}"
         return f"trigger_workflow_skipped:{act['workflowId']}"
     raise ValueError(f"Unsupported action: {kind}")
+
+
+def _schedule_delayed_action(conn: sqlite3.Connection, wf_row: sqlite3.Row, act: dict[str, Any], lead: sqlite3.Row, delay_hours: int, depth: int, now_dt) -> str:
+    now_iso = iso_datetime(now_dt)
+    due_iso = iso_datetime(now_dt + timedelta(hours=delay_hours))
+    jid = make_id("wfa")
+    conn.execute(
+        """INSERT INTO scheduled_workflow_actions
+           (id,workflow_id,workflow_version,lead_id,action_json,depth,due_at,status,detail,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,'Pending','',?,?)""",
+        (jid, wf_row["id"], int(wf_row["version"]), lead["id"], json.dumps(act, ensure_ascii=False), depth, due_iso, now_iso, now_iso),
+    )
+    return f"scheduled:{act['action']}@{due_iso}"
+
+
+def process_due_workflow_actions(conn: sqlite3.Connection, *, now=None) -> dict[str, int]:
+    """Execute durable delayed workflow actions whose due_at has arrived."""
+    from .monitoring import is_subsystem_paused
+    if is_subsystem_paused(conn, "workflows"):
+        return {"executed": 0, "cancelled": 0, "failed": 0, "paused": True}
+    now_dt = utc_now() if now is None else (
+        now if hasattr(now, "isoformat") else __import__("datetime").datetime.fromisoformat(str(now).replace("Z", "+00:00"))
+    )
+    now_iso = iso_datetime(now_dt)
+    rows = conn.execute(
+        "SELECT * FROM scheduled_workflow_actions WHERE status='Pending' AND due_at<=? ORDER BY due_at ASC, id ASC LIMIT 100",
+        (now_iso,),
+    ).fetchall()
+    executed = cancelled = failed = 0
+    for job in rows:
+        wf_row = conn.execute("SELECT * FROM workflows WHERE id=?", (job["workflow_id"],)).fetchone()
+        lead = conn.execute(
+            """SELECT l.*, coalesce(p.is_won OR p.is_lost, 0) AS closed
+               FROM leads l LEFT JOIN pipeline_stages p ON p.name=l.status WHERE l.id=?""",
+            (job["lead_id"],),
+        ).fetchone()
+        if wf_row is None or not wf_row["is_active"] or lead is None or lead["do_not_contact"] or lead["closed"]:
+            conn.execute(
+                "UPDATE scheduled_workflow_actions SET status='Cancelled', detail='Workflow inactive or lead ineligible', updated_at=? WHERE id=?",
+                (now_iso, job["id"]),
+            )
+            cancelled += 1
+            continue
+        act = json.loads(job["action_json"])
+        # Strip delayHours so the action runs immediately now that its due time arrived.
+        immediate_act = {**act, "delayHours": 0}
+        try:
+            res = _run_action(conn, wf_row, immediate_act, lead, now_iso, int(job["depth"]), ignore_wf_delay=True)
+            conn.execute(
+                "UPDATE scheduled_workflow_actions SET status='Executed', detail=?, updated_at=? WHERE id=?",
+                (res[:300], now_iso, job["id"]),
+            )
+            executed += 1
+        except Exception as exc:
+            conn.execute(
+                "UPDATE scheduled_workflow_actions SET status='Failed', detail=?, updated_at=? WHERE id=?",
+                (f"{type(exc).__name__}: {str(exc)[:200]}", now_iso, job["id"]),
+            )
+            failed += 1
+    return {"executed": executed, "cancelled": cancelled, "failed": failed}
 
 
 def execute_workflow(conn: sqlite3.Connection, wf_row: sqlite3.Row, lead: sqlite3.Row, trigger_event: str, *, depth: int = 0) -> str:
@@ -805,6 +874,13 @@ def register_workflows(app) -> None:
             except sqlite3.IntegrityError:
                 raise ApiError(f"Workflow '{name}' already exists.", 409) from None
             updated = conn.execute("SELECT * FROM workflows WHERE id=?", (wf_id,)).fetchone()
+            if existing["is_active"] and not is_active:
+                from .auto_messaging import cancel_pending_for_workflow
+                cancel_pending_for_workflow(conn, wf_id, reason="Workflow deactivated")
+                conn.execute(
+                    "UPDATE scheduled_workflow_actions SET status='Cancelled', detail='Workflow deactivated', updated_at=? WHERE workflow_id=? AND status='Pending'",
+                    (now, wf_id),
+                )
             note = clean_text(data.get("versionNote"), "Version note", max_length=200) or f"Updated to v{new_version}"
             _save_version(conn, updated, note, current_user()["id"], now)
             return jsonify(serialize_workflow(conn, updated))
@@ -829,6 +905,8 @@ def register_workflows(app) -> None:
         with transaction() as conn:
             if not conn.execute("SELECT 1 FROM workflows WHERE id=?", (wf_id,)).fetchone():
                 raise ApiError("Workflow not found.", 404)
+            from .auto_messaging import cancel_pending_for_workflow
+            cancel_pending_for_workflow(conn, wf_id, reason="Workflow deleted")
             conn.execute("DELETE FROM workflows WHERE id=?", (wf_id,))
         return jsonify({"deleted": True})
 

@@ -576,6 +576,9 @@ def register_routing(app) -> None:
         data = parse_json_object() if request.get_data() else {}
         force = data.get("force") is True
         with transaction() as conn:
+            from .monitoring import is_subsystem_paused
+            if is_subsystem_paused(conn, "routing"):
+                raise ApiError("Routing automation is paused. Lift the pause in Automation Monitoring before auto-assigning.", 409)
             lead = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
             if lead is None:
                 raise ApiError("Lead not found.", 404)
@@ -647,6 +650,20 @@ def register_routing(app) -> None:
                         "decision": dec,
                         "message": f"Duplicate lead matched {dup['name']}. Assignment skipped.",
                     }), 409
+
+            from .monitoring import is_subsystem_paused
+            if is_subsystem_paused(conn, "routing"):
+                admin = conn.execute("SELECT id FROM users WHERE role='admin' AND active=1 ORDER BY name LIMIT 1").fetchone()
+                if admin is None:
+                    raise ApiError("No active agent or administrator available.", 409)
+                saved = insert_lead_record(conn, values, admin["id"])
+                _enqueue_review(conn, saved["id"], "Routing automation paused — manual review required.", qual["tier"], now=now)
+                dec = _record_decision(
+                    conn, lead_id=saved["id"], assigned_agent_id=None, previous_agent_id=None,
+                    qual=qual, decision="ReviewQueue", explanation="Routing automation paused — held in review queue.",
+                    candidates=[], actor_id=current_user()["id"], now=now,
+                )
+                return jsonify({"status": "ReviewQueue", "lead": serialize_lead(saved), "decision": dec}), 202
 
             winner, candidates, expl = evaluate_candidates(conn, values, policy)
             if winner is None:

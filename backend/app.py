@@ -1517,6 +1517,13 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 cancel_pending_for_lead(conn, lead_id, reason="Contact blocked")
                 from .nurturing import exit_for_lead
                 exit_for_lead(conn, lead_id, status="Cancelled", reason="Opt-out / Do Not Contact", at=now)
+            else:
+                from .auto_messaging import cancel_pending_for_lead
+                if (values["phone"] or "") != (existing["phone"] or ""):
+                    cancel_pending_for_lead(conn, lead_id, channel="WhatsApp", reason="Recipient phone changed — re-approval required")
+                    cancel_pending_for_lead(conn, lead_id, channel="SMS", reason="Recipient phone changed — re-approval required")
+                if (values["email"] or "").lower() != (existing["email"] or "").lower():
+                    cancel_pending_for_lead(conn, lead_id, channel="Email", reason="Recipient email changed — re-approval required")
             if status_changed:
                 stage_row = conn.execute("SELECT is_won,is_lost FROM pipeline_stages WHERE name=?", (values["status"],)).fetchone()
                 if stage_row and (stage_row["is_won"] or stage_row["is_lost"]):

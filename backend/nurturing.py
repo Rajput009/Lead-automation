@@ -520,6 +520,9 @@ def process_nurture(
     runner = step_executor or _execute_step_action
 
     with transaction() as conn:
+        from .monitoring import is_subsystem_paused
+        if is_subsystem_paused(conn, "nurturing"):
+            return stats
         due_rows = conn.execute(
             """SELECT e.*, s.name AS seq_name
                FROM nurture_enrollments e

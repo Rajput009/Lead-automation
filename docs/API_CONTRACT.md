@@ -458,4 +458,12 @@ All endpoints below require an authenticated administrator (`403` for agents).
 - `GET /api/automation/monitoring/alerts?openOnly=1` / `POST /api/automation/monitoring/alerts/{id}/ack` — inspect and acknowledge alerts.
 - `POST /api/automation/monitoring/detect-stuck` — moves stale `Processing` outbound jobs safely to `NeedsReconciliation`, recovers stuck `Running` retry jobs, logs traces, and raises alerts.
 
+### Schema v18 review hardening
+
+- `PATCH /api/automation/messaging/settings` rejects `killSwitch: false` with `409` while global or auto-messaging emergency pause is active, and immediately demotes queued automatic items to `PendingApproval` when switching to `approval` mode.
+- `PATCH /api/leads/{id}` cancels pending `WhatsApp`/`SMS` queue items when `phone` changes and pending `Email` items when `email` changes; claim/approve also re-verify the bound `recipient`.
+- `PATCH /api/automation/rules/{id}` and `PATCH /api/workflows/{id}` cancel queued messages when deactivated (and `DELETE /api/workflows/{id}` cancels pending workflow messages).
+- `POST /api/leads/{leadId}/scheduling/requests/{requestId}/confirm` enforces strict `(lead_id, request_id)` scoping on `idempotencyKey` (`409` on cross-lead/request reuse).
+- `POST /api/scheduling/reminders/process` records Draft-backed reminders as `Queued` (with `sentAt: null`) and returns `queued` vs `sent`; `set_status()` transitions reminders to `Sent`/`Failed` on actual provider outcome, and the background worker invokes reminder & delayed workflow action processors.
+
 

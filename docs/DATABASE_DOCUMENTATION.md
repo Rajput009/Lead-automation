@@ -899,6 +899,8 @@ CREATE INDEX IF NOT EXISTS idx_auto_traces_sub ON automation_traces(subsystem, c
 CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage_ledger(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_auto_alerts_open ON automation_alerts(acknowledged_at, created_at DESC);
+-- Schema v18 (PR #7 review fixes): auto_message_queue.workflow_id, auto_message_queue.recipient, appointment_reminders status CHECK includes 'Queued', and scheduled_workflow_actions
+CREATE INDEX IF NOT EXISTS idx_sched_wf_actions_due ON scheduled_workflow_actions(status, due_at);
 CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
 BEFORE DELETE ON leads
 WHEN EXISTS (SELECT 1 FROM installment_plans WHERE lead_id=OLD.id)

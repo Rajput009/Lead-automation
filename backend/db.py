@@ -565,10 +565,12 @@ CREATE TABLE IF NOT EXISTS auto_message_queue (
     id TEXT PRIMARY KEY,
     dedupe_key TEXT NOT NULL UNIQUE,
     rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
+    workflow_id TEXT REFERENCES workflows(id) ON DELETE SET NULL,
     lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
     agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     template_id TEXT REFERENCES message_templates(id) ON DELETE SET NULL,
     channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email')),
+    recipient TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL CHECK(mode IN ('approval','automatic')),
     subject TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
@@ -758,7 +760,7 @@ CREATE TABLE IF NOT EXISTS appointment_reminders (
     offset_minutes INTEGER NOT NULL CHECK(offset_minutes > 0),
     remind_at TEXT NOT NULL,
     channel TEXT NOT NULL DEFAULT 'WhatsApp' CHECK(channel IN ('WhatsApp','SMS','Email','Note')),
-    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Sent','Cancelled','Failed')),
+    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Queued','Sent','Cancelled','Failed')),
     communication_id TEXT REFERENCES communications(id) ON DELETE SET NULL,
     sent_at TEXT,
     created_at TEXT NOT NULL,
@@ -918,6 +920,22 @@ CREATE TABLE IF NOT EXISTS automation_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_auto_alerts_open ON automation_alerts(acknowledged_at, created_at DESC);
 
+-- Phase 5 review fixes (v18): durable delayed workflow action queue.
+CREATE TABLE IF NOT EXISTS scheduled_workflow_actions (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    workflow_version INTEGER NOT NULL DEFAULT 1,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    action_json TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    due_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Executed','Cancelled','Failed')),
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sched_wf_actions_due ON scheduled_workflow_actions(status, due_at);
+
 -- Financial-history protection: a lead with an installment plan cannot be
 -- deleted even if a route forgets to check (the API also returns a clear 409).
 CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
@@ -964,7 +982,7 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
 
 
 # Bump when adding migrations in initialize_database(); stored in schema_migrations.
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def initialize_database(app: Flask) -> None:
@@ -1052,6 +1070,38 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         ensure_column(conn, "appointments", "source", "TEXT NOT NULL DEFAULT 'manual'")
         ensure_column(conn, "appointments", "external_event_id", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "appointments", "calendar_status", "TEXT NOT NULL DEFAULT 'Skipped'")
+        # Phase 5 review fixes (v18): bind queued messages to recipient & optional workflow_id.
+        ensure_column(conn, "auto_message_queue", "workflow_id", "TEXT REFERENCES workflows(id) ON DELETE SET NULL")
+        ensure_column(conn, "auto_message_queue", "recipient", "TEXT NOT NULL DEFAULT ''")
+        # Rebuild appointment_reminders if created before 'Queued' was added to status CHECK.
+        rem_ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='appointment_reminders'"
+        ).fetchone()
+        if rem_ddl and "'Queued'" not in (rem_ddl[0] or ""):
+            conn.execute("ALTER TABLE appointment_reminders RENAME TO _appointment_reminders_old")
+            conn.execute(
+                """CREATE TABLE appointment_reminders (
+                    id TEXT PRIMARY KEY,
+                    appointment_id TEXT NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+                    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+                    offset_minutes INTEGER NOT NULL CHECK(offset_minutes > 0),
+                    remind_at TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT 'WhatsApp' CHECK(channel IN ('WhatsApp','SMS','Email','Note')),
+                    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Queued','Sent','Cancelled','Failed')),
+                    communication_id TEXT REFERENCES communications(id) ON DELETE SET NULL,
+                    sent_at TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(appointment_id, offset_minutes)
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO appointment_reminders
+                   (id,appointment_id,lead_id,offset_minutes,remind_at,channel,status,communication_id,sent_at,created_at)
+                   SELECT id,appointment_id,lead_id,offset_minutes,remind_at,channel,status,communication_id,sent_at,created_at
+                   FROM _appointment_reminders_old"""
+            )
+            conn.execute("DROP TABLE _appointment_reminders_old")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_appt_reminders_due ON appointment_reminders(status, remind_at)")
         ensure_column(conn, "appointments", "no_show_at", "TEXT")
         conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_communications_provider_id
                         ON communications(provider, provider_message_id) WHERE provider_message_id <> ''""")

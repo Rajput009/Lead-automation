@@ -876,6 +876,9 @@ def register_crm_routes(app) -> None:
             (name, trigger_type, json.dumps(condition, ensure_ascii=False), json.dumps(action, ensure_ascii=False),
              is_active, iso_datetime(), rule_id),
         )
+        if existing["is_active"] and not is_active:
+            from .auto_messaging import cancel_pending_for_rule
+            cancel_pending_for_rule(conn, rule_id, reason="Automation rule deactivated")
         conn.commit()
         row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
         payload = describe(conn, row)

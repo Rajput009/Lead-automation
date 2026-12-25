@@ -80,6 +80,23 @@ def set_status(conn, row, status, provider_id):
     occurred = now if row["status"] == "Draft" or uncertain else row["occurred_at"]
     conn.execute("""UPDATE communications SET status=?,provider_message_id=?,occurred_at=?,updated_at=?
                     WHERE id=?""", (status, provider_id, occurred, now, row["id"]))
+    if status in {"Sent", "Delivered"}:
+        conn.execute(
+            """UPDATE appointment_reminders SET status='Sent', sent_at=COALESCE(sent_at, ?)
+               WHERE communication_id=? AND status IN ('Pending','Queued')""",
+            (now, row["id"]),
+        )
+    elif status == "Failed":
+        conn.execute(
+            """UPDATE appointment_reminders SET status='Failed'
+               WHERE communication_id=? AND status IN ('Pending','Queued','Sent')""",
+            (row["id"],),
+        )
+        conn.execute(
+            """UPDATE auto_message_queue SET status='Failed', reason='Provider reported delivery failure', updated_at=?
+               WHERE communication_id=? AND status IN ('Sent','NeedsReconciliation','Processing')""",
+            (now, row["id"]),
+        )
     if (row["status"] == "Draft" or uncertain) and status != "Failed":
         record_activity(conn, row["lead_id"], row["agent_id"], "communication_sent",
                         f"{row['channel']} sent via {row['provider']}", at=now)
@@ -198,11 +215,18 @@ def apply_event(conn, event):
     now = iso_datetime()
     next_queue_status = "Sent" if status == "Delivered" else "Failed"
     reason = "" if status == "Delivered" else "Provider webhook reported delivery failure"
-    conn.execute(
-        """UPDATE auto_message_queue SET status=?,reason=?,updated_at=?
-           WHERE communication_id=? AND status='NeedsReconciliation'""",
-        (next_queue_status, reason, now, row["id"]),
-    )
+    if status == "Failed":
+        conn.execute(
+            """UPDATE auto_message_queue SET status='Failed',reason=?,updated_at=?
+               WHERE communication_id=? AND status IN ('Sent','NeedsReconciliation','Processing')""",
+            (reason, now, row["id"]),
+        )
+    else:
+        conn.execute(
+            """UPDATE auto_message_queue SET status=?,reason=?,updated_at=?
+               WHERE communication_id=? AND status='NeedsReconciliation'""",
+            (next_queue_status, reason, now, row["id"]),
+        )
 
 
 def register_messaging(app):

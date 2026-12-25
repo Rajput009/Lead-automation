@@ -280,12 +280,14 @@ def serialize_queue_item(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "ruleId": row["rule_id"],
+        "workflowId": row["workflow_id"] if "workflow_id" in keys else None,
         "leadId": row["lead_id"],
         "leadName": row["lead_name"] if "lead_name" in keys else "",
         "agentId": row["agent_id"],
         "templateId": row["template_id"],
         "templateName": row["template_name"] if "template_name" in keys else "",
         "channel": row["channel"],
+        "recipient": row["recipient"] if "recipient" in keys else "",
         "mode": row["mode"],
         "subject": row["subject"],
         "body": row["body"],
@@ -396,7 +398,7 @@ def check_lead_message_eligibility(
         return {"ok": False, "outcome": "skip", "reason": f"Missing {channel} consent"}
     address = lead["email" if channel == "Email" else "phone"]
     try:
-        destination(channel, address)
+        normalized_recipient = destination(channel, address)
     except ValueError:
         return {"ok": False, "outcome": "skip", "reason": "Invalid destination"}
     template, tpl_err = check_template_for_rule(conn, action)
@@ -405,6 +407,9 @@ def check_lead_message_eligibility(
     subject, body, render_err = render_template(conn, template, lead)
     if render_err:
         return {"ok": False, "outcome": "skip", "reason": render_err}
+    from .monitoring import is_subsystem_paused
+    if is_subsystem_paused(conn, "auto_messaging"):
+        return {"ok": False, "outcome": "skip", "reason": "Automation paused"}
     settings = get_settings(conn)
     mode = _effective_mode(action, settings)
     if mode == "approval":
@@ -413,6 +418,7 @@ def check_lead_message_eligibility(
             "outcome": "PendingApproval",
             "reason": "Requires human approval",
             "mode": mode,
+            "recipient": normalized_recipient,
             "template": template,
             "subject": subject,
             "body": body,
@@ -430,6 +436,7 @@ def check_lead_message_eligibility(
             "outcome": "Deferred",
             "reason": defer_reason,
             "mode": mode,
+            "recipient": normalized_recipient,
             "template": template,
             "subject": subject,
             "body": body,
@@ -440,6 +447,7 @@ def check_lead_message_eligibility(
         "outcome": "Queued",
         "reason": "",
         "mode": mode,
+        "recipient": normalized_recipient,
         "template": template,
         "subject": subject,
         "body": body,
@@ -453,40 +461,57 @@ def _dedupe_key(rule: dict[str, Any], lead: sqlite3.Row, event_ref: str | None) 
     return "msg_" + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def enqueue_for_rule(conn: sqlite3.Connection, rule: dict[str, Any], lead: sqlite3.Row, *, event_ref: str | None = None) -> tuple[str, str]:
-    """Evaluate and enqueue a ``send_message`` rule inside the caller's transaction.
+def enqueue_for_rule(
+    conn: sqlite3.Connection,
+    rule: dict[str, Any],
+    lead: sqlite3.Row,
+    *,
+    event_ref: str | None = None,
+    workflow_id: str | None = None,
+    delay_hours: int = 0,
+) -> tuple[str, str]:
+    """Evaluate and enqueue a ``send_message`` rule or workflow inside the caller's transaction.
 
     Returns ``(status, detail)`` for ``automation_runs``: ``('Executed'|'Queued'|'Skipped', detail)``.
     """
     dedupe = _dedupe_key(rule, lead, event_ref)
     if conn.execute("SELECT 1 FROM auto_message_queue WHERE dedupe_key=?", (dedupe,)).fetchone():
         return "Skipped", "Duplicate event"
-    check = check_lead_message_eligibility(conn, rule, lead)
+    now_dt = utc_now()
+    check = check_lead_message_eligibility(conn, rule, lead, now=now_dt)
     if not check["ok"]:
         return "Skipped", check["reason"]
-    now = iso_datetime()
+    now = iso_datetime(now_dt)
     item_id = make_id("amsg")
     action = rule["action"]
     next_action = action.get("nextAction") or {}
+    scheduled_at = check["scheduledAt"]
+    if delay_hours and int(delay_hours) > 0:
+        delayed_iso = iso_datetime(now_dt + timedelta(hours=int(delay_hours)))
+        if delayed_iso > scheduled_at:
+            scheduled_at = delayed_iso
+    db_rule_id = None if workflow_id else rule["id"]
     conn.execute(
         """INSERT INTO auto_message_queue
-           (id,dedupe_key,rule_id,lead_id,agent_id,template_id,channel,mode,subject,body,
+           (id,dedupe_key,rule_id,workflow_id,lead_id,agent_id,template_id,channel,recipient,mode,subject,body,
             status,reason,scheduled_at,next_action_json,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             item_id,
             dedupe,
-            rule["id"],
+            db_rule_id,
+            workflow_id,
             lead["id"],
             lead["agent_id"],
             check["template"]["id"],
             action["channel"],
+            check.get("recipient", ""),
             check["mode"],
             check["subject"],
             check["body"],
             check["outcome"],
             check["reason"],
-            check["scheduledAt"],
+            scheduled_at,
             json.dumps(next_action, ensure_ascii=False),
             now,
             now,
@@ -510,6 +535,38 @@ def cancel_pending_for_lead(conn: sqlite3.Connection, lead_id: str, *, channel: 
         f"""UPDATE auto_message_queue SET status='Cancelled', reason=?, updated_at=?
             WHERE lead_id=? AND status IN ({placeholders}){channel_clause}""",
         params,
+    )
+    return int(cur.rowcount)
+
+
+def cancel_pending_for_rule(conn: sqlite3.Connection, rule_id: str, *, reason: str = "Automation rule deactivated") -> int:
+    now = iso_datetime()
+    placeholders = ",".join("?" for _ in ACTIVE_QUEUE_STATUSES)
+    cur = conn.execute(
+        f"""UPDATE auto_message_queue SET status='Cancelled', reason=?, updated_at=?
+            WHERE rule_id=? AND status IN ({placeholders})""",
+        (reason, now, rule_id, *ACTIVE_QUEUE_STATUSES),
+    )
+    return int(cur.rowcount)
+
+
+def cancel_pending_for_workflow(conn: sqlite3.Connection, workflow_id: str, *, reason: str = "Workflow deactivated") -> int:
+    now = iso_datetime()
+    placeholders = ",".join("?" for _ in ACTIVE_QUEUE_STATUSES)
+    cur = conn.execute(
+        f"""UPDATE auto_message_queue SET status='Cancelled', reason=?, updated_at=?
+            WHERE workflow_id=? AND status IN ({placeholders})""",
+        (reason, now, workflow_id, *ACTIVE_QUEUE_STATUSES),
+    )
+    return int(cur.rowcount)
+
+
+def demote_automatic_to_approval(conn: sqlite3.Connection, *, reason: str = "Approval mode enabled — review before sending") -> int:
+    now = iso_datetime()
+    cur = conn.execute(
+        """UPDATE auto_message_queue SET status='PendingApproval', mode='approval', reason=?, updated_at=?
+           WHERE status IN ('Queued','Deferred') AND mode='automatic'""",
+        (reason, now),
     )
     return int(cur.rowcount)
 
@@ -583,6 +640,9 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
     comm_id = None
 
     with transaction() as conn:
+        from .monitoring import is_subsystem_paused
+        if is_subsystem_paused(conn, "auto_messaging"):
+            return "skipped"
         settings = get_settings(conn)
         if settings["kill_switch"]:
             return "skipped"
@@ -595,6 +655,29 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
         item = conn.execute("SELECT * FROM auto_message_queue WHERE id=?", (item_id,)).fetchone()
         if item is None or item["status"] not in ("Queued", "Deferred") or item["scheduled_at"] > now:
             return "skipped"
+
+        # Switching to approval mode must hold back previously queued automatic items.
+        if not allow_approval_mode and settings["mode"] == "approval" and item["mode"] == "automatic":
+            conn.execute(
+                """UPDATE auto_message_queue
+                   SET status='PendingApproval', mode='approval',
+                       reason='Switched to approval mode — requires human approval', updated_at=?
+                   WHERE id=? AND status IN ('Queued','Deferred')""",
+                (now, item_id),
+            )
+            return "skipped"
+
+        # Deactivated rules or workflows must stop their queued messages.
+        if item["rule_id"]:
+            rule_row = conn.execute("SELECT is_active FROM automation_rules WHERE id=?", (item["rule_id"],)).fetchone()
+            if rule_row is None or not rule_row["is_active"]:
+                _record_terminal(conn, item_id, "Cancelled", "Automation rule deactivated", "Skipped", "automation_message_cancelled", now)
+                return "cancelled"
+        if "workflow_id" in item.keys() and item["workflow_id"]:
+            wf_row = conn.execute("SELECT is_active FROM workflows WHERE id=?", (item["workflow_id"],)).fetchone()
+            if wf_row is None or not wf_row["is_active"]:
+                _record_terminal(conn, item_id, "Cancelled", "Workflow deactivated", "Skipped", "automation_message_cancelled", now)
+                return "cancelled"
 
         lead = conn.execute(
             """SELECT l.*, coalesce(p.is_won OR p.is_lost, 0) AS closed
@@ -616,6 +699,19 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
         except ApiError:
             _record_terminal(conn, item_id, "Cancelled", f"Consent missing or revoked for {item['channel']}", "Skipped", "automation_message_cancelled", now)
             return "cancelled"
+
+        # Bind queued messages to the exact approved recipient destination.
+        queued_recipient = item["recipient"] if "recipient" in item.keys() else ""
+        if queued_recipient:
+            current_address = lead["email" if item["channel"] == "Email" else "phone"]
+            try:
+                current_norm = destination(item["channel"], current_address)
+                queued_norm = destination(item["channel"], queued_recipient)
+            except ValueError:
+                current_norm = queued_norm = None
+            if not current_norm or current_norm != queued_norm:
+                _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
+                return "cancelled"
 
         if item["template_id"]:
             tpl = conn.execute("SELECT * FROM message_templates WHERE id=?", (item["template_id"],)).fetchone()
@@ -720,6 +816,9 @@ def process_queue(limit: int = 25, worker_id: str | None = None, *, allow_approv
     stats = {"processed": 0, "sent": 0, "deferred": 0, "cancelled": 0, "failed": 0, "needsReconciliation": 0}
     worker_name = worker_id or f"worker-{os.getpid()}"
     conn = get_db()
+    from .monitoring import is_subsystem_paused
+    if is_subsystem_paused(conn, "auto_messaging"):
+        return stats
     settings = get_settings(conn)
     if settings["kill_switch"]:
         return stats
@@ -792,6 +891,12 @@ def register_auto_messaging(app) -> None:
         with transaction() as conn:
             current = get_settings(conn)
             kill_switch = 1 if bool(data.get("killSwitch", current["kill_switch"])) else 0
+            from .monitoring import is_subsystem_paused
+            if kill_switch == 0 and is_subsystem_paused(conn, "auto_messaging"):
+                raise ApiError(
+                    "Global emergency pause or auto-messaging pause is active. Lift it in Automation Monitoring before disabling the kill switch.",
+                    409,
+                )
             mode = enum_value(data.get("mode", current["mode"]), "Mode", set(AUTO_MODES), default=current["mode"])
             quiet_start = parse_integer(data.get("quietStartHour", current["quiet_start_hour"]), "Quiet start hour", minimum=0, maximum=23)
             quiet_end = parse_integer(data.get("quietEndHour", current["quiet_end_hour"]), "Quiet end hour", minimum=0, maximum=23)
@@ -807,6 +912,8 @@ def register_auto_messaging(app) -> None:
                    WHERE id='default'""",
                 (kill_switch, mode, quiet_start, quiet_end, tz_name, daily_limit, per_lead_limit, current_user()["id"], now),
             )
+            if mode == "approval" and current["mode"] != "approval":
+                demote_automatic_to_approval(conn)
             saved = get_settings(conn)
             return jsonify(serialize_settings(conn, saved))
 
@@ -929,6 +1036,9 @@ def register_auto_messaging(app) -> None:
     def trigger_process_queue():
         require_admin()
         conn = get_db()
+        from .monitoring import is_subsystem_paused
+        if is_subsystem_paused(conn, "auto_messaging"):
+            raise ApiError("Automation is paused. No automated messages will be submitted.", 409)
         if get_settings(conn)["kill_switch"]:
             raise ApiError("Kill switch is active. No automated messages will be submitted.", 409)
         if not current_app.config.get("AUTOMATION_ENABLED") or not current_app.config.get("AUTO_MESSAGING_ENABLED"):
@@ -948,8 +1058,21 @@ def register_auto_messaging(app) -> None:
                 raise ApiError("Queued message not found.", 404)
             if item["status"] != "PendingApproval":
                 raise ApiError("Only messages pending approval can be approved.", 409)
+            from .monitoring import is_subsystem_paused
+            if is_subsystem_paused(conn, "auto_messaging"):
+                raise ApiError("Automation is paused. Lift the emergency pause before sending.", 409)
             if get_settings(conn)["kill_switch"]:
                 raise ApiError("Kill switch is active. Disable it before sending.", 409)
+            if item["rule_id"]:
+                r_row = conn.execute("SELECT is_active FROM automation_rules WHERE id=?", (item["rule_id"],)).fetchone()
+                if r_row is None or not r_row["is_active"]:
+                    _record_terminal(conn, item_id, "Cancelled", "Automation rule deactivated", "Skipped", "automation_message_cancelled", now)
+                    raise ApiError("Automation rule is deactivated. Queued message cancelled.", 409)
+            if "workflow_id" in item.keys() and item["workflow_id"]:
+                w_row = conn.execute("SELECT is_active FROM workflows WHERE id=?", (item["workflow_id"],)).fetchone()
+                if w_row is None or not w_row["is_active"]:
+                    _record_terminal(conn, item_id, "Cancelled", "Workflow deactivated", "Skipped", "automation_message_cancelled", now)
+                    raise ApiError("Workflow is deactivated. Queued message cancelled.", 409)
             lead = conn.execute(
                 """SELECT l.*, coalesce(p.is_won OR p.is_lost, 0) AS closed
                    FROM leads l LEFT JOIN pipeline_stages p ON p.name=l.status WHERE l.id=?""",
@@ -968,6 +1091,17 @@ def register_auto_messaging(app) -> None:
             except ApiError as error:
                 _record_terminal(conn, item_id, "Cancelled", f"Consent missing or revoked for {item['channel']}", "Skipped", "automation_message_cancelled", now)
                 raise ApiError(error.message + " Queued message cancelled.", 403) from None
+            queued_recipient = item["recipient"] if "recipient" in item.keys() else ""
+            if queued_recipient:
+                current_address = lead["email" if item["channel"] == "Email" else "phone"]
+                try:
+                    current_norm = destination(item["channel"], current_address)
+                    queued_norm = destination(item["channel"], queued_recipient)
+                except ValueError:
+                    current_norm = queued_norm = None
+                if not current_norm or current_norm != queued_norm:
+                    _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
+                    raise ApiError("Recipient changed since this message was queued. Queued message cancelled.", 409)
             conn.execute(
                 "UPDATE auto_message_queue SET status='Queued', reason='Approved by admin', scheduled_at=?, updated_at=? WHERE id=?",
                 (now, now, item_id),

@@ -237,7 +237,8 @@ class Phase56SchedulingTests(unittest.TestCase):
         # Confirm, process due reminder, then mark no-show.
         booked = self._confirm(self.lead_a["id"], reqs[0]["id"], reqs[0]["offeredSlots"][0]["id"]).get_json()
         proc = self.client.post("/api/scheduling/reminders/process", json={"now": "2099-01-01T00:00:00Z"}).get_json()
-        self.assertGreaterEqual(proc["sent"], 1)
+        self.assertGreaterEqual(proc["queued"], 1)
+        self.assertEqual(proc["sent"], 0)
         ns = self.client.post(f"/api/leads/{self.lead_a['id']}/appointments/{booked['appointmentId']}/no-show", json={"note": "Did not answer"}).get_json()
         self.assertEqual(ns["status"], "NoShow")
         self.assertGreaterEqual(len(ns["suggestedSlots"]), 1)

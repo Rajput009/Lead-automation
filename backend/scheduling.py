@@ -544,7 +544,7 @@ def process_due_reminders(conn: sqlite3.Connection, *, now: datetime | str | Non
            ORDER BY r.remind_at""",
         (now_iso,),
     ).fetchall()
-    sent = cancelled = 0
+    sent = queued = cancelled = 0
     for rem in due:
         if rem["appt_status"] != "Scheduled" or rem["do_not_contact"]:
             conn.execute("UPDATE appointment_reminders SET status='Cancelled' WHERE id=?", (rem["id"],))
@@ -561,13 +561,14 @@ def process_due_reminders(conn: sqlite3.Connection, *, now: datetime | str | Non
                VALUES (?,?,?,?,'Outbound','Draft','Appointment reminder',?,?,?,?)""",
             (comm_id, rem["lead_id"], rem["agent_id"], rem["channel"], body, now_iso, now_iso, now_iso),
         )
+        # Never mark a reminder 'Sent' while its communication is still an unsent Draft.
         conn.execute(
-            "UPDATE appointment_reminders SET status='Sent', communication_id=?, sent_at=? WHERE id=?",
-            (comm_id, now_iso, rem["id"]),
+            "UPDATE appointment_reminders SET status='Queued', communication_id=?, sent_at=NULL WHERE id=?",
+            (comm_id, rem["id"]),
         )
-        record_activity(conn, rem["lead_id"], rem["agent_id"], "appointment_reminder", f"Reminder queued for {label}", at=now_iso)
-        sent += 1
-    return {"sent": sent, "cancelled": cancelled}
+        record_activity(conn, rem["lead_id"], rem["agent_id"], "appointment_reminder", f"Reminder drafted for {label}", at=now_iso)
+        queued += 1
+    return {"sent": sent, "queued": queued, "cancelled": cancelled}
 
 
 # ---------------------------------------------------------------------------
@@ -719,14 +720,20 @@ def confirm_scheduling_request(
     if not confirmed:
         raise ApiError("Explicit customer confirmation is required before booking.", 400)
 
-    # Idempotency check 1: matching idempotency key already confirmed.
+    # Idempotency check 1: idempotency keys must belong to the same lead and scheduling request.
     if idempotency_key:
         existing_key = conn.execute(
             "SELECT * FROM scheduling_requests WHERE idempotency_key=?",
             (idempotency_key,),
         ).fetchone()
-        if existing_key and existing_key["appointment_id"]:
-            return serialize_request(conn, existing_key), False
+        if existing_key:
+            if existing_key["lead_id"] != lead["id"] or existing_key["id"] != req_row["id"]:
+                raise ApiError(
+                    "Idempotency key is already in use for a different lead or scheduling request.",
+                    409,
+                )
+            if existing_key["appointment_id"]:
+                return serialize_request(conn, existing_key), False
 
     # Idempotency check 2: request already confirmed.
     if req_row["status"] == "Confirmed" and req_row["appointment_id"]:

@@ -118,6 +118,10 @@ def save_consent(conn, lead, channel, status, source, notes, actor_id, now):
     else:
         record_activity(conn, lead_id, actor_id, "consent_changed", f"{channel} consent recorded: {status}", at=now)
     if status in {"Denied", "OptedOut"}:
+        from .auto_messaging import cancel_pending_for_lead
+        cancel_pending_for_lead(conn, lead_id, reason=f"Consent {status} on {channel}")
+        from .nurturing import exit_for_lead
+        exit_for_lead(conn, lead_id, status="Cancelled", reason=f"Opt-out / {status} on {channel}", at=now)
         from .automation import run
         run(conn, "opt_out", lead_id)
     row = conn.execute("SELECT * FROM contact_consents WHERE id=?", (consent_id,)).fetchone()
@@ -540,6 +544,9 @@ def register_crm_routes(app) -> None:
             # Failed records never qualify, and a recompute (not a blind max)
             # keeps the SLA first-response clock honest.
             sync_lead_contact_clocks(conn, lead_id)
+            if values["direction"] == "Inbound":
+                from .nurturing import handle_customer_reply
+                handle_customer_reply(conn, lead_id, at=now)
             label = values["subject"] or f"{values['channel']} {values['direction'].lower()}"
             record_activity(
                 conn, lead_id, current_user()["id"], "communication_logged",
@@ -869,6 +876,24 @@ def register_crm_routes(app) -> None:
             (name, trigger_type, json.dumps(condition, ensure_ascii=False), json.dumps(action, ensure_ascii=False),
              is_active, iso_datetime(), rule_id),
         )
+        if existing["is_active"] and not is_active:
+            from .auto_messaging import cancel_pending_for_rule
+            cancel_pending_for_rule(conn, rule_id, reason="Automation rule deactivated")
+        else:
+            try:
+                old_action = json.loads(existing["action_json"] or "{}")
+            except (ValueError, TypeError):
+                old_action = {}
+            if action.get("action") == "send_message":
+                if (
+                    old_action.get("channel") != action.get("channel")
+                    or old_action.get("templateId") != action.get("templateId")
+                ):
+                    from .auto_messaging import cancel_pending_for_rule
+                    cancel_pending_for_rule(conn, rule_id, reason="Automation rule updated — re-queue required")
+                elif action.get("mode", "approval") == "approval" and old_action.get("mode") != "approval":
+                    from .auto_messaging import demote_automatic_to_approval
+                    demote_automatic_to_approval(conn, rule_id=rule_id, reason="Rule switched to approval mode — review before sending")
         conn.commit()
         row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
         payload = describe(conn, row)

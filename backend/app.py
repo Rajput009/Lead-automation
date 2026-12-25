@@ -1042,6 +1042,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     # backend/db.py:get_db(); SYNTHETIC_CSV seeds a brand-new database.
     app.config.from_mapping(
         AUTOMATION_ENABLED=os.getenv("ESTATEIQ_AUTOMATION_ENABLED", "0") == "1",
+        AUTO_MESSAGING_ENABLED=os.getenv("ESTATEIQ_AUTO_MESSAGING_ENABLED", "0") == "1",
         DATABASE=os.environ.get("ESTATEIQ_DATABASE", str(DEFAULT_DB_PATH)),
         SYNTHETIC_CSV=os.environ.get("ESTATEIQ_SYNTHETIC_CSV", str(DEFAULT_SYNTHETIC_CSV)),
         PASSWORD_ITERATIONS=int(os.environ.get("ESTATEIQ_PASSWORD_ITERATIONS", "260000")),
@@ -1503,8 +1504,34 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 conn.execute("UPDATE tasks SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE installment_plans SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE deals SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
+                conn.execute("UPDATE auto_message_queue SET agent_id=? WHERE lead_id=? AND status IN ('PendingApproval','Queued','Deferred')", (assigned, lead_id))
+                from .nurturing import reassign_for_lead
+                reassign_for_lead(conn, lead_id, assigned, at=now)
+                conn.execute(
+                    "UPDATE scheduling_requests SET agent_id=?, updated_at=? WHERE lead_id=? AND status IN ('PendingClarification','SlotsOffered')",
+                    (assigned, now, lead_id),
+                )
                 record_activity(conn, lead_id, user["id"], "lead_reassigned", f"Lead ownership transferred from {existing['agent_id']} to {assigned}", at=now)
+            if values["do_not_contact"] and not existing["do_not_contact"]:
+                from .auto_messaging import cancel_pending_for_lead
+                cancel_pending_for_lead(conn, lead_id, reason="Contact blocked")
+                from .nurturing import exit_for_lead
+                exit_for_lead(conn, lead_id, status="Cancelled", reason="Opt-out / Do Not Contact", at=now)
+            else:
+                from .auto_messaging import cancel_pending_for_lead
+                if (values["phone"] or "") != (existing["phone"] or ""):
+                    cancel_pending_for_lead(conn, lead_id, channel="WhatsApp", reason="Recipient phone changed — re-approval required")
+                    cancel_pending_for_lead(conn, lead_id, channel="SMS", reason="Recipient phone changed — re-approval required")
+                if (values["email"] or "").lower() != (existing["email"] or "").lower():
+                    cancel_pending_for_lead(conn, lead_id, channel="Email", reason="Recipient email changed — re-approval required")
             if status_changed:
+                stage_row = conn.execute("SELECT is_won,is_lost FROM pipeline_stages WHERE name=?", (values["status"],)).fetchone()
+                if stage_row and (stage_row["is_won"] or stage_row["is_lost"]):
+                    from .auto_messaging import cancel_pending_for_lead
+                    cancel_pending_for_lead(conn, lead_id, reason="Lead closed")
+                    from .nurturing import exit_for_lead
+                    exit_for_lead(conn, lead_id, status="Exited",
+                                  reason="Lead converted" if stage_row["is_won"] else "Lead closed", at=now)
                 if existing_deal:
                     record_activity(conn, lead_id, user["id"], "deal_updated", f"Deal stage updated to {values['status']}", at=now)
                 else:
@@ -1986,6 +2013,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     register_payment_routes(app)
     register_crm_routes(app)
     register_messaging(app)
+    from .auto_messaging import register_auto_messaging
+    register_auto_messaging(app)
+    from .nurturing import register_nurturing
+    register_nurturing(app)
+    from .workflows import register_workflows
+    register_workflows(app)
+    from .scheduling import register_scheduling
+    register_scheduling(app)
+    from .routing import register_routing
+    register_routing(app)
+    from .monitoring import register_monitoring
+    register_monitoring(app)
     register_replies(app)
     register_work_queue(app)
     from .appointments import register_appointments

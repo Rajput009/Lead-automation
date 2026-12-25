@@ -32,6 +32,17 @@ def conflict(conn, agent, start, end, exclude=""):
     return bool(busy)
 
 
+def property_conflict(conn, property_id, start, end, exclude=""):
+    if not property_id:
+        return False
+    busy = conn.execute(
+        """SELECT 1 FROM appointments
+           WHERE property_id=? AND status='Scheduled' AND id<>? AND starts_at<? AND ends_at>?""",
+        (property_id, exclude, end, start),
+    ).fetchone()
+    return bool(busy)
+
+
 def check_followup(conn, agent, kind, due):
     if kind not in ("Meeting", "Site Visit"):
         return
@@ -56,7 +67,8 @@ def calendar(conn, lead):
         ON p.id=a.property_id WHERE a.lead_id=? ORDER BY starts_at DESC""", (lead["id"],))
     return [dict(id=r["id"], startsAt=r["starts_at"], endsAt=r["ends_at"], status=r["status"],
                  revision=r["revision"], outcome=r["outcome"], propertyId=r["property_id"],
-                 title=r["title"]) for r in visits]
+                 title=r["title"], timezone=r["timezone"], source=r["source"],
+                 calendarStatus=r["calendar_status"], noShowAt=r["no_show_at"]) for r in visits]
 
 
 def register_appointments(app):
@@ -76,7 +88,9 @@ def register_appointments(app):
         if exclude and not conn.execute("SELECT 1 FROM appointments WHERE id=? AND lead_id=?",
                                         (exclude, lead_id)).fetchone():
             raise ApiError("Appointment not found.", 404)
-        return jsonify(available=not conflict(conn, lead["agent_id"], start, end, exclude))
+        prop = clean_text(request.args.get("propertyId"), "Property") or None
+        busy = conflict(conn, lead["agent_id"], start, end, exclude) or property_conflict(conn, prop, start, end, exclude)
+        return jsonify(available=not busy)
 
     @app.post("/api/leads/<lead_id>/appointments")
     @app.patch("/api/leads/<lead_id>/appointments/<visit_id>")
@@ -99,6 +113,9 @@ def register_appointments(app):
                 outcome = clean_text(data.get("outcome"), "Outcome", required=status == "Completed", max_length=500)
                 conn.execute("UPDATE appointments SET status=?,outcome=?,revision=revision+1 WHERE id=?",
                              (status, outcome, visit_id))
+                if status == "Cancelled":
+                    from .scheduling import cancel_appointment_side_effects
+                    cancel_appointment_side_effects(conn, visit, lead, reason=outcome or "manual_cancel")
             elif status == "Scheduled":
                 if lead["do_not_contact"] or conn.execute(
                         "SELECT 1 FROM pipeline_stages WHERE name=? AND (is_won OR is_lost)", (lead["status"],)).fetchone():
@@ -109,9 +126,13 @@ def register_appointments(app):
                     raise ApiError("This property is no longer available.", 409)
                 if conflict(conn, lead["agent_id"], start, end, visit_id or ""):
                     raise ApiError("The agent is busy. Choose another time.", 409)
+                if property_conflict(conn, prop, start, end, visit_id or ""):
+                    raise ApiError("This property is already booked at this time.", 409)
                 if visit:
                     conn.execute("UPDATE appointments SET starts_at=?,ends_at=?,revision=revision+1 WHERE id=?",
                                  (start, end, visit_id))
+                    from .scheduling import reschedule_appointment_side_effects
+                    reschedule_appointment_side_effects(conn, visit, lead, start, end)
                 else:
                     conn.execute("""INSERT INTO appointments(id,lead_id,property_id,starts_at,ends_at,status,created_at)
                         VALUES (?,?,?,?,?,'Scheduled',?)""", (make_id("visit"), lead_id, prop, start, end, now))

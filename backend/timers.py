@@ -89,11 +89,20 @@ def inspect_rule(conn, rule, lead_id=None, *, commit=False):
             if conn.execute("SELECT 1 FROM automation_runs WHERE id=?", (run_id,)).fetchone():
                 reasons["Already processed"] += 1
                 continue
+            if not commit and rule["action"].get("action") == "send_message":
+                from .auto_messaging import check_lead_message_eligibility
+                res = check_lead_message_eligibility(conn, rule, lead, now=now)
+                if not res["ok"]:
+                    reasons[res["reason"]] += 1
+                    continue
+                if res["outcome"] != "Queued" and res["reason"]:
+                    reasons[res["reason"]] += 1
             matched += 1
             if commit:
                 if sla:
                     event["admin"] = policy["escalate_to_admin"]
-                if execute(conn, rule, lead, run_id, event if sla else None) == "Failed":
+                if execute(conn, rule, lead, run_id, event if sla else None,
+                           event_ref=event["ref"] + "|" + event["at"]) == "Failed":
                     failed += 1
     return dict(matched=matched, skipped=sum(reasons.values()), reasons=dict(reasons), failed=failed,
                 executionEnabled=rule.get("executionEnabled", False), action=rule["action"].get("action"))
@@ -120,6 +129,9 @@ def sweep():
         return dict(executed=0, failed=0)
     executed = failed = 0
     with transaction() as conn:
+        from .monitoring import is_subsystem_paused
+        if is_subsystem_paused(conn, "global"):
+            return dict(executed=0, failed=0, paused=True)
         rows = conn.execute("""SELECT * FROM automation_rules WHERE is_active=1
                             AND trigger_type IN (?,?) ORDER BY created_at,id""", TIMERS).fetchall()
         for row in rows:
@@ -139,6 +151,30 @@ def worker(app):
                 sweep()
             except Exception:
                 app.logger.exception("Automation timer check failed")
+            if app.config.get("AUTO_MESSAGING_ENABLED"):
+                try:
+                    from .auto_messaging import process_queue
+                    process_queue()
+                except Exception:
+                    app.logger.exception("Auto-messaging queue check failed")
+            if app.config.get("AUTOMATION_ENABLED"):
+                try:
+                    from .nurturing import process_nurture
+                    process_nurture()
+                except Exception:
+                    app.logger.exception("Nurture sequence check failed")
+                try:
+                    from .workflows import process_due_workflow_actions
+                    with transaction() as conn:
+                        process_due_workflow_actions(conn)
+                except Exception:
+                    app.logger.exception("Delayed workflow action check failed")
+                try:
+                    from .scheduling import process_due_reminders
+                    with transaction() as conn:
+                        process_due_reminders(conn)
+                except Exception:
+                    app.logger.exception("Appointment reminder check failed")
         time.sleep(60)
 
 

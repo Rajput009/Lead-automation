@@ -385,3 +385,77 @@ The dashboard and analytics pages currently aggregate lead data in the browser. 
 
 - `GET /api/leads/{id}/voice` returns the signed-in user's number, an availability reason and call history. `POST` accepts requestId, agentPhone and leadPhone. The server verifies both preview values against current records. Only the assigned agent can initiate a call. Repeated requests reuse the original call. An active call blocks concurrent requests for the same lead or agent.
 - `POST /api/webhooks/voice/{callId}/{event}` accepts signed Twilio form submissions. Events are answer, confirm, status, child and result. The confirmation step rechecks permission before returning Dial instructions. An ambiguous REST response returns 202 with status Unconfirmed.
+
+## Controlled automatic messaging (Phase 5.3, schema v12)
+
+All endpoints below require an authenticated administrator (`403` for agents). Automatic sending stays off unless `ESTATEIQ_AUTOMATION_ENABLED=1`, `ESTATEIQ_AUTO_MESSAGING_ENABLED=1`, and the DB kill switch is off (`killSwitch: false`). Defaults on startup: `killSwitch: true`, `mode: "approval"`.
+
+- `GET /api/automation/messaging/settings` / `PATCH /api/automation/messaging/settings` — read or update `killSwitch`, `mode` (`approval` or `automatic`), `quietStartHour` (0–23), `quietEndHour` (0–23), `timezone` (IANA), `dailyLimit`, and `perLeadDailyLimit`. Returns server flags, quiet-hours status, today's usage, and `allowedVariables`.
+- `GET /api/automation/messaging/templates`, `POST /api/automation/messaging/templates`, `PATCH /api/automation/messaging/templates/{id}`, `DELETE /api/automation/messaging/templates/{id}` — manage outbound templates (`WhatsApp`, `SMS`, `Email`) with strict variable allowlist (`{{name}}`, `{{location}}`, `{{property_type}}`, `{{property_title}}`, `{{budget}}`, `{{agent_name}}`, `{{agent_phone}}`, `{{status}}`). Unknown or malformed placeholders return `400`. Deleting a template referenced by an active rule returns `409`.
+- `GET /api/automation/messaging/queue?status=&leadId=&channel=` — list queued, deferred, pending-approval, processing, sent, cancelled, failed and needs-reconciliation items (max 200).
+- `POST /api/automation/messaging/queue/process` — trigger one atomic worker pass (reusing Phase 2 `prepare_send` / `set_status` / provider adapters). Returns `409` if the kill switch is active or server flags are off.
+- `POST /api/automation/messaging/queue/{id}/approve` — approve a `PendingApproval` item (re-checks kill switch, DNC, closed stage and channel consent; optional `sendNow` defaults to `true`).
+- `POST /api/automation/messaging/queue/{id}/cancel` — cancel a `PendingApproval`, `Queued` or `Deferred` item.
+- `POST /api/automation/messaging/queue/{id}/reconcile` — resolve a `NeedsReconciliation` item (`resolution`: `auto`, `sent` with optional `providerMessageId`, `failed`, or `requeue` requiring `confirmedNotDelivered: true`). Delayed signed provider webhooks also auto-resolve `NeedsReconciliation` items.
+- Automation rules accept `action: { "action": "send_message", "channel": "WhatsApp|SMS|Email", "templateId": "...", "mode": "approval|automatic", "nextAction": { ... } }` on non-opt-out/non-SLA triggers. Global `approval` mode overrides rule-level `automatic`.
+
+## Multi-step lead nurturing (Phase 5.4, schema v13)
+
+- `GET /api/nurture/sequences` (auth) — list sequences with ordered `steps`, `campaignStatus`, and enrollment counts.
+- `POST /api/nurture/sequences`, `PATCH /api/nurture/sequences/{id}`, `DELETE /api/nurture/sequences/{id}` (admin) — create, update (including replacing steps or toggling `Active`/`Paused`/`Archived`), or delete a sequence (`409` if active/paused enrollments exist).
+- `POST /api/nurture/sequences/{id}/enroll` (auth — owner or admin) — enroll `{ "leadId": "..." }` once. Blocks DNC (`403`), closed leads (`409`), empty sequences (`400`), and overlapping active/paused enrollments (`409`).
+- `GET /api/nurture/enrollments?leadId=&sequenceId=&status=` and `GET /api/nurture/enrollments/{id}` (auth — ownership-scoped for agents) — list or inspect durable enrollment state and step run history.
+- `POST /api/nurture/enrollments/{id}/pause`, `/resume`, `/exit` (auth — owner or admin) — manage enrollment lifecycle.
+- `POST /api/nurture/process` (admin) — execute one due-step pass across active sequences in active campaigns (paused sequences/campaigns perform no actions). CLI worker: `nurture-worker`.
+
+## AI-assisted workflow builder (Phase 5.5, schema v14)
+
+All endpoints below require an authenticated administrator (`403` for agents).
+
+- `GET /api/workflows`, `POST /api/workflows` — list workflows (with `valid`, `errors`, `contradictions`, and `runCounts`) or create a workflow (`triggerType`, nested AND/OR `condition`, `actions`, `branches`, `delayHours`, `maxExecutions`, `isActive`). Invalid rules, contradictory conditions, circular `trigger_workflow`/branch graphs, or unconfirmed AI drafts cannot be activated (`400`).
+- `POST /api/workflows/ai-draft` — parse a natural-language `{ "prompt": "..." }` into an inactive draft (`aiGenerated: true`, `aiConfirmed: false`, `isActive: false`) using deterministic local extraction.
+- `GET /api/workflows/{id}`, `PATCH /api/workflows/{id}`, `DELETE /api/workflows/{id}` — read, partially edit (preserving unrelated fields and creating an immutable version snapshot), or delete a workflow.
+- `POST /api/workflows/{id}/duplicate` — create an inactive v1 copy (`(copy)` suffix).
+- `POST /api/workflows/{id}/confirm-ai` — record administrator confirmation so an AI-generated workflow can be activated.
+- `POST /api/workflows/{id}/dry-run` / `POST /api/workflows/{id}/execute` — evaluate or execute against `{}` (all leads) or `{"leadId": "..."}`. Dry-run uses the same evaluator as execution without writing records.
+- `GET /api/workflows/{id}/versions` / `POST /api/workflows/{id}/versions/{version}/restore` — inspect immutable snapshots or restore an earlier version (creating a new version number).
+- `GET /api/workflows/{id}/runs` / `GET /api/workflow-runs` — audit log of `Executed`, `Skipped`, `Failed`, and `Blocked` workflow runs (depth cap `5` and per-`(workflow_id, lead_id)` `maxExecutions` limit).
+
+## Autonomous appointment scheduling (Phase 5.6, schema v15)
+
+- `POST /api/leads/{leadId}/scheduling/parse` (auth) — parse natural-language customer text (e.g. `"Tomorrow at 4"`) in the requested IANA `timezone` (`Asia/Karachi` default) into UTC half-open intervals or an explicit `clarificationPrompt`, plus available `suggestedSlots`. Read-only.
+- `GET /api/leads/{leadId}/scheduling/slots?date=&timezone=&propertyId=&minutes=&count=` (auth) — return free slots respecting agent appointments, property appointments, `agent_blocks`, and pending `Meeting`/`Site Visit` follow-ups.
+- `GET /api/leads/{leadId}/scheduling/requests` / `POST /api/leads/{leadId}/scheduling/requests` (auth) — list or create a scheduling request (`SlotsOffered` or `PendingClarification`). Inbound customer webhooks also create requests automatically without auto-booking.
+- `POST /api/leads/{leadId}/scheduling/requests/{reqId}/confirm` (auth) — requires `{ "slotId": "...", "confirmed": true }` and optional `idempotencyKey`. Runs serialized conflict checks, creates one appointment (idempotent on duplicate confirmations), schedules 24h/2h reminders, and syncs the configured `CALENDAR_ADAPTER` (CRM commit is preserved on provider failure).
+- `POST /api/leads/{leadId}/scheduling/requests/{reqId}/cancel` (auth) — cancels a pending or confirmed request, releasing the slot and cancelling linked reminders.
+- `POST /api/leads/{leadId}/appointments/{visitId}/no-show` (auth) — marks the visit as a no-show, cancels pending reminders, creates a high-priority recovery call task, and logs suggested reschedule slots.
+- `GET /api/scheduling/reminders` / `POST /api/scheduling/reminders/process` (admin) — inspect and process due appointment reminders (creates outbound Draft entries while respecting DNC).
+
+## Automatic lead qualification and routing (Phase 5.7, schema v16)
+
+All endpoints below require an authenticated administrator (`403` for agents).
+
+- `GET /api/routing/policy` / `PATCH /api/routing/policy` — configure `autoAssignEnabled`, `highValueThreshold` (PKR), `activeConversationWindowHours`, `requireLanguageMatch`, and `requireLocationMatch`.
+- `GET /api/routing/profiles` / `PATCH /api/routing/profiles/{agentId}` — manage agent `isAvailable`, `isSenior`, `maxActiveLeads`, `languages`, `locations`, `minBudget`, and `maxBudget`. Includes current `activeLeads` load.
+- `POST /api/routing/evaluate` — read-only qualification (`Premium`, `Qualified`, `Warm`, `Low`) and explainable candidate scoring breakdown.
+- `POST /api/routing/intake` — full intake pipeline: duplicate check before assignment (`409 DuplicateBlocked`), qualification, explainable assignment (`201 Assigned`), or fallback to the administrative review queue (`202 ReviewQueue`) so no eligible lead is silently stranded.
+- `POST /api/routing/leads/{leadId}/assign` — qualify and route/reassign an existing lead (returns `409 ConversationProtected` if the current active agent has an active conversation unless `force: true`). Transfers tasks, follow-ups, appointments, deals, installment plans, queued messages, nurture enrollments, and pending scheduling requests so the previous agent immediately loses access.
+- `GET /api/routing/decisions?leadId=&decision=` — explainable audit log of qualification and assignment outcomes including rejected candidates.
+- `GET /api/routing/review-queue?status=` / `POST /api/routing/review-queue/{itemId}/resolve` — inspect and manually assign leads escalated when no suitable agent was available.
+- `POST /api/routing/agents/{agentId}/unavailable` — mark an agent unavailable and reassign eligible open leads (escalating unassignable leads to the review queue). Deactivating an agent via `PATCH /api/team/{id}` triggers this automatically.
+
+## Automation monitoring and recovery (Phase 5.8, schema v17)
+
+All endpoints below require an authenticated administrator (`403` for agents).
+
+- `GET /api/automation/monitoring/summary` — central counts (`pending`, `running`, `completed`, `failed`, `needsReconciliation`), emergency pause controls, daily AI spend vs. budget, provider health, and open alert count.
+- `GET /api/automation/monitoring/actions?status=&subsystem=` — unified feed across `auto_messaging`, `workflows`, `nurturing`, `calendar`, and `retry_queue`.
+- `GET /api/automation/monitoring/controls` / `PATCH /api/automation/monitoring/controls` — global and per-subsystem emergency pause controls, `dailyAiBudgetUsd`, and `stuckThresholdMinutes`. Setting `globalPause: true` or `autoMessagingPaused: true` also engages the Phase 5.3 outbound `kill_switch`.
+- `GET /api/automation/monitoring/providers` / `POST /api/automation/monitoring/providers/event` — provider health monitoring (`Healthy`, `Degraded`, `RateLimited`, `AuthError`, `Down`) with automatic error classification, backoff cooldowns, alerts, and retry queuing (`AuthError` halts auto-retry; ambiguous network errors require reconciliation).
+- `GET /api/automation/monitoring/ai-spend?date=` / `POST /api/automation/monitoring/ai-spend` — daily AI usage/spend ledger raising a `Critical` alert when spending meets or exceeds `dailyAiBudgetUsd`.
+- `GET /api/automation/monitoring/traces?traceId=&subsystem=` — structured execution trace records.
+- `GET /api/automation/monitoring/retries?status=`, `POST /api/automation/monitoring/retries/{id}/retry` (requires `confirmedNotDelivered: true` for ambiguous items, else `409`), and `POST /api/automation/monitoring/retries/{id}/resolve` (`completed`/`cancelled`).
+- `GET /api/automation/monitoring/alerts?openOnly=1` / `POST /api/automation/monitoring/alerts/{id}/ack` — inspect and acknowledge alerts.
+- `POST /api/automation/monitoring/detect-stuck` — moves stale `Processing` outbound jobs safely to `NeedsReconciliation`, recovers stuck `Running` retry jobs, logs traces, and raises alerts.
+
+

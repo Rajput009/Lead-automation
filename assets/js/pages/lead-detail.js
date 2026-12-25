@@ -276,17 +276,41 @@
     var panel = document.getElementById('visitCalendar');
     panel.textContent = 'Loading calendar…';
     Promise.all([EQ.api.appointments(id), EQ.api.getProperties({ status: 'Available' }),
-      user.role === 'agent' ? EQ.api.blocks() : []]).then(function (rows) {
-      renderVisits(panel, rows[0], rows[1], rows[2]);
+      user.role === 'agent' ? EQ.api.blocks() : [], EQ.api.getSchedulingRequests(id)]).then(function (rows) {
+      renderVisits(panel, rows[0], rows[1], rows[2], rows[3] || []);
     }).catch(function (err) { panel.textContent = err.message; });
   }
 
-  function renderVisits(panel, visits, listings, blocks) {
+  function renderVisits(panel, visits, listings, blocks, schedReqs) {
+    schedReqs = schedReqs || [];
     var editing = null;
     function interval(item) {
       return U.esc(U.formatDateTime(item.startsAt)) + ' – ' + U.esc(U.formatDateTime(item.endsAt));
     }
-    panel.innerHTML = '<section class="card-panel mb-16"><h2 class="section-title">Site visits</h2>' +
+    panel.innerHTML = '<section class="card-panel mb-16"><h2 class="section-title">Autonomous scheduling</h2>' +
+      '<p class="section-subtitle">Parse customer requests (e.g. "Tomorrow at 4"), offer free slots, and confirm before booking.</p>' +
+      '<form id="schedForm" class="row g-2 align-items-end mb-2">' +
+      '<div class="col-md-5"><label class="form-label d-block">Customer message<input class="form-control" id="schedText" maxlength="500" placeholder="Can we visit tomorrow at 4?" required></label></div>' +
+      '<div class="col-md-3"><label class="form-label d-block">Property<select class="form-select" id="schedProp"><option value="">Any / TBD</option>' +
+      listings.map(function (p) { return '<option value="' + U.esc(p.id) + '">' + U.esc(p.title) + '</option>'; }).join('') + '</select></label></div>' +
+      '<div class="col-md-2"><label class="form-label d-block">Timezone<input class="form-control" id="schedTz" value="Asia/Karachi" maxlength="64"></label></div>' +
+      '<div class="col-md-2"><button class="btn btn-primary w-100" type="submit">Offer slots</button></div></form>' +
+      '<div id="schedStatus" role="status" class="field-help mb-2"></div>' +
+      (schedReqs.length ? schedReqs.map(function (req) {
+        var pill = { Confirmed: 'pill-green', SlotsOffered: 'pill-blue', PendingClarification: 'pill-orange', Cancelled: 'pill-gray', NoShow: 'pill-red' }[req.status] || 'pill-gray';
+        return '<article class="border-top py-2" data-sreq="' + U.esc(req.id) + '"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2">' +
+          '<div><strong>' + U.esc(req.requestedText) + '</strong> <span class="pill ' + pill + '">' + U.esc(req.status) + '</span>' +
+          (req.clarificationPrompt ? '<div class="field-help text-warning">' + U.esc(req.clarificationPrompt) + '</div>' : '') + '</div>' +
+          ((req.status === 'SlotsOffered' || req.status === 'PendingClarification') ? '<button type="button" class="btn btn-light btn-sm" data-cancel-sreq="' + U.esc(req.id) + '">Cancel</button>' : '') + '</div>' +
+          ((req.status === 'SlotsOffered' || req.status === 'PendingClarification') && req.offeredSlots.length ? '<div class="d-flex flex-wrap gap-2 mt-2">' +
+            req.offeredSlots.map(function (s) {
+              return '<button type="button" class="btn btn-outline-primary btn-sm" data-confirm-slot="' + U.esc(s.id) + '" data-sreq-id="' + U.esc(req.id) + '">Confirm ' + U.esc(s.localLabel) + '</button>';
+            }).join('') + '</div>' : '') +
+          (req.reminders && req.reminders.length ? '<div class="field-help mt-1">Reminders: ' + req.reminders.map(function (r) { return Math.round(r.offsetMinutes / 60) + 'h (' + r.status + ')'; }).join(', ') + '</div>' : '') +
+          '</article>';
+      }).join('') : '<p class="field-help mb-0">No scheduling requests yet.</p>') + '</section>' +
+
+      '<section class="card-panel mb-16"><h2 class="section-title">Site visits</h2>' +
       '<p class="section-subtitle">' + U.esc(ownerName(lead.agentId)) + ' · Local time</p>' +
       '<form id="visitForm" class="row g-2 align-items-end"><div class="col-md-4"><label class="form-label d-block">Property' +
       '<select class="form-select" id="visitProperty"><option value="">To be confirmed</option>' +
@@ -302,15 +326,40 @@
       '<section class="card-panel mb-16"><h2 class="section-title">Visit history</h2>' +
       (visits.map(function (visit, index) {
         return '<article class="border-top py-3" data-visit="' + index + '"><strong>' + U.esc(visit.title || 'Site visit') +
-          ' · ' + U.esc(visit.status) + '</strong><p>' + interval(visit) + '</p>' +
+          ' · ' + U.esc(visit.status) + '</strong>' +
+          (visit.calendarStatus && visit.calendarStatus !== 'Skipped' ? ' <span class="pill ' + (visit.calendarStatus === 'Synced' ? 'pill-green' : 'pill-red') + '">Calendar: ' + U.esc(visit.calendarStatus) + '</span>' : '') +
+          '<p>' + interval(visit) + '</p>' +
           (visit.status === 'Scheduled' ? '<div class="d-flex flex-wrap gap-2"><button class="btn btn-light btn-sm" data-edit-visit>Reschedule</button>' +
-          '<button class="btn btn-light btn-sm" data-cancel-visit>Cancel visit</button></div>' +
+          '<button class="btn btn-light btn-sm" data-cancel-visit>Cancel visit</button>' +
+          '<button class="btn btn-outline-warning btn-sm" data-noshow-visit>Mark no-show</button></div>' +
           '<form class="d-flex flex-wrap gap-2 mt-2"><input class="form-control w-auto" required aria-label="Visit outcome" placeholder="Visit outcome" maxlength="500">' +
           '<button class="btn btn-light btn-sm">Complete visit</button></form>' : U.esc(visit.outcome)) + '</article>';
       }).join('') || '<p>No visits scheduled.</p>') + '</section>' +
       (blocks.length ? '<section class="card-panel"><h2 class="section-title">My blocked time</h2>' +
       blocks.map(function (block) { return '<div class="py-2">' + interval(block) +
         ' <button class="btn btn-light btn-sm" data-unblock="' + U.esc(block.id) + '">Remove</button></div>'; }).join('') + '</section>' : '');
+    var schedForm = panel.querySelector('#schedForm');
+    if (schedForm) schedForm.onsubmit = function (event) {
+      event.preventDefault();
+      update(EQ.api.createSchedulingRequest(id, {
+        text: panel.querySelector('#schedText').value.trim(),
+        propertyId: panel.querySelector('#schedProp').value || undefined,
+        timezone: panel.querySelector('#schedTz').value.trim() || 'Asia/Karachi'
+      }));
+    };
+    U.qsa('[data-confirm-slot]', panel).forEach(function (btn) {
+      btn.onclick = function () {
+        if (!window.confirm('Confirm this appointment slot for the customer?')) return;
+        update(EQ.api.confirmSchedulingSlot(id, btn.dataset.sreqId, {
+          slotId: btn.dataset.confirmSlot,
+          confirmed: true,
+          idempotencyKey: btn.dataset.sreqId + ':' + btn.dataset.confirmSlot
+        }));
+      };
+    });
+    U.qsa('[data-cancel-sreq]', panel).forEach(function (btn) {
+      btn.onclick = function () { update(EQ.api.cancelSchedulingRequest(id, btn.dataset.cancelSreq)); };
+    });
     var form = panel.querySelector('#visitForm');
     var start = panel.querySelector('#visitStart');
     var minutes = panel.querySelector('#visitMinutes');
@@ -331,9 +380,10 @@
     panel.querySelector('#checkSlot').onclick = function () {
       if (!form.reportValidity()) return;
       var data = slot();
+      if (property.value) data.propertyId = property.value;
       if (editing) data.exclude = editing.id;
       EQ.api.availability(id, data).then(function (result) {
-        status.textContent = result.available ? 'Agent available' : 'Time unavailable';
+        status.textContent = result.available ? 'Slot available' : 'Time unavailable';
       }).catch(fail);
     };
     form.onsubmit = function (event) {
@@ -366,6 +416,12 @@
       card.querySelector('[data-cancel-visit]').onclick = function () {
         if (window.confirm('Cancel this site visit?')) {
           update(EQ.api.appointments(id, { revision: visit.revision, status: 'Cancelled' }, visit.id));
+        }
+      };
+      var noShowBtn = card.querySelector('[data-noshow-visit]');
+      if (noShowBtn) noShowBtn.onclick = function () {
+        if (window.confirm('Mark this visit as a no-show and create a recovery call task?')) {
+          update(EQ.api.markAppointmentNoShow(id, visit.id));
         }
       };
       card.querySelector('form').onsubmit = function (event) {

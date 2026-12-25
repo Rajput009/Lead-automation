@@ -118,6 +118,10 @@ def save_consent(conn, lead, channel, status, source, notes, actor_id, now):
     else:
         record_activity(conn, lead_id, actor_id, "consent_changed", f"{channel} consent recorded: {status}", at=now)
     if status in {"Denied", "OptedOut"}:
+        from .auto_messaging import cancel_pending_for_lead
+        cancel_pending_for_lead(conn, lead_id, reason=f"Consent {status} on {channel}")
+        from .nurturing import exit_for_lead
+        exit_for_lead(conn, lead_id, status="Cancelled", reason=f"Opt-out / {status} on {channel}", at=now)
         from .automation import run
         run(conn, "opt_out", lead_id)
     row = conn.execute("SELECT * FROM contact_consents WHERE id=?", (consent_id,)).fetchone()
@@ -540,6 +544,9 @@ def register_crm_routes(app) -> None:
             # Failed records never qualify, and a recompute (not a blind max)
             # keeps the SLA first-response clock honest.
             sync_lead_contact_clocks(conn, lead_id)
+            if values["direction"] == "Inbound":
+                from .nurturing import handle_customer_reply
+                handle_customer_reply(conn, lead_id, at=now)
             label = values["subject"] or f"{values['channel']} {values['direction'].lower()}"
             record_activity(
                 conn, lead_id, current_user()["id"], "communication_logged",

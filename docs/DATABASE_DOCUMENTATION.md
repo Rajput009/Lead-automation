@@ -417,6 +417,19 @@ Leads reference campaigns through `leads.campaign_id` (SET NULL).
 
 `automation_runs`: `id` (`run_…`), `rule_id` FK SET NULL, `lead_id` FK CASCADE, `status`, `detail`, `created_at`. Active evaluations write one audit record in the event transaction. Phase 5.2 timers use deterministic run IDs for due incidents. The audit record and its action commit together. Repeated polls and ineligible leads do not add timer rows.
 
+### 4.20 Phase 5.3 controlled automatic messaging (schema v12)
+
+- `message_templates`: approved outbound templates (`id` `tpl_…`, unique case-insensitive `name`, `channel` in `WhatsApp/SMS/Email`, `subject`, `body`, `is_approved`, `created_by`, timestamps). Starter templates default to unapproved (`is_approved=0`).
+- `auto_message_settings`: singleton policy row (`id='default'`, `kill_switch` default `1`, `mode` default `'approval'`, `quiet_start_hour` default `21`, `quiet_end_hour` default `8`, `timezone` default `'Asia/Karachi'`, `daily_limit` default `50`, `per_lead_daily_limit` default `2`, `updated_by`, `updated_at`).
+- `auto_message_queue`: durable idempotent outbound queue (`id` `amsg_…`, unique `dedupe_key`, `rule_id`, `lead_id`, `agent_id`, `template_id`, `channel`, `mode`, `subject`, `body`, `communication_id`, `status` in `PendingApproval/Queued/Deferred/Processing/Sent/Cancelled/NeedsReconciliation/Failed`, `reason`, `scheduled_at`, `claimed_by`, `claimed_at`, `attempts`, `next_action_json`, timestamps). Indexes: `idx_auto_queue_status_sched`, `idx_auto_queue_lead`.
+
+### 4.21 Phase 5.4 multi-step lead nurturing (schema v13)
+
+- `nurture_sequences`: sequence definitions (`id` `seq_…`, unique case-insensitive `name`, `description`, optional `campaign_id`, `status` in `Active/Paused/Archived`, `stop_on_reply`, `max_retries`, `retry_delay_minutes`, `created_by`, timestamps). Starter 14-day sequence seeds as `Paused`.
+- `nurture_steps`: ordered steps (`id` `step_…`, `sequence_id`, unique `(sequence_id, step_order)`, `delay_hours`, `action_type` in `send_message/check_response/create_followup/recommend_properties/create_task/escalate/notify/move_to_nurture`, `channel`, `template_id`, `title`, `body`, `config_json`, `branch_condition` in `''/interested/not_interested/pending`, timestamps).
+- `nurture_enrollments`: durable per-lead state (`id` `enr_…`, `sequence_id`, `lead_id`, `agent_id`, `status` in `Active/Paused/Completed/Exited/Cancelled`, `exit_reason`, `current_step_order`, `next_step_order`, `next_due_at`, `last_step_at`, `retry_count`, `enrolled_at`, `updated_at`). Partial unique index `idx_nurture_active_lead` prevents overlapping active/paused enrollments.
+- `nurture_step_runs`: durable audit trail (`id` `srun_…`, `enrollment_id`, `sequence_id`, `step_id`, `step_order`, `lead_id`, `status` in `Executed/Skipped/Failed/Retrying`, `attempt`, `detail`, `executed_at`). Partial unique index `idx_nurture_step_done` prevents duplicate execution of completed/skipped steps across restarts.
+
 ### 4.20 `sla_policies`
 
 | Column | SQLite type | Null / default | Key / constraint | Meaning |
@@ -868,6 +881,24 @@ CREATE INDEX IF NOT EXISTS idx_lead_tags_tag ON lead_tags(tag_id);
 CREATE INDEX IF NOT EXISTS idx_automation_runs_lead ON automation_runs(lead_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_campaign ON leads(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_leads_dnc ON leads(do_not_contact);
+-- Phase 5.5 (schema v14): workflows, workflow_versions, workflow_runs
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf ON workflow_runs(workflow_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_lead ON workflow_runs(lead_id, created_at DESC);
+-- Phase 5.6 (schema v15): scheduling_requests, appointment_reminders, calendar_sync_events
+CREATE INDEX IF NOT EXISTS idx_sched_req_lead ON scheduling_requests(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sched_req_status ON scheduling_requests(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_appt_reminders_due ON appointment_reminders(status, remind_at);
+CREATE INDEX IF NOT EXISTS idx_calendar_sync_appt ON calendar_sync_events(appointment_id, created_at DESC);
+-- Phase 5.7 (schema v16): routing_policies, agent_routing_profiles, routing_decisions, routing_review_queue
+CREATE INDEX IF NOT EXISTS idx_routing_decisions_lead ON routing_decisions(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_routing_decisions_status ON routing_decisions(decision, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_routing_review_status ON routing_review_queue(status, created_at DESC);
+-- Phase 5.8 (schema v17): automation_controls, automation_traces, provider_health, ai_usage_ledger, retry_queue, automation_alerts
+CREATE INDEX IF NOT EXISTS idx_auto_traces_trace ON automation_traces(trace_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_auto_traces_sub ON automation_traces(subsystem, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage_ledger(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_auto_alerts_open ON automation_alerts(acknowledged_at, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS prevent_lead_delete_with_installment_plan
 BEFORE DELETE ON leads
 WHEN EXISTS (SELECT 1 FROM installment_plans WHERE lead_id=OLD.id)

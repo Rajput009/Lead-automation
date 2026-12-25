@@ -30,9 +30,8 @@ def communication(conn, message_id):
     return row
 
 
-def claim_draft(conn, message_id, review):
-    row = communication(conn, message_id)
-    lead = get_visible_lead(conn, row["lead_id"])
+def prepare_send(conn, row, lead, actor_id, review=None):
+    """Shared Phase 2 send gate and durable claim used by manual sends and automation."""
     if row["status"] != "Draft" or row["direction"] != "Outbound" or row["queued_at"]:
         raise ApiError("Only unsent outbound drafts can be sent.", 409)
     channel = row["channel"]
@@ -59,8 +58,14 @@ def claim_draft(conn, message_id, review):
     message = Message(row["id"], channel, recipient, row["subject"], row["body"])
     now = iso_datetime()
     conn.execute("UPDATE communications SET provider=?,queued_at=?,updated_at=?,agent_id=? WHERE id=?",
-                 (adapter.name, now, now, current_user()["id"], message_id))
+                 (adapter.name, now, now, actor_id, row["id"]))
     return message, adapter
+
+
+def claim_draft(conn, message_id, review):
+    row = communication(conn, message_id)
+    lead = get_visible_lead(conn, row["lead_id"])
+    return prepare_send(conn, row, lead, current_user()["id"], review)
 
 
 def set_status(conn, row, status, provider_id):
@@ -156,6 +161,11 @@ def receive(conn, event, provider, provider_id, channel):
     record_activity(conn, lead["id"], lead["agent_id"], "communication_received", f"Incoming {channel}", at=now)
     if body.upper() in {"STOP", "UNSUBSCRIBE"}:
         save_consent(conn, lead, channel, "OptedOut", provider, "Inbound opt-out", lead["agent_id"], now)
+    else:
+        from .nurturing import handle_customer_reply
+        handle_customer_reply(conn, lead["id"], at=now)
+        from .scheduling import maybe_handle_inbound_scheduling
+        maybe_handle_inbound_scheduling(conn, lead, body, provider_id, now=now)
     sync_lead_contact_clocks(conn, lead["id"])
 
 
@@ -185,6 +195,14 @@ def apply_event(conn, event):
     if channel and row["channel"] != channel:
         raise ApiError("Channel mismatch.", 409)
     set_status(conn, row, status, provider_id)
+    now = iso_datetime()
+    next_queue_status = "Sent" if status == "Delivered" else "Failed"
+    reason = "" if status == "Delivered" else "Provider webhook reported delivery failure"
+    conn.execute(
+        """UPDATE auto_message_queue SET status=?,reason=?,updated_at=?
+           WHERE communication_id=? AND status='NeedsReconciliation'""",
+        (next_queue_status, reason, now, row["id"]),
+    )
 
 
 def register_messaging(app):

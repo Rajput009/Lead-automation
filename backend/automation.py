@@ -1,4 +1,4 @@
-"""Phase 5.1: transactional, internal CRM actions. Never dispatch outbound traffic."""
+"""Phase 5.1–5.3: transactional CRM automation and guarded outbound message enqueueing."""
 import sqlite3
 from datetime import timedelta
 
@@ -46,6 +46,13 @@ def invalid(rule):
     elif kind == "set_dnc":
         if event != "opt_out":
             return "Contact blocking requires an opt-out event"
+    elif kind == "send_message":
+        if event in ("opt_out", "sla_breach"):
+            return "Cannot send automated messages on this event"
+        from .auto_messaging import validate_send_action
+        err = validate_send_action(action)
+        if err:
+            return err
     elif kind != "notify":
         return "Action disabled or unsupported"
     for key, limit in (("title", 200), ("body", 4000)):
@@ -56,7 +63,18 @@ def invalid(rule):
 
 def describe(conn, row):
     rule = serialize_automation_rule(row)
-    rule["blockedReason"] = invalid(rule)
+    blocked = invalid(rule)
+    if not blocked and rule["action"].get("action") == "send_message":
+        from .auto_messaging import check_template_for_rule, get_settings, _effective_mode
+        _, tpl_err = check_template_for_rule(conn, rule["action"])
+        if tpl_err:
+            blocked = tpl_err
+        else:
+            settings = get_settings(conn)
+            if _effective_mode(rule["action"], settings) == "automatic":
+                if settings["kill_switch"] or not current_app.config.get("AUTO_MESSAGING_ENABLED"):
+                    blocked = "Kill switch active or auto-messaging disabled"
+    rule["blockedReason"] = blocked
     rule["engineEnabled"] = current_app.config["AUTOMATION_ENABLED"]
     rule["executionEnabled"] = bool(rule["isActive"] and rule["engineEnabled"] and not rule["blockedReason"])
     last = conn.execute("""SELECT status,detail,created_at AS createdAt FROM automation_runs
@@ -94,21 +112,36 @@ def preview(conn, row, lead_id=None):
         return inspect_rule(conn, rule, lead_id)
     rows = conn.execute(LEADS + " WHERE l.id=?", (lead_id,)) if lead_id else conn.execute(LEADS)
     reasons, matched = {}, 0
+    is_send = rule["action"].get("action") == "send_message"
+    check_msg = None
+    if is_send:
+        from .auto_messaging import check_lead_message_eligibility
+        check_msg = check_lead_message_eligibility
     for lead in rows:
         reason = evaluate(rule, lead)
         if reason:
             reasons[reason] = reasons.get(reason, 0) + 1
-        else:
-            matched += 1
+            continue
+        if is_send:
+            res = check_msg(conn, rule, lead)
+            if not res["ok"]:
+                reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
+                continue
+            if res["outcome"] != "Queued" and res["reason"]:
+                reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
+        matched += 1
     return dict(matched=matched, skipped=sum(reasons.values()), reasons=reasons,
                 executionEnabled=rule["executionEnabled"], action=rule["action"].get("action"))
 
 
-def apply(conn, rule, lead):
+def apply(conn, rule, lead, *, event_ref=None):
     action = rule["action"]
     kind = action["action"]
     lid, owner, now = lead["id"], lead["agent_id"], iso_datetime()
     title = action.get("title", rule["name"])
+    if kind == "send_message":
+        from .auto_messaging import enqueue_for_rule
+        return enqueue_for_rule(conn, rule, lead, event_ref=event_ref)
     if kind == "create_task":
         due = iso_datetime(utc_now() + timedelta(hours=action.get("dueHours", 24)))
         conn.execute("""INSERT INTO tasks(id,lead_id,agent_id,title,type,priority,due_at,created_at,updated_at)
@@ -131,18 +164,21 @@ def apply(conn, rule, lead):
     else:
         raise ValueError()
     record_activity(conn, lid, owner, "automation", rule["name"] + " · " + kind, at=now)
+    return "Executed", kind
 
 
-def run(conn, event, lead_id):
+def run(conn, event, lead_id, *, event_ref=None):
     if not current_app.config["AUTOMATION_ENABLED"]:
         return
     lead = conn.execute(LEADS + " WHERE l.id=?", (lead_id,)).fetchone()
     rules = conn.execute("SELECT * FROM automation_rules WHERE is_active=1 AND trigger_type=?", (event,)).fetchall()
     for row in rules:
-        execute(conn, serialize_automation_rule(row), lead, make_id("run"))
+        execute(conn, serialize_automation_rule(row), lead, make_id("run"), event_ref=event_ref)
+    from .workflows import run_workflows_for_event
+    run_workflows_for_event(conn, event, lead_id)
 
 
-def execute(conn, rule, lead, run_id, breach=None):
+def execute(conn, rule, lead, run_id, breach=None, *, event_ref=None):
     conn.execute("SAVEPOINT rule_action")
     try:
         reason = evaluate(rule, lead)
@@ -152,9 +188,9 @@ def execute(conn, rule, lead, run_id, breach=None):
             if breach:
                 from .timers import escalate
                 escalate(conn, lead, breach)
+                status, detail = "Executed", breach["title"]
             else:
-                apply(conn, rule, lead)
-            status, detail = "Executed", breach["title"] if breach else rule["action"]["action"]
+                status, detail = apply(conn, rule, lead, event_ref=event_ref)
     except (ApiError, sqlite3.IntegrityError, ValueError, TypeError, KeyError) as error:
         conn.execute("ROLLBACK TO rule_action")
         status, detail = "Failed", type(error).__name__

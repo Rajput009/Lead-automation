@@ -543,6 +543,276 @@
     },
 
     /* ------------------------------------------------------------------
+       Phase 5.3 — Controlled automatic messaging
+       ------------------------------------------------------------------ */
+    getAutoMessagingSettings: function () {
+      return request('GET', '/automation/messaging/settings', null);
+    },
+
+    updateAutoMessagingSettings: function (payload) {
+      return request('PATCH', '/automation/messaging/settings', payload);
+    },
+
+    getMessageTemplates: function () {
+      return request('GET', '/automation/messaging/templates', null);
+    },
+
+    createMessageTemplate: function (payload) {
+      return request('POST', '/automation/messaging/templates', payload);
+    },
+
+    updateMessageTemplate: function (id, payload) {
+      return request('PATCH', '/automation/messaging/templates/' + encodeURIComponent(id), payload);
+    },
+
+    deleteMessageTemplate: function (id) {
+      return request('DELETE', '/automation/messaging/templates/' + encodeURIComponent(id), null);
+    },
+
+    getAutoMessageQueue: function (filters) {
+      return request('GET', '/automation/messaging/queue' + queryString(filters || {}), null);
+    },
+
+    processAutoMessageQueue: function () {
+      return request('POST', '/automation/messaging/queue/process', {});
+    },
+
+    approveAutoMessage: function (id, payload) {
+      return request('POST', '/automation/messaging/queue/' + encodeURIComponent(id) + '/approve', payload || {});
+    },
+
+    cancelAutoMessage: function (id) {
+      return request('POST', '/automation/messaging/queue/' + encodeURIComponent(id) + '/cancel', {});
+    },
+
+    reconcileAutoMessage: function (id, payload) {
+      return request('POST', '/automation/messaging/queue/' + encodeURIComponent(id) + '/reconcile', payload || {});
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 5.4 — Multi-step lead nurturing
+       ------------------------------------------------------------------ */
+    getNurtureSequences: function () {
+      return request('GET', '/nurture/sequences', null);
+    },
+
+    createNurtureSequence: function (payload) {
+      return request('POST', '/nurture/sequences', payload);
+    },
+
+    updateNurtureSequence: function (id, payload) {
+      return request('PATCH', '/nurture/sequences/' + encodeURIComponent(id), payload);
+    },
+
+    deleteNurtureSequence: function (id) {
+      return request('DELETE', '/nurture/sequences/' + encodeURIComponent(id), null);
+    },
+
+    enrollLeadInSequence: function (sequenceId, leadId) {
+      return request('POST', '/nurture/sequences/' + encodeURIComponent(sequenceId) + '/enroll', { leadId: leadId });
+    },
+
+    getNurtureEnrollments: function (filters) {
+      return request('GET', '/nurture/enrollments' + queryString(filters || {}), null);
+    },
+
+    getNurtureEnrollment: function (id) {
+      return request('GET', '/nurture/enrollments/' + encodeURIComponent(id), null);
+    },
+
+    pauseNurtureEnrollment: function (id) {
+      return request('POST', '/nurture/enrollments/' + encodeURIComponent(id) + '/pause', {});
+    },
+
+    resumeNurtureEnrollment: function (id) {
+      return request('POST', '/nurture/enrollments/' + encodeURIComponent(id) + '/resume', {});
+    },
+
+    exitNurtureEnrollment: function (id, reason) {
+      return request('POST', '/nurture/enrollments/' + encodeURIComponent(id) + '/exit', reason ? { reason: reason } : {});
+    },
+
+    processNurture: function () {
+      return request('POST', '/nurture/process', {});
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 5.5 — AI-assisted visual workflow builder
+       ------------------------------------------------------------------ */
+    getWorkflows: function () {
+      return request('GET', '/workflows', null);
+    },
+
+    createWorkflow: function (payload) {
+      return request('POST', '/workflows', payload);
+    },
+
+    updateWorkflow: function (id, payload) {
+      return request('PATCH', '/workflows/' + encodeURIComponent(id), payload);
+    },
+
+    deleteWorkflow: function (id) {
+      return request('DELETE', '/workflows/' + encodeURIComponent(id), null);
+    },
+
+    duplicateWorkflow: function (id) {
+      return request('POST', '/workflows/' + encodeURIComponent(id) + '/duplicate', {});
+    },
+
+    confirmAiWorkflow: function (id) {
+      return request('POST', '/workflows/' + encodeURIComponent(id) + '/confirm-ai', {});
+    },
+
+    getWorkflowVersions: function (id) {
+      return request('GET', '/workflows/' + encodeURIComponent(id) + '/versions', null);
+    },
+
+    restoreWorkflowVersion: function (id, version) {
+      return request('POST', '/workflows/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(version) + '/restore', {});
+    },
+
+    dryRunWorkflow: function (id, leadId) {
+      return request('POST', '/workflows/' + encodeURIComponent(id) + '/dry-run', leadId ? { leadId: leadId } : {});
+    },
+
+    executeWorkflow: function (id, leadId) {
+      return request('POST', '/workflows/' + encodeURIComponent(id) + '/execute', leadId ? { leadId: leadId } : {});
+    },
+
+    getWorkflowRuns: function (id) {
+      return request('GET', id ? '/workflows/' + encodeURIComponent(id) + '/runs' : '/workflow-runs', null);
+    },
+
+    aiDraftWorkflow: function (prompt) {
+      return request('POST', '/workflows/ai-draft', { prompt: prompt });
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 5.6 — Autonomous appointment scheduling
+       ------------------------------------------------------------------ */
+    parseAppointmentRequest: function (leadId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/scheduling/parse', payload);
+    },
+
+    getSchedulingRequests: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/scheduling/requests', null);
+    },
+
+    createSchedulingRequest: function (leadId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/scheduling/requests', payload);
+    },
+
+    confirmSchedulingSlot: function (leadId, reqId, payload) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/scheduling/requests/' + encodeURIComponent(reqId) + '/confirm', payload);
+    },
+
+    cancelSchedulingRequest: function (leadId, reqId) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/scheduling/requests/' + encodeURIComponent(reqId) + '/cancel', {});
+    },
+
+    getAvailableSlots: function (leadId, filters) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/scheduling/slots' + queryString(filters || {}), null);
+    },
+
+    markAppointmentNoShow: function (leadId, visitId, note) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/appointments/' + encodeURIComponent(visitId) + '/no-show', note ? { note: note } : {});
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 5.7 — Automatic lead qualification & explainable routing
+       ------------------------------------------------------------------ */
+    getRoutingPolicy: function () {
+      return request('GET', '/routing/policy', null);
+    },
+
+    updateRoutingPolicy: function (payload) {
+      return request('PATCH', '/routing/policy', payload);
+    },
+
+    getRoutingProfiles: function () {
+      return request('GET', '/routing/profiles', null);
+    },
+
+    updateRoutingProfile: function (agentId, payload) {
+      return request('PATCH', '/routing/profiles/' + encodeURIComponent(agentId), payload);
+    },
+
+    evaluateLeadRouting: function (payload) {
+      return request('POST', '/routing/evaluate', payload);
+    },
+
+    assignLeadByRouting: function (leadId, force) {
+      return request('POST', '/routing/leads/' + encodeURIComponent(leadId) + '/assign', force ? { force: true } : {});
+    },
+
+    intakeLeadWithRouting: function (payload) {
+      return request('POST', '/routing/intake', payload);
+    },
+
+    getRoutingDecisions: function (filters) {
+      return request('GET', '/routing/decisions' + queryString(filters || {}), null);
+    },
+
+    getRoutingReviewQueue: function (status) {
+      return request('GET', '/routing/review-queue' + queryString(status ? { status: status } : {}), null);
+    },
+
+    resolveRoutingReview: function (itemId, agentId) {
+      return request('POST', '/routing/review-queue/' + encodeURIComponent(itemId) + '/resolve', { agentId: agentId });
+    },
+
+    markAgentUnavailable: function (agentId, reason) {
+      return request('POST', '/routing/agents/' + encodeURIComponent(agentId) + '/unavailable', reason ? { reason: reason } : {});
+    },
+
+    /* ------------------------------------------------------------------
+       Phase 5.8 — Automation monitoring & recovery
+       ------------------------------------------------------------------ */
+    getMonitoringSummary: function () {
+      return request('GET', '/automation/monitoring/summary', null);
+    },
+
+    getMonitoringActions: function (filters) {
+      return request('GET', '/automation/monitoring/actions' + queryString(filters || {}), null);
+    },
+
+    updateMonitoringControls: function (payload) {
+      return request('PATCH', '/automation/monitoring/controls', payload);
+    },
+
+    getMonitoringRetries: function (status) {
+      return request('GET', '/automation/monitoring/retries' + queryString(status ? { status: status } : {}), null);
+    },
+
+    retryMonitoringItem: function (itemId, confirmedNotDelivered) {
+      return request('POST', '/automation/monitoring/retries/' + encodeURIComponent(itemId) + '/retry', { confirmedNotDelivered: !!confirmedNotDelivered });
+    },
+
+    resolveMonitoringRetry: function (itemId, resolution) {
+      return request('POST', '/automation/monitoring/retries/' + encodeURIComponent(itemId) + '/resolve', { resolution: resolution });
+    },
+
+    getMonitoringAlerts: function (openOnly) {
+      return request('GET', '/automation/monitoring/alerts' + queryString(openOnly ? { openOnly: '1' } : {}), null);
+    },
+
+    ackMonitoringAlert: function (alertId) {
+      return request('POST', '/automation/monitoring/alerts/' + encodeURIComponent(alertId) + '/ack', {});
+    },
+
+    detectStuckAutomation: function () {
+      return request('POST', '/automation/monitoring/detect-stuck', {});
+    },
+
+    getMonitoringTraces: function (filters) {
+      return request('GET', '/automation/monitoring/traces' + queryString(filters || {}), null);
+    },
+
+    getMonitoringAiSpend: function (date) {
+      return request('GET', '/automation/monitoring/ai-spend' + queryString(date ? { date: date } : {}), null);
+    },
+
+    /* ------------------------------------------------------------------
        Phase 1 — SLA policies
        ------------------------------------------------------------------ */
     getSLAPolicies: function () {

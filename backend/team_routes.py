@@ -113,6 +113,12 @@ def register_team_routes(app: Flask) -> None:
                 conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), user_id))
             if not active:
                 conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+                if bool(existing["active"]) and existing["role"] == "agent":
+                    from .routing import handle_agent_unavailable
+                    handle_agent_unavailable(
+                        conn, user_id, actor_id=current_user()["id"],
+                        reason="Agent deactivated", force_deactivated=True,
+                    )
             conn.commit()
         except ApiError:
             conn.rollback()

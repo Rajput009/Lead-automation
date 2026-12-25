@@ -89,11 +89,20 @@ def inspect_rule(conn, rule, lead_id=None, *, commit=False):
             if conn.execute("SELECT 1 FROM automation_runs WHERE id=?", (run_id,)).fetchone():
                 reasons["Already processed"] += 1
                 continue
+            if not commit and rule["action"].get("action") == "send_message":
+                from .auto_messaging import check_lead_message_eligibility
+                res = check_lead_message_eligibility(conn, rule, lead, now=now)
+                if not res["ok"]:
+                    reasons[res["reason"]] += 1
+                    continue
+                if res["outcome"] != "Queued" and res["reason"]:
+                    reasons[res["reason"]] += 1
             matched += 1
             if commit:
                 if sla:
                     event["admin"] = policy["escalate_to_admin"]
-                if execute(conn, rule, lead, run_id, event if sla else None) == "Failed":
+                if execute(conn, rule, lead, run_id, event if sla else None,
+                           event_ref=event["ref"] + "|" + event["at"]) == "Failed":
                     failed += 1
     return dict(matched=matched, skipped=sum(reasons.values()), reasons=dict(reasons), failed=failed,
                 executionEnabled=rule.get("executionEnabled", False), action=rule["action"].get("action"))
@@ -139,6 +148,18 @@ def worker(app):
                 sweep()
             except Exception:
                 app.logger.exception("Automation timer check failed")
+            if app.config.get("AUTO_MESSAGING_ENABLED"):
+                try:
+                    from .auto_messaging import process_queue
+                    process_queue()
+                except Exception:
+                    app.logger.exception("Auto-messaging queue check failed")
+            if app.config.get("AUTOMATION_ENABLED"):
+                try:
+                    from .nurturing import process_nurture
+                    process_nurture()
+                except Exception:
+                    app.logger.exception("Nurture sequence check failed")
         time.sleep(60)
 
 

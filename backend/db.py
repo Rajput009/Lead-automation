@@ -526,7 +526,7 @@ CREATE TABLE IF NOT EXISTS automation_rules (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
--- Audit log for future rule executions (Phase 5); no automatic sending exists yet.
+-- Audit log for rule executions (Phase 5).
 CREATE TABLE IF NOT EXISTS automation_runs (
     id TEXT PRIMARY KEY,
     rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
@@ -534,6 +534,54 @@ CREATE TABLE IF NOT EXISTS automation_runs (
     status TEXT NOT NULL CHECK(status IN ('Queued','Executed','Skipped','Failed')),
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
+);
+-- Phase 5.3: approved outbound message templates for controlled automated messaging.
+CREATE TABLE IF NOT EXISTS message_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email')),
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    is_approved INTEGER NOT NULL DEFAULT 0 CHECK(is_approved IN (0,1)),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- Phase 5.3: singleton operational guardrails (kill switch ON, approval mode by default).
+CREATE TABLE IF NOT EXISTS auto_message_settings (
+    id TEXT PRIMARY KEY CHECK(id='default'),
+    kill_switch INTEGER NOT NULL DEFAULT 1 CHECK(kill_switch IN (0,1)),
+    mode TEXT NOT NULL DEFAULT 'approval' CHECK(mode IN ('approval','automatic')),
+    quiet_start_hour INTEGER NOT NULL DEFAULT 21 CHECK(quiet_start_hour BETWEEN 0 AND 23),
+    quiet_end_hour INTEGER NOT NULL DEFAULT 8 CHECK(quiet_end_hour BETWEEN 0 AND 23),
+    timezone TEXT NOT NULL DEFAULT 'Asia/Karachi',
+    daily_limit INTEGER NOT NULL DEFAULT 50 CHECK(daily_limit BETWEEN 0 AND 10000),
+    per_lead_daily_limit INTEGER NOT NULL DEFAULT 2 CHECK(per_lead_daily_limit BETWEEN 0 AND 100),
+    updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    updated_at TEXT NOT NULL
+);
+-- Phase 5.3: durable, idempotent outbound automation queue with reconciliation state.
+CREATE TABLE IF NOT EXISTS auto_message_queue (
+    id TEXT PRIMARY KEY,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    template_id TEXT REFERENCES message_templates(id) ON DELETE SET NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email')),
+    mode TEXT NOT NULL CHECK(mode IN ('approval','automatic')),
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    communication_id TEXT REFERENCES communications(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK(status IN ('PendingApproval','Queued','Deferred','Processing','Sent','Cancelled','NeedsReconciliation','Failed')),
+    reason TEXT NOT NULL DEFAULT '',
+    scheduled_at TEXT NOT NULL,
+    claimed_by TEXT,
+    claimed_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_action_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 -- First-response / overdue thresholds used for SLA badges and escalation.
 CREATE TABLE IF NOT EXISTS sla_policies (
@@ -565,6 +613,310 @@ CREATE INDEX IF NOT EXISTS idx_tasks_agent_due ON tasks(agent_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_lead ON tasks(lead_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_lead_tags_tag ON lead_tags(tag_id);
 CREATE INDEX IF NOT EXISTS idx_automation_runs_lead ON automation_runs(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auto_queue_status_sched ON auto_message_queue(status, scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_auto_queue_lead ON auto_message_queue(lead_id, created_at DESC);
+
+-- Phase 5.4: multi-step lead nurturing sequences, steps, durable enrollments & step runs.
+CREATE TABLE IF NOT EXISTS nurture_sequences (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT REFERENCES campaigns(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'Paused' CHECK(status IN ('Active','Paused','Archived')),
+    stop_on_reply INTEGER NOT NULL DEFAULT 1 CHECK(stop_on_reply IN (0,1)),
+    max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 0 AND 10),
+    retry_delay_minutes INTEGER NOT NULL DEFAULT 30 CHECK(retry_delay_minutes BETWEEN 1 AND 1440),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nurture_steps (
+    id TEXT PRIMARY KEY,
+    sequence_id TEXT NOT NULL REFERENCES nurture_sequences(id) ON DELETE CASCADE,
+    step_order INTEGER NOT NULL,
+    delay_hours INTEGER NOT NULL DEFAULT 0 CHECK(delay_hours BETWEEN 0 AND 8760),
+    action_type TEXT NOT NULL CHECK(action_type IN (
+        'send_message','check_response','create_followup',
+        'recommend_properties','create_task','escalate','notify','move_to_nurture'
+    )),
+    channel TEXT NOT NULL DEFAULT '' CHECK(channel IN ('','WhatsApp','SMS','Email','Call')),
+    template_id TEXT REFERENCES message_templates(id) ON DELETE SET NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    branch_condition TEXT NOT NULL DEFAULT '' CHECK(branch_condition IN ('','interested','not_interested','pending')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(sequence_id, step_order)
+);
+CREATE TABLE IF NOT EXISTS nurture_enrollments (
+    id TEXT PRIMARY KEY,
+    sequence_id TEXT NOT NULL REFERENCES nurture_sequences(id) ON DELETE CASCADE,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK(status IN ('Active','Paused','Completed','Exited','Cancelled')),
+    exit_reason TEXT NOT NULL DEFAULT '',
+    current_step_order INTEGER NOT NULL DEFAULT 0,
+    next_step_order INTEGER,
+    next_due_at TEXT,
+    last_step_at TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    enrolled_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nurture_active_lead
+    ON nurture_enrollments(lead_id) WHERE status IN ('Active','Paused');
+CREATE INDEX IF NOT EXISTS idx_nurture_due
+    ON nurture_enrollments(status, next_due_at);
+CREATE TABLE IF NOT EXISTS nurture_step_runs (
+    id TEXT PRIMARY KEY,
+    enrollment_id TEXT NOT NULL REFERENCES nurture_enrollments(id) ON DELETE CASCADE,
+    sequence_id TEXT REFERENCES nurture_sequences(id) ON DELETE SET NULL,
+    step_id TEXT REFERENCES nurture_steps(id) ON DELETE SET NULL,
+    step_order INTEGER NOT NULL,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('Executed','Skipped','Failed','Retrying')),
+    attempt INTEGER NOT NULL DEFAULT 1,
+    detail TEXT NOT NULL DEFAULT '',
+    executed_at TEXT NOT NULL,
+    UNIQUE(enrollment_id, step_order, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nurture_step_done
+    ON nurture_step_runs(enrollment_id, step_order) WHERE status IN ('Executed','Skipped');
+
+-- Phase 5.5: visual AI-assisted workflow builder, version history & execution audit.
+CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    trigger_type TEXT NOT NULL,
+    condition_json TEXT NOT NULL DEFAULT '{}',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    branches_json TEXT NOT NULL DEFAULT '[]',
+    delay_hours INTEGER NOT NULL DEFAULT 0 CHECK(delay_hours BETWEEN 0 AND 8760),
+    max_executions INTEGER NOT NULL DEFAULT 5 CHECK(max_executions BETWEEN 1 AND 100),
+    version INTEGER NOT NULL DEFAULT 1,
+    is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0,1)),
+    ai_generated INTEGER NOT NULL DEFAULT 0 CHECK(ai_generated IN (0,1)),
+    ai_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(ai_confirmed IN (0,1)),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_versions (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(workflow_id, version)
+);
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    workflow_version INTEGER NOT NULL,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    trigger_event TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('Executed','Skipped','Failed','Blocked')),
+    detail TEXT NOT NULL DEFAULT '',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    depth INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf ON workflow_runs(workflow_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_lead ON workflow_runs(lead_id, created_at DESC);
+
+-- Phase 5.6: autonomous appointment scheduling, reminders & calendar provider sync.
+CREATE TABLE IF NOT EXISTS scheduling_requests (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    property_id TEXT REFERENCES properties(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK(status IN ('PendingClarification','SlotsOffered','Confirmed','Cancelled','Expired','NoShow')),
+    source_message_id TEXT NOT NULL DEFAULT '',
+    requested_text TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Karachi',
+    duration_minutes INTEGER NOT NULL DEFAULT 60 CHECK(duration_minutes BETWEEN 15 AND 480),
+    clarification_prompt TEXT NOT NULL DEFAULT '',
+    offered_slots_json TEXT NOT NULL DEFAULT '[]',
+    selected_slot_id TEXT NOT NULL DEFAULT '',
+    appointment_id TEXT REFERENCES appointments(id) ON DELETE SET NULL,
+    idempotency_key TEXT UNIQUE,
+    confirmation_received_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sched_req_lead ON scheduling_requests(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sched_req_status ON scheduling_requests(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS appointment_reminders (
+    id TEXT PRIMARY KEY,
+    appointment_id TEXT NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    offset_minutes INTEGER NOT NULL CHECK(offset_minutes > 0),
+    remind_at TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'WhatsApp' CHECK(channel IN ('WhatsApp','SMS','Email','Note')),
+    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Sent','Cancelled','Failed')),
+    communication_id TEXT REFERENCES communications(id) ON DELETE SET NULL,
+    sent_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(appointment_id, offset_minutes)
+);
+CREATE INDEX IF NOT EXISTS idx_appt_reminders_due ON appointment_reminders(status, remind_at);
+
+CREATE TABLE IF NOT EXISTS calendar_sync_events (
+    id TEXT PRIMARY KEY,
+    appointment_id TEXT NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL DEFAULT 'none',
+    action TEXT NOT NULL CHECK(action IN ('create','update','cancel')),
+    external_event_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('Synced','Skipped','Failed')),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_sync_appt ON calendar_sync_events(appointment_id, created_at DESC);
+
+-- Phase 5.7: automatic lead qualification, explainable routing & review queue.
+CREATE TABLE IF NOT EXISTS routing_policies (
+    id TEXT PRIMARY KEY,
+    auto_assign_enabled INTEGER NOT NULL DEFAULT 1 CHECK(auto_assign_enabled IN (0,1)),
+    high_value_threshold INTEGER NOT NULL DEFAULT 20000000 CHECK(high_value_threshold >= 0),
+    active_conversation_window_hours INTEGER NOT NULL DEFAULT 24 CHECK(active_conversation_window_hours BETWEEN 1 AND 720),
+    require_language_match INTEGER NOT NULL DEFAULT 0 CHECK(require_language_match IN (0,1)),
+    require_location_match INTEGER NOT NULL DEFAULT 0 CHECK(require_location_match IN (0,1)),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_routing_profiles (
+    agent_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    is_available INTEGER NOT NULL DEFAULT 1 CHECK(is_available IN (0,1)),
+    is_senior INTEGER NOT NULL DEFAULT 0 CHECK(is_senior IN (0,1)),
+    max_active_leads INTEGER NOT NULL DEFAULT 25 CHECK(max_active_leads BETWEEN 0 AND 1000),
+    languages_json TEXT NOT NULL DEFAULT '["English","Urdu"]',
+    locations_json TEXT NOT NULL DEFAULT '[]',
+    min_budget INTEGER NOT NULL DEFAULT 0 CHECK(min_budget >= 0),
+    max_budget INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routing_decisions (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
+    assigned_agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    previous_agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    qualification_tier TEXT NOT NULL CHECK(qualification_tier IN ('Premium','Qualified','Warm','Low')),
+    qualification_score INTEGER NOT NULL DEFAULT 0,
+    qualification_reasons_json TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL CHECK(decision IN ('Assigned','Reassigned','ReviewQueue','DuplicateBlocked','ConversationProtected')),
+    explanation TEXT NOT NULL DEFAULT '',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routing_decisions_lead ON routing_decisions(lead_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_routing_decisions_status ON routing_decisions(decision, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS routing_review_queue (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL DEFAULT '',
+    qualification_tier TEXT NOT NULL DEFAULT 'Warm',
+    status TEXT NOT NULL DEFAULT 'Open' CHECK(status IN ('Open','Resolved','Dismissed')),
+    resolved_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routing_review_status ON routing_review_queue(status, created_at DESC);
+
+-- Phase 5.8: central automation monitoring, traces, provider health, AI spend & recovery.
+CREATE TABLE IF NOT EXISTS automation_controls (
+    id TEXT PRIMARY KEY,
+    global_pause INTEGER NOT NULL DEFAULT 0 CHECK(global_pause IN (0,1)),
+    auto_messaging_paused INTEGER NOT NULL DEFAULT 0 CHECK(auto_messaging_paused IN (0,1)),
+    nurturing_paused INTEGER NOT NULL DEFAULT 0 CHECK(nurturing_paused IN (0,1)),
+    workflows_paused INTEGER NOT NULL DEFAULT 0 CHECK(workflows_paused IN (0,1)),
+    scheduling_reminders_paused INTEGER NOT NULL DEFAULT 0 CHECK(scheduling_reminders_paused IN (0,1)),
+    routing_paused INTEGER NOT NULL DEFAULT 0 CHECK(routing_paused IN (0,1)),
+    daily_ai_budget_usd REAL NOT NULL DEFAULT 25.0 CHECK(daily_ai_budget_usd >= 0),
+    stuck_threshold_minutes INTEGER NOT NULL DEFAULT 15 CHECK(stuck_threshold_minutes BETWEEN 1 AND 1440),
+    updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS automation_traces (
+    id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    subsystem TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    lead_id TEXT REFERENCES leads(id) ON DELETE SET NULL,
+    stage TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('Pending','Running','Completed','Failed','Blocked','NeedsReconciliation','Skipped')),
+    error_code TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auto_traces_trace ON automation_traces(trace_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_auto_traces_sub ON automation_traces(subsystem, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS provider_health (
+    provider TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK(status IN ('Healthy','Degraded','RateLimited','AuthError','Down')),
+    error_count INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_success_at TEXT,
+    last_failure_at TEXT,
+    cooldown_until TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage_ledger (
+    id TEXT PRIMARY KEY,
+    subsystem TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens >= 0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens >= 0),
+    cost_usd REAL NOT NULL DEFAULT 0 CHECK(cost_usd >= 0),
+    lead_id TEXT REFERENCES leads(id) ON DELETE SET NULL,
+    trace_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage_ledger(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS retry_queue (
+    id TEXT PRIMARY KEY,
+    subsystem TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    lead_id TEXT REFERENCES leads(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK(status IN ('Pending','Running','Completed','NeedsReview','Halted','Cancelled')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    next_retry_at TEXT NOT NULL,
+    ambiguous INTEGER NOT NULL DEFAULT 0 CHECK(ambiguous IN (0,1)),
+    error_code TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_retry_queue_due ON retry_queue(status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS automation_alerts (
+    id TEXT PRIMARY KEY,
+    severity TEXT NOT NULL CHECK(severity IN ('Info','Warning','Critical')),
+    kind TEXT NOT NULL,
+    subsystem TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    acknowledged_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    acknowledged_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auto_alerts_open ON automation_alerts(acknowledged_at, created_at DESC);
 
 -- Financial-history protection: a lead with an installment plan cannot be
 -- deleted even if a route forgets to check (the API also returns a clear 409).
@@ -612,7 +964,7 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
 
 
 # Bump when adding migrations in initialize_database(); stored in schema_migrations.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 17
 
 
 def initialize_database(app: Flask) -> None:
@@ -695,6 +1047,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         ensure_column(conn, "communications", "provider", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "communications", "provider_message_id", "TEXT NOT NULL DEFAULT ''")
         ensure_column(conn, "communications", "queued_at", "TEXT")
+        # Phase 5.6 additive columns on appointments (preserve existing rows/status CHECK).
+        ensure_column(conn, "appointments", "timezone", "TEXT NOT NULL DEFAULT 'Asia/Karachi'")
+        ensure_column(conn, "appointments", "source", "TEXT NOT NULL DEFAULT 'manual'")
+        ensure_column(conn, "appointments", "external_event_id", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "appointments", "calendar_status", "TEXT NOT NULL DEFAULT 'Skipped'")
+        ensure_column(conn, "appointments", "no_show_at", "TEXT")
         conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_communications_provider_id
                         ON communications(provider, provider_message_id) WHERE provider_message_id <> ''""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_property_date ON payments(property_id, date DESC)")
@@ -706,9 +1064,80 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         v2_first_apply = (
             conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 2").fetchone() is None
         )
+        v12_first_apply = (
+            conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 12").fetchone() is None
+        )
+        v13_first_apply = (
+            conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 13").fetchone() is None
+        )
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (?,?)", (SCHEMA_VERSION, iso_datetime()))
         # Phase 1 seed data: configurable pipeline, default SLA, starter (disabled) automation rules, starter tags.
         _now = iso_datetime()
+        if v13_first_apply and conn.execute("SELECT COUNT(*) FROM nurture_sequences").fetchone()[0] == 0:
+            _seq_id = make_id("seq")
+            conn.execute(
+                """INSERT INTO nurture_sequences
+                   (id,name,description,campaign_id,status,stop_on_reply,max_retries,retry_delay_minutes,created_by,created_at,updated_at)
+                   VALUES (?,?,?,NULL,'Paused',1,2,30,NULL,?,?)""",
+                (_seq_id, "14-day lead nurture",
+                 "Standard 14-day sequence: welcome, response check, follow-up, property recommendations, callback proposal, escalation and long-term nurturing.",
+                 _now, _now),
+            )
+            _default_steps = [
+                (1, 0, "send_message", "", "Welcome message", "Initial welcome using the lead's preferred channel and an approved template.", "", {"mode": "approval"}),
+                (2, 24, "check_response", "", "Check for response", "Pause outreach if the customer has replied since enrollment.", "", {}),
+                (3, 48, "create_followup", "", "Follow-up reminder", "Schedule an internal follow-up reminder with the assigned agent.", "", {"dueHours": 24}),
+                (4, 72, "recommend_properties", "", "Recommend relevant properties", "Match available inventory and save a shortlist for agent review.", "", {"limit": 3}),
+                (5, 120, "create_followup", "Call", "Propose a callback", "Schedule a callback proposal reminder for the assigned agent.", "pending", {"dueHours": 24}),
+                (6, 168, "escalate", "", "Escalate to an agent", "Create a high-priority escalation task and notify the assigned agent.", "pending", {"dueHours": 12}),
+                (7, 336, "move_to_nurture", "", "Move to long-term nurturing", "Record long-term nurturing transition and complete the 14-day sequence.", "", {}),
+            ]
+            for _order, _delay, _atype, _chan, _title, _body, _branch, _cfg in _default_steps:
+                conn.execute(
+                    """INSERT INTO nurture_steps
+                       (id,sequence_id,step_order,delay_hours,action_type,channel,template_id,title,body,config_json,branch_condition,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,NULL,?,?,?,?,?,?)""",
+                    (make_id("step"), _seq_id, _order, _delay, _atype, _chan, _title, _body, json.dumps(_cfg), _branch, _now, _now),
+                )
+        if v12_first_apply:
+            conn.execute(
+                """INSERT OR IGNORE INTO auto_message_settings
+                   (id,kill_switch,mode,quiet_start_hour,quiet_end_hour,timezone,daily_limit,per_lead_daily_limit,updated_by,updated_at)
+                   VALUES ('default',1,'approval',21,8,'Asia/Karachi',50,2,NULL,?)""",
+                (_now,),
+            )
+        conn.execute(
+            """INSERT OR IGNORE INTO routing_policies
+               (id,auto_assign_enabled,high_value_threshold,active_conversation_window_hours,
+                require_language_match,require_location_match,updated_at)
+               VALUES ('default',1,20000000,24,0,0,?)""",
+            (_now,),
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO automation_controls
+               (id,global_pause,auto_messaging_paused,nurturing_paused,workflows_paused,
+                scheduling_reminders_paused,routing_paused,daily_ai_budget_usd,stuck_threshold_minutes,
+                updated_by,updated_at)
+               VALUES ('default',0,0,0,0,0,0,25.0,15,NULL,?)""",
+            (_now,),
+        )
+        if v12_first_apply:
+            if conn.execute("SELECT COUNT(*) FROM message_templates").fetchone()[0] == 0:
+                _starter_templates = [
+                    ("Welcome WhatsApp", "WhatsApp", "",
+                     "Assalam-o-Alaikum {{name}}, thank you for your inquiry regarding {{property_type}} in {{location}}. I am {{agent_name}} from EstateIQ and will be happy to help you."),
+                    ("Welcome SMS", "SMS", "",
+                     "Hi {{name}}, thanks for your inquiry about {{location}}. {{agent_name}} from EstateIQ will follow up shortly."),
+                    ("Welcome Email", "Email", "Thank you for your inquiry — {{location}}",
+                     "Hello {{name}},\n\nThank you for contacting EstateIQ about {{property_type}} options in {{location}}. Your advisor {{agent_name}} will reach out soon with matching listings.\n\nBest regards,\nEstateIQ"),
+                ]
+                for _tname, _tchan, _tsubj, _tbody in _starter_templates:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO message_templates
+                           (id,name,channel,subject,body,is_approved,created_by,created_at,updated_at)
+                           VALUES (?,?,?,?,?,0,NULL,?,?)""",
+                        (make_id("tpl"), _tname, _tchan, _tsubj, _tbody, _now, _now),
+                    )
         if v2_first_apply and conn.execute("SELECT COUNT(*) FROM pipeline_stages").fetchone()[0] == 0:
             for _name, _pos, _color, _won, _lost in DEFAULT_PIPELINE_STAGES:
                 conn.execute(

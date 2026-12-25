@@ -4,7 +4,7 @@
   var EQ = window.EQ, U = EQ.utils, host = EQ.app.content(), user = EQ.app.user();
   var tasks = [], leads = [], users = [], filter = U.param('view') || 'open', query = '', page = 1;
   var pageSize = 10, priorityFilter = '', typeFilter = '';
-  var validFilters = ['all', 'open', 'overdue', 'completed'];
+  var validFilters = ['all', 'open', 'today', 'overdue', 'completed'];
   if (validFilters.indexOf(filter) < 0) filter = 'open';
   var TASK_TYPES = (EQ.crm && EQ.crm.options && EQ.crm.options.taskTypes) || ['Call', 'WhatsApp', 'SMS', 'Email', 'Meeting', 'Site Visit', 'Document', 'Escalation', 'General'];
 
@@ -19,6 +19,7 @@
       if (!map[t.leadId]) return false;
       if (user.role !== 'admin' && t.agentId !== user.id) return false;
       if (filter === 'open' && !isOpen(t)) return false;
+      if (filter === 'today' && (!isOpen(t) || !U.isToday(t.dueAt))) return false;
       if (filter === 'overdue' && !isOverdue(t)) return false;
       if (filter === 'completed' && t.status !== 'Completed') return false;
       if (priorityFilter && t.priority !== priorityFilter) return false;
@@ -50,7 +51,7 @@
     return '<tr>' +
       '<td class="nowrap"><div class="due-cell"><strong>' + U.esc(U.dayLabel(t.dueAt)) + '</strong><small>' + U.esc(U.formatTime(t.dueAt)) + '</small></div>' +
       (overdue ? '<span class="pill pill-red mt-1">Overdue</span>' : '') + '</td>' +
-      '<td><div class="followup-table-type"><span class="followup-type-icon">' + EQ.icon('list-check') + '</span><span><strong>' + U.esc(t.title) + '</strong>' + priorityPill(t.priority) + '<small>' + U.esc(t.type) + (t.notes ? ' · ' + U.esc(t.notes) : '') + '</small></span></div></td>' +
+      '<td><div class="followup-table-type"><span class="followup-type-icon">' + EQ.icon('list-check') + '</span><span><strong>' + U.esc(t.title) + '</strong>' + (t.priority === 'Normal' ? '' : priorityPill(t.priority)) + '<small>' + U.esc(t.type) + (t.notes ? ' · ' + U.esc(t.notes) : '') + '</small></span></div></td>' +
       '<td><a class="lead-name lead-name-compact lead-cell-link" href="lead-detail.html?id=' + encodeURIComponent(l.id) + '">' + U.avatar(l.name, l.id, 'sm') + '<span class="lead-name-copy"><strong>' + U.esc(l.name) + '</strong><small>' + U.esc(l.phone || l.email || 'No contact details') + '</small></span></a></td>' +
       '<td><span class="owner-cell">' + U.avatar(findUser(t.agentId), t.agentId, 'sm') + '<span>' + U.esc(findUser(t.agentId).split(' ')[0]) + '</span></span></td>' +
       '<td>' + (done ? '<span class="pill pill-green">Completed</span>' : cancelled ? '<span class="pill pill-gray">Cancelled</span>' : '<span class="pill pill-blue">' + U.esc(t.status) + '</span>') + '</td>' +
@@ -73,16 +74,11 @@
     var overdue = visible.filter(isOverdue).length;
     var dueToday = visible.filter(function (t) { return isOpen(t) && U.isToday(t.dueAt); }).length;
     var completed = visible.filter(function (t) { return t.status === 'Completed'; }).length;
-    EQ.app.setHeading('Task center', 'General to-dos for your leads — separate from follow-up reminders.', 'CRM');
+    EQ.app.setHeading('Tasks', '');
     EQ.app.setActions('<button class="btn btn-primary" type="button" data-open-create>' + EQ.icon('plus-lg') + 'Add task</button>');
-    var tabNames = { all: 'All', open: 'Open', overdue: 'Overdue', completed: 'Completed' };
-    var tabCounts = { all: visible.length, open: open, overdue: overdue, completed: completed };
-    host.innerHTML = '<div class="metric-grid followup-stat-grid">' +
-      '<button class="metric-card clickable-metric" data-filter="open" type="button"><div class="metric-card-top"><span class="metric-label">Open</span><span class="metric-icon blue">' + EQ.icon('list-check') + '</span></div><div class="metric-value">' + open + '</div><div class="metric-foot"><span>Waiting on your team</span></div></button>' +
-      '<button class="metric-card clickable-metric" data-filter="overdue" type="button"><div class="metric-card-top"><span class="metric-label">Overdue</span><span class="metric-icon pink">' + EQ.icon('exclamation-triangle-fill') + '</span></div><div class="metric-value">' + overdue + '</div><div class="metric-foot"><span>Past the due date</span></div></button>' +
-      '<button class="metric-card clickable-metric" data-filter="open" type="button"><div class="metric-card-top"><span class="metric-label">Due today</span><span class="metric-icon purple">' + EQ.icon('calendar-event-fill') + '</span></div><div class="metric-value">' + dueToday + '</div><div class="metric-foot"><span>On today’s list</span></div></button>' +
-      '<button class="metric-card clickable-metric" data-filter="completed" type="button"><div class="metric-card-top"><span class="metric-label">Completed</span><span class="metric-icon teal">' + EQ.icon('check-circle-fill') + '</span></div><div class="metric-value">' + completed + '</div><div class="metric-foot"><span>Finished tasks</span></div></button>' +
-      '</div><section class="card-panel table-card"><div class="table-head"><div class="section-heading"><div><h2 class="section-title">Your tasks</h2><p class="section-subtitle">' + rows.length + ' matching · Every task links back to its lead.</p></div></div><div class="followup-toolbar"><div class="segmented-tabs" role="group" aria-label="Filter tasks">' +
+    var tabNames = { all: 'All', open: 'Open', today: 'Due today', overdue: 'Overdue', completed: 'Completed' };
+    var tabCounts = { all: visible.length, open: open, today: dueToday, overdue: overdue, completed: completed };
+    host.innerHTML = '<section class="card-panel table-card work-list"><div class="table-head"><div class="followup-toolbar"><div class="segmented-tabs" role="group" aria-label="Filter tasks">' +
       validFilters.map(function (key) { return '<button class="seg-tab' + (filter === key ? ' active' : '') + '" type="button" data-filter="' + key + '" aria-pressed="' + (filter === key) + '">' + tabNames[key] + '<span class="tab-count">' + tabCounts[key] + '</span></button>'; }).join('') + '</div>' +
       '<div class="filter-search followup-search"><span>' + EQ.icon('search') + '</span><input class="form-control" type="search" id="taskSearch" placeholder="Search tasks..." value="' + U.esc(query) + '"></div></div></div>' +
       '<div class="filter-row"><select class="form-select" id="taskPriorityFilter" aria-label="Filter by priority"><option value="">All priorities</option>' + ['Urgent', 'High', 'Normal', 'Low'].map(function (x) { return '<option value="' + x + '"' + (priorityFilter === x ? ' selected' : '') + '>' + x + '</option>'; }).join('') + '</select>' +

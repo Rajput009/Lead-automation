@@ -2,9 +2,9 @@
 
 Every function in the codebase with a one-line description, organized by layer.
 
-**Totals:** Backend Python **286** functions (193 production + 93 test helpers/cases) across `backend/*.py` — including **82 HTTP route handlers**. Frontend JavaScript **~400** functions across 26 files in `assets/js/`.
+The backend exposes **85 HTTP route handlers**. Frontend JavaScript **~400** functions across 26 files in `assets/js/`.
 
-> Route handlers are listed in [§1.11](#111-http-route-handlers-82) and [§2](#2-backend-module-route-registrars-and-domain-modules). Test case names are self-describing; they are listed grouped by suite in [§3](#3-backend-tests).
+> Route handlers are listed in [§1.11](#111-http-route-handlers-85) and [§2](#2-backend-module-route-registrars-and-domain-modules). Test case names are self-describing; they are listed grouped by suite in [§3](#3-backend-tests).
 
 ---
 
@@ -117,7 +117,7 @@ Each converts a `sqlite3.Row` into the JSON shape the frontend consumes.
 | `scrub_log_path(value)` | Redacts credentials/query strings from request paths before logging. |
 | `main()` | Development entrypoint (`host`/`port` from env, optional auto-reload). |
 
-### 1.11 HTTP route handlers (82)
+### 1.11 HTTP route handlers (85)
 
 Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `register_payment_routes` (5), `register_crm_routes` (32), `register_property_routes` (12), `register_team_routes`/`register_notification_routes` (7), and `register_public_inquiry_routes` (1). Every one returns JSON; list endpoints accept optional pagination.
 
@@ -181,12 +181,15 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 | `PATCH /api/tasks/<task_id>/complete` | `complete_task` | Convenience completion. |
 | `DELETE /api/tasks/<task_id>` | `delete_task` | Delete a task (owner or admin). |
 
-**Communications and consent — Phase 1 (6)**
+**Communications and consent (9)**
 
 | Route | Handler | Purpose |
 |---|---|---|
 | `GET /api/leads/<lead_id>/communications` | `get_lead_communications` | Lead timeline, newest first. |
 | `POST /api/leads/<lead_id>/communications` | `create_communication` | Log a record/draft; enforces DNC block (403) and consent gate for `Sent`+ outbound. |
+| `POST /api/leads/<lead_id>/communications/<message_id>/suggest-reply` | `suggest_reply` | Return editable text and audit the suggestion. |
+| `POST /api/communications/<message_id>/send` | `send_communication` | Validate and submit a reviewed draft. |
+| `POST /api/webhooks/provider` | `provider_webhook` | Verify and apply delivery and inbound events. |
 | `PATCH /api/communications/<comm_id>` | `update_communication` | Edit a record (same guards). |
 | `DELETE /api/communications/<comm_id>` | `delete_communication` | Remove a record (owner or admin). |
 | `GET /api/leads/<lead_id>/consents` | `get_lead_consents` | Consent history for the lead. |
@@ -404,7 +407,15 @@ Handlers registered by `create_app` (app.py, 19), `register_auth_routes` (6), `r
 
 ---
 
-## 3. Backend tests (93 functions)
+### Phase 2 messaging
+
+`backend/messaging.py` registers the send and webhook endpoints. `claim_draft` validates the owner, recipient, review and permissions under a write lock. `set_status` records delivery changes and updates contact clocks. `receive` handles inbound messages and calls `save_consent` for opt-outs. `backend/channels` configures Twilio, SMTP and explicit mock adapters.
+
+### Phase 3 replies
+
+`backend/replies.py` registers the suggestion endpoint. `reply_context` checks lead access and limits the conversation to the selected channel. `model_reply` requests plain text from OpenAI. `template_reply` supplies a local suggestion when no key is set. The lead profile opens the existing draft composer with the returned text.
+
+## 3. Backend tests
 
 64 test cases + 26 helpers (`setUp`, `tearDown`, `_auth_headers`, payload builders). Test names are self-describing; each file's purpose:
 
@@ -496,7 +507,7 @@ Live-only adapter: every method issues `fetch` to `/api/...` with bearer/session
 | Follow-ups (5) | `getFollowups`, `createFollowup`, `updateFollowup`, `completeFollowup`, `getActivities` |
 | Pipeline — Phase 1 (5) | `getPipelineStages`, `createPipelineStage`, `updatePipelineStage`, `deletePipelineStage`, `reorderPipelineStages` |
 | Tasks — Phase 1 (5) | `getTasks`, `createTask`, `updateTask`, `completeTask`, `deleteTask` |
-| Communications — Phase 1 (4) | `getCommunications`, `createCommunication`, `updateCommunication`, `deleteCommunication` |
+| Communications (6) | `suggestReply`, `sendCommunication`, `getCommunications`, `createCommunication`, `updateCommunication`, `deleteCommunication` |
 | Consent — Phase 1 (2) | `getConsents`, `recordConsent` |
 | Tags — Phase 1 (6) | `getTags`, `createTag`, `deleteTag`, `attachLeadTag`, `detachLeadTag`, `getLeadTags` |
 | Campaigns — Phase 1 (3) | `getCampaigns`, `createCampaign`, `updateCampaign` |
@@ -560,7 +571,7 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 | `preferencesPanel` | Contact preferences form + consent history + **DNC switch** (with confirm). |
 | `savePreferences` | Persists preferred channel/language/priority/nextAction via `updateLead`. |
 | `tagsPanel` | Attached tags with attach/detach/create controls. |
-| `communicationsPanel` | Unified timeline section + **log communication** modal (channel/direction/status/body) and delete. |
+| `communicationsPanel` | Draft creation, review, delivery badges and manual logging. |
 | `tasksPanel` · `taskItem` | Open tasks list with complete/delete + create-task modal. |
 | `timelineRow` | Merged timeline row (activities + communications, sorted newest-first). |
 | `quickLogPanel` | Quick contact log form (updates `lastContactAt`/`lastOutboundAt`). |
@@ -610,17 +621,39 @@ Each page awaits `EQ.app.ready` before first render so admin-configured stages a
 
 ---
 
-## 6. Totals
+## 6. Coverage
 
-| Layer | Files | Functions |
-|---|---|---|
-| Backend production (`backend/*.py`, excl. tests) | 11 | **193** (incl. 82 route handlers) |
-| Backend tests | 6 | **93** (65 cases + 28 helpers) |
-| **Backend total** | 17 | **286** |
-| Frontend core (`assets/js/*.js`) | 9 | **195** |
-| Frontend page scripts (`assets/js/pages/*.js`) | 13 | **121** |
-| Frontend auth/public page scripts | 4 | **11** |
-| **Frontend total** | 26 | **327** |
-| **Grand total** | 43 | **613** |
+The backend includes 85 HTTP route handlers and 79 test cases across eight suites. The frontend includes 15 automated tests.
 
 Companion documents: `docs/API_CONTRACT.md` (request/response contracts), `docs/DATABASE_DOCUMENTATION.md` (schema and data dictionary).
+## Supervised message reviews
+
+`backend/work_queue.py` registers the dashboard and lead review routes. `recommend` classifies message text and highlights amounts. `reviews` scopes records by user and lead. `decide` checks the revision and records the decision and optional task in one transaction.
+
+`backend/customer_memory.py` validates fact provenance and replaces confirmed values atomically. `backend/lead_events.py` processes the event queue, checks due follow-ups and creates property recommendations. `backend/work_queue.py` ranks reviews and executes the selected internal action.
+
+## Property knowledge and visits
+
+`backend/knowledge.py` manages approved excerpts and keyword lookup. `backend/appointments.py` handles availability, conflicts, calendar changes and lead transfers. `backend/evaluation.py` compares the recommended task type with labeled examples.
+
+## AI call simulation
+
+`backend/calling.py` validates access and consent, advances scripted turns and records outcomes. `assets/js/pages/calls.js` renders the rehearsal, summary review and history. `backend/test_phase4.py` covers authorization, retries and contact restrictions.
+
+## Twilio Voice
+
+`backend/channels/voice.py` creates the agent leg. `backend/voice.py` validates permissions, handles signed Twilio callbacks and records results. `EQ.voicePanel` in `assets/js/pages/calls.js` displays the confirmation and polls progress. `backend/test_voice.py` exercises the Twilio request and callbacks with a local fixture.
+
+
+## Phase 5.1 — backend/automation.py
+
+- `invalid` and `describe` check rule support and expose execution flags and the latest audit result.
+- `evaluate` checks a lead against the conditions. `preview` aggregates results without writes.
+- `run` evaluates active rules inside the event transaction. `apply` creates an internal task, draft or notification, or confirms a contact block.
+
+## Phase 5.2 — backend/timers.py
+
+- `unanswered` checks stage and reply clocks, logged responses and pending work.
+- `incidents` collects overdue work. `inspect_rule` evaluates the timer, with writes enabled only during a sweep.
+- `escalate` shares notification identifiers with the reminder system.
+- `sweep` serializes timer checks. `start_scheduler` and the automation-worker command run the same checks every minute.

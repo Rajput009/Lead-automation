@@ -28,7 +28,7 @@
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
   };
 
-  var AVATAR_COLORS = ['#2f80ed', '#7c5cff', '#12a594', '#f2994a', '#e2558f', '#0e7a8c', '#d9534f', '#3a7bd5'];
+  var AVATAR_COLORS = ['#dfece5', '#ede7dc', '#e4e6ee', '#f2e1d7', '#dcebef'];
   U.avatarColor = function (seed) {
     var s = String(seed || ''), n = 0;
     for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) % 9973;
@@ -240,6 +240,35 @@
 
   /* ---------- badges and visual helpers ---------- */
 
+  // Both reports use stage flags, including when an admin renames a closing stage.
+  U.pipelineFor = function (leads) {
+    var stages = EQ.crm && EQ.crm.stages;
+    var names = Array.from(new Set(C.options.statuses.concat(leads.map(lead => lead.status))));
+    var won = new Set(stages ? stages.filter(s => s.isWon).map(s => s.name) : ['Closed Won']);
+    var lost = new Set(stages ? stages.filter(s => s.isLost).map(s => s.name) : ['Closed Lost']);
+    return {
+      names: names,
+      won: lead => won.has(lead.status),
+      lost: lead => lost.has(lead.status),
+      closed: lead => won.has(lead.status) || lost.has(lead.status),
+      open: lead => !won.has(lead.status) && !lost.has(lead.status)
+    };
+  };
+
+  // Retain each column's heading beside its value when rows stack on narrow screens.
+  U.labelTableRows = function (container) {
+    container.querySelectorAll('.table-responsive .data-table').forEach(function (table) {
+      if (!table.tHead || !table.tHead.rows.length || !table.tBodies.length) return;
+      var headers = Array.from(table.tHead.rows[0].cells, cell => cell.textContent.trim());
+      table.classList.add('stack-table');
+      Array.from(table.tBodies[0].rows).forEach(function (row) {
+        Array.from(row.cells).forEach(function (cell, index) {
+          if (cell.colSpan === 1 && headers[index] !== 'Actions') cell.dataset.column = headers[index];
+        });
+      });
+    });
+  };
+
   U.icon = function (name, cls) { return EQ.icon ? EQ.icon(name, cls) : ''; };
 
   U.tempFromScore = function (score) {
@@ -259,7 +288,7 @@
   };
 
   var STATUS_META = {
-    'New': ['blue', 'stars'],
+    'New': ['blue', 'circle-fill'],
     'Contacted': ['sky', 'telephone-fill'],
     'Qualified': ['purple', 'patch-check-fill'],
     'Site Visit': ['pink', 'geo-alt-fill'],
@@ -567,12 +596,12 @@
     var d = Chart.defaults;
     d.font.family = "'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif";
     d.font.size = 12;
-    d.color = '#6b7c93';
+    d.color = '#667770';
     d.maintainAspectRatio = false;
     d.plugins.legend.labels.usePointStyle = true;
     d.plugins.legend.labels.boxWidth = 8;
     d.plugins.legend.labels.padding = 16;
-    d.plugins.tooltip.backgroundColor = '#0b2545';
+    d.plugins.tooltip.backgroundColor = '#122c2b';
     d.plugins.tooltip.padding = 10;
     d.plugins.tooltip.cornerRadius = 10;
     d.plugins.tooltip.titleFont = { weight: '700', size: 12 };

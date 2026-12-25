@@ -106,6 +106,11 @@ function proxyApi(req, res, requestUrl) {
 
   headers.host = target.host;
   const upstream = transport.request(target, { method: req.method, headers }, (apiRes) => {
+    // Navigation may close the browser connection while the API is still working.
+    if (res.destroyed || res.writableEnded) {
+      apiRes.resume();
+      return;
+    }
     const responseHeaders = {};
     Object.keys(apiRes.headers).forEach((name) => {
       if (!HOP_BY_HOP.has(name.toLowerCase())) responseHeaders[name] = apiRes.headers[name];

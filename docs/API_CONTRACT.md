@@ -187,7 +187,7 @@ A follow-up record uses `id`, `leadId`, `agentId`, `type`, `dueAt`, `status` (`P
 
 ## Phase 1 CRM foundation (schema version 2)
 
-Phase 1 adds CRM foundation only: manual communication logging, message drafts, consent/do-not-contact, general tasks, tags, campaigns, configurable pipeline stages, stored-but-not-executed automation rules, and SLA policies. **No outbound WhatsApp/SMS/email is ever sent by the system** — `Sent`/`Delivered`/`Read` statuses only mark records an operator entered manually. AI replies, AI calling, and automation execution belong to Phases 2–5 — the planned endpoints and schema deltas for those phases are documented in `docs/ROADMAP.md`.
+The CRM includes manual logging, drafts, channel consent, tasks, campaigns, tags, configurable stages, SLA policies and stored automation rules. Phase 2 adds reviewed sending and delivery callbacks. See [ROADMAP.md](ROADMAP.md) for provider setup.
 
 ### Pipeline settings (admin)
 
@@ -207,7 +207,7 @@ Phase 1 adds CRM foundation only: manual communication logging, message drafts, 
 
 Task shape: `id`, `leadId`, `agentId`, `title`, `type`, `priority`, `status`, `dueAt`, `completedAt`, `notes`, `createdAt`, `updatedAt`. Overdue open tasks generate `task_due_*` notifications, and (with the active SLA policy's `escalateToAdmin`) `task_escal_*` admin escalations.
 
-### Communications (manual logging + drafts)
+### Communications and reviewed sending
 
 - `GET /leads/{leadId}/communications` — newest-first timeline of communication records.
 - `POST /leads/{leadId}/communications` — `{ "channel", "direction", "status", "subject", "body", "outcome", "occurredAt" }`. Channels: `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. Directions: `Outbound`, `Inbound`, `Internal`. Statuses: `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`.
@@ -220,6 +220,29 @@ Business rules enforced by the API:
 3. Status/direction consistency: only outbound records can be `Draft`/`Sent`/`Delivered`/`Read`; only inbound records can be `Received`.
 
 Contact clocks are rebuilt from history on every create, edit and delete: qualifying OUTBOUND records (`Logged`, `Sent`, `Delivered`, `Read`) plus completed follow-ups stamp `leads.last_outbound_at`, inbound records stamp `last_inbound_at`, and `last_contact_at` is the later of the two. `Draft` and `Failed` records never move any clock (a draft must not suppress the SLA first-response breach), and a NULL clock means no qualifying contact yet.
+
+### Phase 2 provider API
+
+`GET /bootstrap` returns `crm.messaging`, a map of configured channels to provider names. Communication responses include `provider`, `providerMessageId` and `queuedAt`. Provider records are read-only. Manual logging remains available.
+
+`POST /communications/{id}/send` requires an authenticated owner or administrator, an outbound draft with a valid recipient and body, current Granted channel consent and no contact block. The browser sends `{"updatedAt":"…","recipient":"…","provider":"twilio"}` to detect changes since review. The API also accepts an empty body for direct callers. Success returns the updated record. A repeated send or stale review returns 409, missing consent or a contact block returns 403, an unavailable channel returns 503 and provider failure returns 502. The server claims a draft once before contacting the provider.
+
+`POST /webhooks/provider` accepts Twilio form posts verified using `X-Twilio-Signature` and the configured public URL. For a trusted relay, send JSON with `X-EstateIQ-Timestamp` (Unix seconds, within five minutes) and `X-EstateIQ-Signature` (lowercase hex HMAC-SHA256 of timestamp, a literal period and the exact raw request bytes, using `ESTATEIQ_WEBHOOK_SECRET`). Invalid signatures return 403.
+
+- Delivery event example — `{"provider":"smtp","providerMessageId":"<comm_123@example.org>","status":"Delivered"}`. Use `Failed` for a bounce. A callback arriving before acceptance can also supply `communicationId`.
+- Inbound example — `{"provider":"smtp","providerMessageId":"<reply@example.org>","channel":"Email","status":"Received","sender":"lead@example.org","body":"UNSUBSCRIBE"}`. The sender must match exactly one lead. A unique provider and message ID identifies each message. Repeated callbacks are idempotent. STOP and UNSUBSCRIBE are case-insensitive after trimming whitespace and record OptedOut in the same transaction.
+
+### Phase 3 reply suggestions
+
+`POST /leads/{leadId}/communications/{id}/suggest-reply` accepts an empty JSON object from the lead owner or administrator. The selected record must be an inbound SMS, WhatsApp message or email with a subject or body. The response contains editable plain text, the source and the original channel.
+
+```json
+{"text":"Which day and time would suit you for a viewing?","source":"template","channel":"Email"}
+```
+
+The source is `ai` when the provider returns a reply and `template` when the key is absent. A successful request writes one `ai_reply_suggested` activity. The agent can save edited text through the existing communication endpoint with `direction: Outbound` and `status: Draft`. Sending remains a separate action.
+
+Invalid message types return 400, a contact block returns 403, inaccessible or mismatched records return 404, a changed conversation returns 409 and a provider failure returns 503. The API rechecks ownership and the contact block before recording the suggestion.
 
 ### Consent / do-not-contact
 
@@ -245,8 +268,11 @@ Lead profile fields added in Phase 1 (on every lead payload): `preferredChannel`
 
 ### Automation rules & runs (stored, never executed)
 
-- `GET /automation/rules` (admin), `POST /automation/rules` (admin), `PATCH /automation/rules/{id}` (admin). Rule: `id`, `name`, `triggerType`, `condition` (object), `action` (object, required), `isActive`, timestamps, and `executionEnabled` which is always `false` in Phase 1.
-- `GET /automation/runs` (admin) — audit records (`?leadId=`, `?ruleId=`); the table exists and stays empty until execution ships in a later phase.
+- `GET /automation/rules` (admin), `POST /automation/rules` (admin), `PATCH /automation/rules/{id}` (admin). Rule: `id`, `name`, `triggerType`, `condition` (object), `action` (object, required), `isActive`, timestamps, and `engineEnabled`, `executionEnabled`, `blockedReason`, `lastRun`. The server switch and rule must both be active and the configuration supported.
+- `POST /automation/rules/{id}/dry-run` (admin) accepts `{}` for all leads or `{"leadId":"..."}` for one. Returns `matched`, `skipped`, `reasons`, `action` and `executionEnabled`. No actions or audit writes.
+- `POST /automation/check-due` (admin) evaluates active timers now. Returns `executed` and `failed` counts, or 409 if disabled. Repeated checks skip previously processed incidents.
+- Timer configuration supports `no_response` with condition `{"hours":48}` and action `{"action":"create_followup","type":"Call","dueHours":24}`, or `sla_breach` with `{"action":"notify"}`. Both accept optional stage and minimum-score filters. Wait and deadline values are integer hours from 1 through 8760. SLA previews count incidents, so a lead may have multiple matches.
+- `GET /automation/runs` (admin) — audit records (`?leadId=`, `?ruleId=`). Active rule evaluations record Executed, Skipped or Failed.
 
 Starter rules seeded on migration (all inactive): new-lead first-contact task, high-score welcome draft, no-response follow-up, opt-out→DNC.
 
@@ -329,3 +355,33 @@ The dashboard and analytics pages currently aggregate lead data in the browser. 
 - Frontend CSV generation is capped at 5,000 data rows per download and tells the user when the result is truncated. Large data workflows should use paginated API calls.
 - `backend/requirements.txt` includes `tzdata` for Windows installations where `zoneinfo` cannot find the operating-system timezone database.
 - The default development credentials are intentionally seeded for the FYP demo. Change/remove them and use a production WSGI server, HTTPS, secure browser session handling, backups, monitoring, and deployment-specific security controls before public deployment.
+
+## Supervised message reviews
+
+- `GET /api/work-queue` returns pending reviews for visible, open leads without a contact block.
+- `GET /api/leads/{id}/intelligence` includes reviewed messages and their source text.
+- `POST /api/leads/{id}/intelligence/{messageId}` accepts `{"revision":1,"decision":"approved"}` or `dismissed`. Approval creates an assigned internal task. The response includes the decision and taskId. Stale or repeated decisions return 409. Closed and blocked leads return 403.
+
+- `GET /api/work-queue/metrics` returns approved and dismissed totals within the current ownership scope. `GET /api/work-queue/runs` returns the last 100 processing attempts for admins.
+- `GET /api/leads/{id}/facts` lists active and prior confirmed details. `POST` accepts field, value, previous (current fact ID), and optional source and revision. An empty value retires the current detail.
+- `GET /api/leads/{id}/intelligence/properties` returns up to three available listings with price and exact-match status.
+- The review endpoint also accepts `decision: snoozed` for 24 hours. Approval accepts action `task`, `escalation`, `draft` with body, or `followup` with a future ISO dueAt. The server derives ownership and the message channel from the current record.
+
+## Property sources and site visits
+
+- `GET /api/properties/{id}/excerpts?q=...` searches approved source names and text. Admins can POST source and text or DELETE an excerpt by appending its ID. Intelligence property results include excerpts, listing ID, location and updatedAt.
+- `GET /api/leads/{id}/availability?startsAt=...&minutes=60` returns available. Pass exclude with the current visit ID for rescheduling.
+- `GET /api/leads/{id}/appointments` lists visits. POST startsAt, minutes and optional propertyId. PATCH an individual visit with revision and a new interval or status Cancelled or Completed. Completion requires outcome. Conflicts and stale revisions return 409.
+- `GET /api/agent-blocks` lists personal blocks. POST startsAt and minutes or DELETE by block ID.
+- `GET /api/work-queue/evaluation` returns the admin-only labeled regression results. Metrics include acceptanceRate as a percentage or null when there are no decisions.
+
+## Call simulation
+
+- `GET /api/leads/{id}/calls` lists simulations. POST mode simulation, requestId, purpose (Viewing, Qualification or Follow-up), language (English, Urdu or Roman Urdu) and evidence. Repeating the same request returns the original session.
+- `POST /api/leads/{id}/calls/{callId}/turn` accepts revision and action. Use answer to confirm identity and permission, then reply with text. Other actions include busy, no_answer, voicemail, wrong_person, stop, decline, human, callback and end. Permission changes terminate the session.
+- `POST /api/leads/{id}/calls/{callId}/review` accepts revision, summary and optional createTask. Stale submissions return 409. Follow-up is blocked after a simulated opt-out, refusal, wrong recipient or permission change.
+
+## Twilio Voice
+
+- `GET /api/leads/{id}/voice` returns the signed-in user's number, an availability reason and call history. `POST` accepts requestId, agentPhone and leadPhone. The server verifies both preview values against current records. Only the assigned agent can initiate a call. Repeated requests reuse the original call. An active call blocks concurrent requests for the same lead or agent.
+- `POST /api/webhooks/voice/{callId}/{event}` accepts signed Twilio form submissions. Events are answer, confirm, status, child and result. The confirmation step rechecks permission before returning Dial instructions. An ambiguous REST response returns 202 with status Unconfirmed.

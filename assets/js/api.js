@@ -76,6 +76,7 @@
       method: method,
       headers: headers,
       credentials: 'include',
+      keepalive: path === '/auth/logout',
       body: payload == null ? undefined : JSON.stringify(payload)
     }).then(function (res) {
       return res.text().then(function (text) {
@@ -350,14 +351,106 @@
     },
 
     /* ------------------------------------------------------------------
-       Phase 1 — communications (manual logging + drafts, no sending)
+       Communications and reviewed sends
        ------------------------------------------------------------------ */
+    getWorkQueue: function () {
+      return request('GET', '/work-queue', null);
+    },
+
+    getIntelligence: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/intelligence', null);
+    },
+
+    queueMetrics: function () {
+      return request('GET', '/work-queue/metrics', null);
+    },
+
+    getFacts: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/facts', null);
+    },
+
+    confirmFact: function (leadId, data) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/facts', data);
+    },
+
+    excerpts: function (propertyId, data, removeId) {
+      var path = '/properties/' + encodeURIComponent(propertyId) + '/excerpts';
+      if (removeId) return request('DELETE', path + '/' + encodeURIComponent(removeId), null);
+      return request(data ? 'POST' : 'GET', path, data || null);
+    },
+
+    appointments: function (leadId, data, visitId) {
+      var path = '/leads/' + encodeURIComponent(leadId) + '/appointments';
+      if (visitId) return request('PATCH', path + '/' + encodeURIComponent(visitId), data);
+      return request(data ? 'POST' : 'GET', path, data || null);
+    },
+
+    availability: function (leadId, slot) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/availability' + queryString(slot), null);
+    },
+
+    blocks: function (data, removeId) {
+      if (removeId) return request('DELETE', '/agent-blocks/' + encodeURIComponent(removeId), null);
+      return request(data ? 'POST' : 'GET', '/agent-blocks', data || null);
+    },
+
+    intelligenceProperties: function (leadId) {
+      return request('GET', '/leads/' + encodeURIComponent(leadId) + '/intelligence/properties', null);
+    },
+
+    reviewMessage: function (item, decision, options) {
+      return request('POST', '/leads/' + encodeURIComponent(item.leadId) + '/intelligence/' +
+        encodeURIComponent(item.id), Object.assign({ revision: item.revision, decision: decision }, options));
+    },
+
+    phoneReviews: function (id, cid, body) {
+      const path = id ? '/leads/' + encodeURIComponent(id) + '/phone-reviews' : '/phone-reviews';
+      return body ? request('POST', path + '/' + encodeURIComponent(cid), body) : request('GET', path, null);
+    },
+
+    voiceHealth: function () {
+      return request('GET', '/voice/health', null);
+    },
+
+    voiceCheck: function (id, cid, verdict) {
+      return request('POST', '/leads/' + encodeURIComponent(id) + '/voice-checks/' +
+        encodeURIComponent(cid), verdict ? {verdict} : {});
+    },
+
+    phoneAction: function (id, cid, action) {
+      return request('POST', '/leads/' + encodeURIComponent(id) + '/voice/' + encodeURIComponent(cid) + '/' + action, {});
+    },
+
+    voice: function (leadId, payload) {
+      return request(payload ? 'POST' : 'GET', '/leads/' + encodeURIComponent(leadId) + '/voice', payload || null);
+    },
+
+    webVoice: function (id, provider) {
+      const path = '/leads/' + encodeURIComponent(id) + '/web-voice';
+      return provider ? request('POST', path + '/' + provider, {}) : request('GET', path, null);
+    },
+
+    calls: function (leadId, payload, callId, operation) {
+      var path = '/leads/' + encodeURIComponent(leadId) + '/calls';
+      if (callId) path += '/' + encodeURIComponent(callId) + '/' + operation;
+      return request(payload ? 'POST' : 'GET', path, payload || null);
+    },
+
     getCommunications: function (leadId) {
       return request('GET', '/leads/' + encodeURIComponent(leadId) + '/communications', null);
     },
 
     createCommunication: function (leadId, payload) {
       return request('POST', '/leads/' + encodeURIComponent(leadId) + '/communications', payload);
+    },
+
+    suggestReply: function (leadId, messageId) {
+      return request('POST', '/leads/' + encodeURIComponent(leadId) + '/communications/' +
+        encodeURIComponent(messageId) + '/suggest-reply', {});
+    },
+
+    sendCommunication: function (id, review) {
+      return request('POST', '/communications/' + encodeURIComponent(id) + '/send', review);
     },
 
     updateCommunication: function (id, payload) {
@@ -423,7 +516,7 @@
     },
 
     /* ------------------------------------------------------------------
-       Phase 1 — automation rules & runs (stored, never executed yet)
+       Automation rules and runs
        ------------------------------------------------------------------ */
     getAutomationRules: function () {
       return request('GET', '/automation/rules', null);
@@ -435,6 +528,14 @@
 
     updateAutomationRule: function (id, payload) {
       return request('PATCH', '/automation/rules/' + encodeURIComponent(id), payload);
+    },
+
+    checkDueAutomation: function () {
+      return request('POST', '/automation/check-due', {});
+    },
+
+    previewAutomationRule: function (id) {
+      return request('POST', '/automation/rules/' + encodeURIComponent(id) + '/dry-run', {});
     },
 
     getAutomationRuns: function (filters) {

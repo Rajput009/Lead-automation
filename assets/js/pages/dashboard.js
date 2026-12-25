@@ -5,22 +5,33 @@
   var user = EQ.app.user();
   var isAdmin = user.role === 'admin';
   var money = U.formatCurrency;
-  var activeStatuses = ['New', 'Contacted', 'Qualified', 'Site Visit', 'Negotiation', 'Booking'];
 
-  function metric(icon, tone, label, value, foot) {
-    return '<article class="metric-card"><div class="metric-card-top"><span class="metric-label">' + label + '</span><span class="metric-icon ' + tone + '">' + EQ.icon(icon) + '</span></div><div class="metric-value">' + value + '</div><div class="metric-foot">' + foot + '</div><span class="metric-decoration"></span></article>';
+  function metric(label, value, detail) {
+    return '<div class="metric-card"><div class="metric-label">' + label + '</div><div class="metric-value">' + value + '</div><div class="metric-foot">' + detail + '</div></div>';
+  }
+  function heading(title, href, label) {
+    return '<div class="section-heading"><h2 class="section-title">' + title + '</h2>' +
+      (href ? '<a class="section-link" href="' + href + '">' + label + EQ.icon('arrow-right') + '</a>' : '') + '</div>';
+  }
+  function summary(items) {
+    return '<dl class="summary-list">' + items.map(function (item) {
+      return '<div><dt>' + item[0] + '</dt><dd>' + item[1] + '</dd></div>';
+    }).join('') + '</dl>';
   }
   function leadRow(lead) {
-    return '<tr><td><a class="lead-cell-link" href="lead-detail.html?id=' + encodeURIComponent(lead.id) + '"><span class="lead-name">' + U.avatar(lead.name, lead.id) + '<span class="lead-name-copy"><strong>' + U.esc(lead.name) + '</strong><small>' + U.esc(lead.email || lead.phone) + '</small></span></span></a></td>' +
-      '<td><span class="property-copy"><strong>' + U.esc(lead.propertyTitle) + '</strong><small>' + U.esc(lead.location) + '</small></span></td>' +
-      '<td>' + U.tempBadge(lead.temperature) + '</td><td>' + U.scoreBar(lead.score) + '</td><td class="nowrap">' + money(lead.budgetMax, true) + '</td>' +
-      '</tr>';
+    return '<a class="rank-row" href="lead-detail.html?id=' + encodeURIComponent(lead.id) + '">' +
+      U.avatar(lead.name, lead.id) + '<span class="rank-name"><strong>' + U.esc(lead.name) + '</strong><small>' + U.esc(lead.propertyTitle || lead.propertyType + ' · ' + lead.location) + '</small></span>' +
+      '<span class="rank-budget">' + money(lead.budgetMax, true) + '</span>' + U.tempBadge(lead.temperature) + U.scoreBar(lead.score) + '</a>';
   }
   function followupRow(f, leadMap) {
     var lead = leadMap[f.leadId];
-    if (!lead) return '';
-    var iconClass = f.type === 'WhatsApp' ? 'whatsapp' : f.type === 'Site Visit' ? 'site' : f.type === 'Meeting' ? 'meeting' : '';
-    return '<div class="followup-item"><span class="followup-type-icon ' + iconClass + '">' + EQ.icon(U.followupIcon(f.type)) + '</span><div class="followup-body"><div class="followup-title"><a href="lead-detail.html?id=' + encodeURIComponent(lead.id) + '" class="text-reset">' + U.esc(lead.name) + '</a><span class="text-muted fw-normal"> · ' + U.esc(f.type) + '</span></div><div class="followup-sub">' + U.esc(f.notes || lead.propertyTitle) + '</div></div><div class="followup-side"><span class="followup-time">' + U.esc(U.relativeTime(f.dueAt)) + '</span>' + U.followupBadge(f) + '</div></div>';
+    var overdue = U.followupStatus(f) === 'Overdue';
+    return '<a class="followup-item" href="lead-detail.html?id=' + encodeURIComponent(lead.id) + '">' +
+      '<span class="followup-type-icon">' + EQ.icon(U.followupIcon(f.type)) + '</span>' +
+      '<div class="followup-body"><div class="followup-title">' + U.esc(lead.name) + '</div>' +
+      '<div class="followup-sub">' + U.esc(f.type) + ' · ' + U.esc(f.notes || lead.propertyTitle) + '</div></div>' +
+      '<time class="followup-time' + (overdue ? ' late' : '') + '" title="' + U.esc(U.formatDateTime(f.dueAt)) + '">' +
+      (U.isToday(f.dueAt) ? U.formatTime(f.dueAt) : U.formatShortDate(f.dueAt)) + '</time></a>';
   }
   function activityRow(item) {
     var tone = item.type === 'payment_received' ? 'payment' : item.type.indexOf('followup') === 0 ? 'followup' : item.type === 'deal_won' ? 'deal' : '';
@@ -42,26 +53,73 @@
     return EQ.api.getMatchingSummary().catch(function () { counts.error = visibleLeads.length; return counts; });
   }
 
-  function renderTeam(users, leads) {
+  function renderTeam(users, leads, pipeline) {
     var agents = users.filter(function (x) { return x.role === 'agent'; });
     var stats = agents.map(function (agent) {
       var rows = leads.filter(function (l) { return l.agentId === agent.id; });
-      return { agent: agent, count: rows.length, won: rows.filter(function (l) { return l.status === 'Closed Won'; }).length, value: rows.filter(function (l) { return activeStatuses.indexOf(l.status) >= 0; }).reduce(function (s, l) { return s + l.budgetMax; }, 0) };
+      return { agent: agent, count: rows.length, won: rows.filter(pipeline.won).length, value: rows.filter(pipeline.open).reduce(function (s, l) { return s + l.budgetMax; }, 0) };
     }).sort(function (a, b) { return b.count - a.count; });
     var max = Math.max(1, Math.max.apply(null, stats.map(function (x) { return x.count; })));
     return stats.map(function (row) {
       var rate = row.count ? Math.round(row.won / row.count * 100) : 0;
-      return '<div class="team-performance-row"><div class="team-person">' + U.avatar(row.agent.name, row.agent.id, 'sm') + '<div><strong>' + U.esc(row.agent.name) + '</strong><small>' + U.esc(row.agent.title || 'Sales agent') + '</small></div></div><div class="team-performance-bar"><div class="d-flex justify-content-between mb-1"><span>' + row.count + ' leads</span><span>' + rate + '% won</span></div><div class="progress"><div class="progress-bar" style="width:' + Math.round(row.count / max * 100) + '%;background:#4282e5"></div></div></div><strong class="team-pipeline-value">' + money(row.value, true) + '</strong></div>';
+      return '<div class="team-performance-row"><div class="team-person">' + U.avatar(row.agent.name, row.agent.id, 'sm') + '<div><strong>' + U.esc(row.agent.name) + '</strong><small>' + U.esc(row.agent.title || 'Sales agent') + '</small></div></div><div class="team-performance-bar"><div class="d-flex justify-content-between mb-1"><span>' + row.count + ' leads</span><span>' + rate + '% won</span></div><div class="progress"><div class="progress-bar" style="width:' + Math.round(row.count / max * 100) + '%;background:var(--teal)"></div></div></div><strong class="team-pipeline-value">' + money(row.value, true) + '</strong></div>';
     }).join('') || U.emptyState({ title: 'No team members', text: 'Agent performance will appear here.' });
+  }
+
+  function workQueue(items, metrics) {
+    return '<section class="card-panel mb-16" id="workQueue"><details open><summary class="section-title">Work queue (' +
+      items.length + ')</summary><div class="d-flex flex-wrap align-items-center gap-2 my-2">' +
+      '<input type="search" class="form-control w-auto" id="queueSearch" aria-label="Search work queue" placeholder="Search leads">' +
+      '<select class="form-select w-auto" id="queueFilter" aria-label="Filter work queue">' +
+      '<option value="">All actions</option><option>Call</option><option>Site Visit</option><option>Escalation</option>' +
+      '<option>General</option><option value="overdue">Overdue</option></select>' +
+      '<span class="field-help">' + (metrics.approved || 0) + ' approved · ' + (metrics.dismissed || 0) +
+      ' dismissed' + (metrics.acceptanceRate == null ? '' : ' · ' + metrics.acceptanceRate + '% accepted') + '</span></div><div id="queueResults"></div></details></section>';
+  }
+
+  function bindQueue(items) {
+    const inbox = document.createElement('section');
+    document.getElementById('workQueue').before(inbox);
+    EQ.api.phoneReviews().then(rows => {
+      if (!rows.length) return;
+      inbox.className = 'card-panel mb-16';
+      inbox.innerHTML = '<details open><summary class="section-title">Call reviews (' + rows.length +
+        ')</summary>' + rows.map(r => '<div class="d-flex flex-wrap gap-2 justify-content-between mt-2">' +
+          '<a href="lead-detail.html?id=' + encodeURIComponent(r.leadId) + '&section=calls&review=' +
+          encodeURIComponent(r.id) + '">' + U.esc(r.name) + '</a><span class="field-help">' +
+          (r.missed ? 'Recovery · ' : '') + U.esc(r.status) + ' · ' + U.esc(U.relativeTime(r.finishedAt)) +
+          '</span></div>').join('') + '</details>';
+    }).catch(() => { inbox.textContent = 'Call reviews unavailable. Open the lead to retry.'; });
+    var search = document.getElementById('queueSearch');
+    var filter = document.getElementById('queueFilter');
+    var results = document.getElementById('queueResults');
+    function refresh() {
+      var visible = items.filter(function (item) {
+        return (!filter.value || filter.value === item.taskType || filter.value === item.kind) &&
+          item.name.toLowerCase().includes(search.value.trim().toLowerCase());
+      });
+      results.innerHTML = visible.map(function (item) {
+        return '<a class="followup-item" href="lead-detail.html?id=' + encodeURIComponent(item.leadId) +
+          '&amp;section=intelligence#review-' + encodeURIComponent(item.id) + '"><div class="followup-body">' +
+          '<div class="followup-title">' + U.esc(item.name) + '</div><div class="followup-sub">' +
+          U.esc(item.title) + ' · ' + U.esc(item.channel) + ' · ' + U.esc(item.priority) +
+          '</div></div><span class="section-link">Review</span></a>';
+      }).join('') || '<p class="field-help">No pending reviews match these filters.</p>';
+    }
+    search.oninput = refresh;
+    filter.onchange = refresh;
+    refresh();
   }
 
   function render(leads, followups, users, activities, extra) {
     extra = extra || {};
     var visible = isAdmin ? leads : leads.filter(function (l) { return l.agentId === user.id; });
     var total = visible.length;
-    var active = visible.filter(function (l) { return activeStatuses.indexOf(l.status) >= 0; });
-    var won = visible.filter(function (l) { return l.status === 'Closed Won'; });
-    var closed = visible.filter(function (l) { return l.status === 'Closed Won' || l.status === 'Closed Lost'; });
+    var pipeline = U.pipelineFor(visible);
+    var stages = pipeline.names;
+    var active = visible.filter(pipeline.open);
+    var won = visible.filter(pipeline.won);
+    var closed = visible.filter(pipeline.closed);
     var winRate = closed.length ? Math.round(won.length / closed.length * 100) : 0;
     var pipelineValue = active.reduce(function (s, l) { return s + Number(l.budgetMax || 0); }, 0);
     var scoredLeads = visible.filter(function (lead) { return lead.score != null; });
@@ -69,20 +127,19 @@
     var leadMap = {};
     leads.forEach(function (l) { leadMap[l.id] = l; });
     var visibleFollowups = followups.filter(function (f) { return leadMap[f.leadId] && (!isAdmin ? f.agentId === user.id : true); });
-    var due = visibleFollowups.filter(function (f) { return f.status === 'Pending' && (U.followupStatus(f) === 'Overdue' || U.isToday(f.dueAt)); });
-    var nextItems = visibleFollowups.filter(function (f) { return f.status === 'Pending'; }).sort(function (a, b) { return new Date(a.dueAt) - new Date(b.dueAt); }).slice(0, 4);
-    var topLeads = scoredLeads.slice().sort(function (a, b) { return b.score - a.score; }).slice(0, 5);
-    var tempCounts = ['Hot', 'Warm', 'Cold'].map(function (t) { return visible.filter(function (l) { return l.temperature === t; }).length; });
-    var stages = ['New', 'Contacted', 'Qualified', 'Site Visit', 'Negotiation', 'Booking', 'Closed Won', 'Closed Lost'];
+    var schedule = visibleFollowups.filter(f => f.status === 'Pending').sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt));
+    var today = schedule.filter(f => U.isToday(f.dueAt));
+    var late = schedule.filter(f => U.followupStatus(f) === 'Overdue');
+    var upcoming = schedule.filter(f => !U.isToday(f.dueAt) && U.followupStatus(f) !== 'Overdue');
+    var topLeads = active.filter(l => l.score != null).sort((a, b) => b.score - a.score).slice(0, 5);
+    var temps = ['Hot', 'Warm', 'Cold'];
+    var tempCounts = temps.map(t => scoredLeads.filter(l => l.temperature === t).length);
     var stageCounts = stages.map(function (s) { return visible.filter(function (l) { return l.status === s; }).length; });
     var maxStage = Math.max(1, Math.max.apply(null, stageCounts));
-    var months = getMonthKeys(6);
-    var trendData = months.map(function (m) { return visible.filter(function (l) { return U.localMonthKey(l.createdAt) === m.key; }).length; });
-    var todayLabel = new Date().toLocaleDateString(EQ.CONFIG.dateLocale, { weekday: 'long', day: 'numeric', month: 'long' });
     var matchingCounts = extra.matchingCounts || { exact_match: 0, alternatives: 0, no_match: 0, error: 0 };
     var dataLoadErrors = extra.errors || [];
     var errorNotice = dataLoadErrors.length || matchingCounts.error
-      ? '<div class="alert-banner mb-16" role="alert"><div><strong>Some dashboard data could not be loaded</strong><p>' + U.esc((dataLoadErrors.join(' · ') || (matchingCounts.error + ' matching checks failed'))) + ' Values shown may be incomplete; this is not a genuine zero or no-match result.</p></div></div>'
+      ? '<div class="alert-banner mb-16" role="alert"><div><strong>Some dashboard data could not be loaded</strong><p>' + U.esc((dataLoadErrors.join(' · ') || (matchingCounts.error + ' matching checks failed'))) + ' Some totals may be incomplete.</p></div></div>'
       : '';
     var properties = extra.properties || [];
     var deals = extra.deals || [];
@@ -95,38 +152,93 @@
     var overdue = installments.filter(function (x) { return x.status !== 'Paid' && U.daysBetween(x.dueDate, new Date()) > 0; });
     var overdueAmount = overdue.reduce(function (sum, x) { return sum + Math.max(0, Number(x.amount || 0) - Number(x.paidAmount || 0)); }, 0);
 
-    EQ.app.setHeading(isAdmin ? 'Team overview' : 'My dashboard', isAdmin ? 'Team pipeline, follow-ups due today and recent activity.' : 'Your leads, due follow-ups and recent activity.', 'Dashboard · ' + todayLabel);
-    EQ.app.setActions('<a class="btn btn-outline-primary" href="leads.html">' + EQ.icon('people') + 'All leads</a><a class="btn btn-primary" href="lead-form.html">' + EQ.icon('plus-lg') + 'Add lead</a>');
+    EQ.app.setHeading(isAdmin ? 'Team overview' : 'My overview', '');
+    EQ.app.setActions('<a class="btn btn-outline-primary" href="followups.html">' + EQ.icon('calendar3') + 'Schedule</a><a class="btn btn-primary" href="lead-form.html">' + EQ.icon('plus-lg') + 'New lead</a>');
 
-    host.innerHTML = errorNotice + '<div class="metric-grid">' +
-      metric('people-fill', 'blue', isAdmin ? 'Total leads' : 'My leads', total, '<span>All captured prospects in the pipeline</span>') +
-      metric('lightning-charge-fill', 'orange', 'Active opportunities', active.length, '<span>Currently being worked by the team</span>') +
-      metric('graph-up-arrow', 'teal', 'Closed won', won.length, '<span>Win rate <b>' + winRate + '%</b> of closed deals</span>') +
-      metric('bar-chart-line-fill', 'purple', 'Pipeline value', money(pipelineValue, true), '<span>Average model score <b>' + (avgScore == null ? '—' : avgScore + '/100') + '</b></span>') +
-    '</div>' +
-    '<div class="content-grid grid-2 mb-16">' +
-      '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Property matching</h2><p class="section-subtitle">Ranked available-property results for visible leads</p></div><a class="section-link" href="properties.html">Manage inventory ' + EQ.icon('arrow-right') + '</a></div><div class="metric-grid"><article class="metric-card"><div class="metric-label">Exact match</div><div class="metric-value">' + Number(matchingCounts.exact_match || 0) + '</div></article><article class="metric-card"><div class="metric-label">Alternatives</div><div class="metric-value">' + Number(matchingCounts.alternatives || 0) + '</div></article><article class="metric-card"><div class="metric-label">No match</div><div class="metric-value">' + Number(matchingCounts.no_match || 0) + '</div></article><article class="metric-card"><div class="metric-label">Available properties</div><div class="metric-value">' + properties.filter(function (p) { return p.status === 'Available'; }).length + '</div></article></div></section>' +
-      '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Deals &amp; payments</h2><p class="section-subtitle">Booking and collection status</p></div><a class="section-link" href="payments.html">View payments ' + EQ.icon('arrow-right') + '</a></div><div class="metric-grid metric-grid-5"><article class="metric-card"><div class="metric-label">Active deals</div><div class="metric-value">' + activeDeals.length + '</div></article><article class="metric-card"><div class="metric-label">Completed deals</div><div class="metric-value">' + completedDeals.length + '</div></article><article class="metric-card"><div class="metric-label">Received</div><div class="metric-value">' + money(received, true) + '</div></article><article class="metric-card"><div class="metric-label">Pending</div><div class="metric-value">' + money(pending, true) + '</div></article><article class="metric-card"><div class="metric-label">Overdue</div><div class="metric-value">' + overdue.length + '</div><div class="metric-foot">' + money(overdueAmount, true) + '</div></article></div></section>' +
-    '</div>' +
-    '<div class="content-grid grid-2 mb-16">' +
-      '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Lead acquisition</h2><p class="section-subtitle">New prospects added in the last six months</p></div><span class="pill pill-blue">' + EQ.icon('graph-up-arrow') + ' Monthly</span></div><div class="chart-wrap"><canvas id="leadTrendChart" aria-label="Leads created by month"></canvas></div></section>' +
-      '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Lead temperature</h2><p class="section-subtitle">Hot, warm and cold across open leads</p></div><a class="section-link" href="leads.html">View all ' + EQ.icon('arrow-right') + '</a></div><div class="chart-donut-layout"><div class="chart-wrap"><canvas id="temperatureChart" aria-label="Lead temperature breakdown"></canvas></div><div class="chart-legend">' + ['Hot', 'Warm', 'Cold'].map(function (t, i) { var c = tempCounts[i]; var color = ['#ec6266', '#eea53f', '#4a9ee5'][i]; return '<div class="chart-legend-row"><span><i class="legend-dot" style="background:' + color + '"></i>' + t + '</span><strong>' + c + ' <small>(' + (scoredLeads.length ? Math.round(c / scoredLeads.length * 100) : 0) + '%)</small></strong></div>'; }).join('') + '<div class="chart-legend-note">' + (scoredLeads.length ? 'Scores come from the backend model.' : 'No model scores are available yet.') + '</div></div></div></section>' +
-    '</div>' +
-    '<div class="content-grid grid-2 mb-16">' +
-      '<section class="card-panel table-card"><div class="table-head section-heading"><div><h2 class="section-title">Highest-priority leads</h2><p class="section-subtitle">Ranked by score, highest first</p></div><a class="btn btn-light btn-sm" href="leads.html?temperature=Hot">View leads ' + EQ.icon('arrow-right') + '</a></div><div class="table-responsive"><table class="table data-table"><thead><tr><th>Lead</th><th>Property interest</th><th>Temperature</th><th>Score</th><th>Budget</th></tr></thead><tbody>' + (topLeads.length ? topLeads.map(leadRow).join('') : '<tr><td colspan="5">' + U.emptyState({ title: 'No leads yet', text: 'Add your first prospect to start building your pipeline.', icon: 'people' }) + '</td></tr>') + '</tbody></table></div></section>' +
-      '<div class="stack-16"><section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Next follow-ups</h2><p class="section-subtitle">' + due.length + ' due today or overdue</p></div><a class="section-link" href="followups.html">See schedule ' + EQ.icon('arrow-right') + '</a></div>' + (nextItems.length ? nextItems.map(function (f) { return followupRow(f, leadMap); }).join('') : U.emptyState({ icon: 'calendar-check-fill', title: 'Your schedule is clear', text: 'New reminders will show up here.' })) + '</section>' +
-      '<div class="alert-banner"><span class="alert-icon">' + EQ.icon(due.length ? 'exclamation-lg' : 'stars') + '</span><div><strong>' + (due.length ? due.length + ' conversations need attention' : 'Priority lead') + '</strong><p>' + (topLeads[0] ? U.esc(topLeads[0].name) + ' has your strongest lead signal at ' + topLeads[0].score + '/100. ' + (topLeads[0].timeline === 'Immediate' ? 'Their timeline is immediate — prioritize a personal follow-up.' : 'A timely, helpful follow-up can keep this opportunity moving.') : 'Model scores will appear when the backend model is connected.') + '</p><a class="section-link mt-2" href="' + (due.length ? 'followups.html' : 'leads.html?temperature=Hot') + '">' + (due.length ? 'Review follow-ups' : 'Review priority leads') + ' ' + EQ.icon('arrow-right') + '</a></div></div></div>' +
-    '</div>' +
-    '<div class="content-grid grid-2">' +
-      '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Pipeline stages</h2><p class="section-subtitle">A quick read on where prospects are in the journey</p></div><a class="section-link" href="leads.html">Manage leads ' + EQ.icon('arrow-right') + '</a></div><div class="pipeline-bars">' + stages.map(function (s, i) { var count = stageCounts[i]; var colors = ['#4d8de8', '#36a4cc', '#8168df', '#dd79a8', '#eaa149', '#4386e8', '#27a77d', '#a0aab5']; return '<a class="pipeline-row" href="leads.html?status=' + encodeURIComponent(s) + '"><span class="pipeline-stage"><i class="legend-dot" style="background:' + colors[i] + '"></i>' + U.esc(s) + '</span><span class="pipeline-progress"><span style="width:' + Math.round(count / maxStage * 100) + '%;background:' + colors[i] + '"></span></span><strong>' + count + '</strong></a>'; }).join('') + '</div></section>' +
-      (isAdmin ? '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Team performance</h2><p class="section-subtitle">Lead ownership and active pipeline value</p></div><span class="pill pill-purple">' + users.filter(function (x) { return x.role === 'agent'; }).length + ' agents</span></div><div class="team-performance-list">' + renderTeam(users, leads) + '</div></section>' : '<section class="card-panel"><div class="section-heading"><div><h2 class="section-title">Recent activity</h2><p class="section-subtitle">Latest updates from your workspace</p></div><a class="section-link" href="leads.html">View pipeline ' + EQ.icon('arrow-right') + '</a></div><div class="activity-list">' + (activities.filter(function (x) { return x.agentId === user.id; }).slice(0, 4).map(activityRow).join('') || U.emptyState({ title: 'No activity yet', text: 'Your updates will appear here.' })) + '</div></section>') +
-    '</div>';
+    var matchTotal = ['exact_match', 'alternatives', 'no_match'].reduce((n, key) => n + Number(matchingCounts[key] || 0), 0);
+    var newCount = visible.filter(l => U.localMonthKey(l.createdAt) === U.localMonthKey(new Date())).length;
+    var events = activities.filter(x => isAdmin || x.agentId === user.id).slice(0, 5);
+    host.innerHTML = errorNotice + workQueue(extra.queue, extra.metrics) + '<div class="metric-grid overview-metrics">' +
+      metric('Total leads', total, newCount + ' added this month') +
+      metric('Open leads', active.length, active.filter(l => l.temperature === 'Hot').length + ' rated hot') +
+      metric('Closed won', won.length, closed.length ? winRate + '% of closed leads' : 'No closed leads') +
+      metric('Pipeline value', money(pipelineValue, true), 'Open lead budgets') +
+    '</div><div class="overview-layout">' +
+      '<section class="card-panel trend"><div class="section-heading"><h2 class="section-title">New leads</h2>' +
+        '<select class="form-select" id="trendRange" aria-label="New leads period"><option value="6">Last 6 months</option><option value="12" selected>Last 12 months</option></select></div>' +
+        '<div class="chart-wrap"><canvas id="leadTrendChart" role="img"></canvas></div></section>' +
+      '<section class="card-panel agenda">' + heading('Follow-ups') +
+        '<div class="segmented-tabs" role="group" aria-label="Follow-up period"></div><div id="agendaList"></div></section>' +
+      '<section class="card-panel">' + heading('Top open leads', 'leads.html?sort=score', 'All leads') +
+        (topLeads.map(leadRow).join('') || U.emptyState({ title: 'No scored open leads', text: 'Open leads with a score appear here.' })) + '</section>' +
+      '<section class="card-panel">' + heading('Pipeline stages') + '<div class="pipeline-bars">' +
+        stages.map(function (stage, i) {
+          return '<a class="pipeline-row" href="leads.html?status=' + encodeURIComponent(stage) + '"><span class="pipeline-stage">' + U.esc(stage) + '</span>' +
+            '<span class="pipeline-progress"><span style="width:' + (stageCounts[i] / maxStage * 100) + '%"></span></span><strong>' + stageCounts[i] + '</strong></a>';
+        }).join('') + '</div></section></div>' +
+      '<div class="content-grid grid-3 mb-16"><section class="card-panel">' + heading('Lead temperature', 'analytics.html', 'Analytics') +
+        '<div class="temperature-scale">' + temps.map((t, i) => '<span style="flex:' + tempCounts[i] + '"></span>').join('') + '</div>' +
+        summary(temps.map((t, i) => ['<a href="leads.html?temperature=' + t + '">' + t + '</a>', tempCounts[i]]).concat([['Average score', avgScore == null ? '—' : avgScore + '/100']])) + '</section>' +
+      '<section class="card-panel">' + heading('Matching', 'properties.html', 'Inventory') +
+        '<p class="field-help">' + matchTotal + ' leads checked</p>' + summary([['Exact match', matchingCounts.exact_match], ['Alternatives', matchingCounts.alternatives], ['No match', matchingCounts.no_match], ['Available properties', properties.filter(p => p.status === 'Available').length]]) + '</section>' +
+      '<section class="card-panel">' + heading('Collections', 'payments.html', 'Payments') +
+        summary([['Active deals', activeDeals.length], ['Completed deals', completedDeals.length], ['Received', money(received, true)], ['Pending', money(pending, true)], ['Overdue (' + overdue.length + ')', money(overdueAmount, true)]]) + '</section></div>' +
+      '<div class="content-grid' + (isAdmin ? ' grid-2' : '') + '">' +
+        (isAdmin ? '<section class="card-panel">' + heading('Team performance', 'team.html', 'Team') + '<div class="team-performance-list">' + renderTeam(users, leads, pipeline) + '</div></section>' : '') +
+        '<section class="card-panel">' + heading('Recent activity') + (events.map(activityRow).join('') || '<p>No recent activity</p>') + '</section></div>';
 
-    if (window.Chart) {
-      var ctx = document.getElementById('leadTrendChart');
-      new Chart(ctx, { type: 'line', data: { labels: months.map(function (m) { return m.label; }), datasets: [{ label: 'New leads', data: trendData, borderColor: '#397fe3', backgroundColor: 'rgba(57,127,227,.10)', fill: true, tension: .38, borderWidth: 2.5, pointRadius: 3, pointHoverRadius: 5, pointBackgroundColor: '#fff', pointBorderWidth: 2 }] }, options: { plugins: { legend: { display: false }, tooltip: { callbacks: { label: function (c) { return ' ' + c.parsed.y + ' leads'; } } } }, scales: { x: { grid: { display: false }, border: { display: false }, ticks: { color: '#8d9baa' } }, y: { beginAtZero: true, suggestedMax: 6, grid: { color: '#edf1f5', drawTicks: false }, border: { display: false }, ticks: { precision: 0, padding: 8, color: '#9aa6b3' } } } } });
-      new Chart(document.getElementById('temperatureChart'), { type: 'doughnut', data: { labels: ['Hot', 'Warm', 'Cold'], datasets: [{ data: tempCounts, backgroundColor: ['#ec6266', '#eea53f', '#4a9ee5'], borderWidth: 0, hoverOffset: 4 }] }, options: { cutout: '73%', plugins: { legend: { display: false }, tooltip: { callbacks: { label: function (c) { return ' ' + c.label + ': ' + c.parsed + ' leads'; } } } } } });
+    var groups = { Today: today, Overdue: late, Upcoming: upcoming };
+    var tabs = host.querySelector('.agenda .segmented-tabs');
+    function showSchedule(key) {
+      var rows = groups[key];
+      tabs.querySelectorAll('button').forEach(function (button) {
+        button.classList.toggle('active', button.dataset.group === key);
+        button.setAttribute('aria-pressed', String(button.dataset.group === key));
+      });
+      document.getElementById('agendaList').innerHTML = rows.slice(0, 3).map(f => followupRow(f, leadMap)).join('') +
+        (rows.length ? '<a class="section-link agenda-more" href="followups.html?view=' + key.toLowerCase() + '">View ' + key.toLowerCase() + ' (' + rows.length + ') ' + EQ.icon('arrow-right') + '</a>' :
+        '<p class="empty-state">No follow-ups in this view.</p>');
     }
+    Object.keys(groups).forEach(function (key) {
+      var button = document.createElement('button');
+      button.className = 'seg-tab';
+      button.dataset.group = key;
+      button.innerHTML = key + '<span class="tab-count">' + groups[key].length + '</span>';
+      button.onclick = () => showSchedule(key);
+      tabs.appendChild(button);
+    });
+    showSchedule(today.length ? 'Today' : late.length ? 'Overdue' : 'Upcoming');
+
+    var chart, range = document.getElementById('trendRange');
+    function plot() {
+      var ctx = document.getElementById('leadTrendChart');
+      var months = getMonthKeys(Number(range.value));
+      var counts = months.map(m => visible.filter(l => U.localMonthKey(l.createdAt) === m.key).length);
+      ctx.setAttribute('aria-label', 'New leads. ' + months.map((m, i) => m.label + ' ' + counts[i]).join(', '));
+      if (!window.Chart) return;
+      if (chart) chart.destroy();
+      var fill = ctx.getContext('2d').createLinearGradient(0, 0, 0, 250);
+      fill.addColorStop(0, 'rgba(33,144,115,.26)');
+      fill.addColorStop(1, 'rgba(33,144,115,0)');
+      chart = new Chart(ctx, {
+        type: 'line',
+        data: { labels: months.map(m => m.label), datasets: [{
+          label: 'New leads', data: counts, borderColor: '#167963', backgroundColor: fill,
+          fill: true, cubicInterpolationMode: 'monotone', borderWidth: 2.5, pointRadius: 3,
+          pointHoverRadius: 5, pointBackgroundColor: '#fff', pointBorderWidth: 2
+        }] },
+        options: {
+          animation: false, interaction: { intersect: false, mode: 'index' },
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, border: { display: false }, ticks: { maxRotation: 0 } },
+            y: { beginAtZero: true, grid: { color: '#ebeeea', drawTicks: false }, border: { display: false }, ticks: { precision: 0, padding: 10, maxTicksLimit: 6 } }
+          }
+        }
+      });
+    }
+    range.onchange = plot;
+    plot();
   }
 
   var dataLoadErrors = [];
@@ -139,11 +251,12 @@
     leadsRequest, EQ.api.getFollowups({}), EQ.api.getUsers(), EQ.api.getActivities({ limit: 20 }),
     optionalResource('Properties', EQ.api.getProperties({})), optionalResource('Deals', EQ.api.getDeals()),
     optionalResource('Payments', EQ.api.getPayments()), optionalResource('Installments', EQ.api.getInstallments()),
-    matchingRequest
+    matchingRequest, EQ.app.ready, optionalResource('Work queue', EQ.api.getWorkQueue()), optionalResource('Review counts', EQ.api.queueMetrics())
   ]).then(function (results) {
     render(results[0], results[1], results[2], results[3], {
-      matchingCounts: results[8], properties: results[4], deals: results[5], payments: results[6], installments: results[7], errors: dataLoadErrors
+      queue: results[10] || [], metrics: results[11] || {}, matchingCounts: results[8], properties: results[4], deals: results[5], payments: results[6], installments: results[7], errors: dataLoadErrors
     });
+    bindQueue(results[10] || []);
   }).catch(function (err) {
     host.innerHTML = '<div class="card-panel">' + U.emptyState({ icon: 'exclamation-triangle-fill', title: 'Dashboard could not load', text: err.message || 'Please refresh and try again.' }) + '</div>';
   });

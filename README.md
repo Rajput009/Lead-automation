@@ -183,14 +183,14 @@ Sign in as admin, then send an authenticated `POST /api/demo/reset`. Do not enab
 
 ## Roadmap — Phases 2–5
 
-Phase 1 (CRM foundation — configurable pipeline, communications timeline, consent/DNC, tasks, tags, campaigns, stored automation rules, SLA) is **complete**. The remaining phases are planned in **[`docs/ROADMAP.md`](docs/ROADMAP.md)** (operational plan: integration points, schema changes, tests per phase) and summarized in [`docs/FYP_DOCUMENTATION.md`](docs/FYP_DOCUMENTATION.md) Chapter 5:
+Phase 1 (CRM foundation — configurable pipeline, communications timeline, consent/DNC, tasks, tags, campaigns, stored automation rules, SLA) is **complete**. Phase 2 adds reviewed sending and Phase 3 adds editable reply suggestions. Provider configuration and the remaining phases are documented in **[`docs/ROADMAP.md`](docs/ROADMAP.md)** (operational plan: integration points, schema changes, tests per phase) and summarized in [`docs/FYP_DOCUMENTATION.md`](docs/FYP_DOCUMENTATION.md) Chapter 5:
 
 1. **Phase 2 — Real WhatsApp/SMS/email sending** (manual send first; provider adapters; consent/DNC gates become the send gate; webhooks for delivery status; STOP-keyword opt-out).
-2. **Phase 3 — AI reply drafts** (suggest-reply endpoint; always a `Draft`; human approves and sends; never auto-sent).
+2. **Phase 3 — AI reply suggestions** (editable text with a local template fallback). Set `OPENAI_API_KEY` in Flask to enable model suggestions. Agents save drafts and confirm sends separately.
 3. **Phase 4 — AI calling** (click-to-call first, then AI voice with transcripts; logged on the existing timeline).
 4. **Phase 5 — automation rule execution** (event-driven engine on existing hooks; actions reuse Phase 1 primitives; every run audited in `automation_runs`; dry-run + kill-switch).
 
-Nothing in Phases 2–5 reworks the Phase 1 foundation — consent, DNC, audit, and migration discipline carry through unchanged.
+For a local demo, start Flask with `ESTATEIQ_MESSAGING_MODE=mock`. See [provider setup](docs/ROADMAP.md#provider-setup) for Twilio, SMTP and signed callbacks.
 
 ## Tests
 

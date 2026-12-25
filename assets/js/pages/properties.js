@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var EQ = window.EQ, U = EQ.utils, host = EQ.app.content(), user = EQ.app.user();
+  var gallery = true;
   var properties = [], filters = { q: '', status: '', propertyType: '' }, editing = null, isAdmin = user.role === 'admin';
 
   function options(items, selected, placeholder) {
@@ -15,18 +16,70 @@
   function propImage(p) { return p.imageUrl || U.propertyImage(p.propertyType); }
   function propFeatures(p) { return Array.isArray(p.features) ? p.features.join(', ') : String(p.features || ''); }
 
+  function knowledgeButton(p) {
+    return '<button type="button" class="btn btn-light btn-sm" data-excerpts="' + U.esc(p.id) + '">Sources</button>';
+  }
+
+  function showExcerpts(id) {
+    var property = properties.find(function (p) { return p.id === id; });
+    var panel = document.getElementById('sourcePanel');
+    panel.hidden = false;
+    panel.innerHTML = '<div class="section-heading"><h2 class="section-title">' + U.esc(propTitle(property)) +
+      '</h2><button class="btn btn-light btn-sm" id="closeSources">Close</button></div>' +
+      '<div id="sourceList"></div>' + (isAdmin ? '<form id="sourceForm"><label class="form-label d-block">Document and page' +
+      '<input class="form-control" maxlength="250" required id="sourceName"></label>' +
+      '<label class="form-label d-block">Approved excerpt<textarea class="form-control" rows="3" maxlength="2000" required id="sourceText"></textarea></label>' +
+      '<button class="btn btn-primary btn-sm">Approve excerpt</button></form>' : '');
+    panel.scrollIntoView({ block: 'start' });
+    panel.querySelector('#closeSources').onclick = function () { panel.hidden = true; };
+    function renderSources(rows) {
+      panel.querySelector('#sourceList').innerHTML = rows.map(function (row) {
+        return '<div class="border-top py-3"><strong>' + U.esc(row.source) + '</strong><p class="lead-notes-text">' +
+          U.esc(row.text) + '</p><small>' + U.esc(row.approvedBy || '') + ' · ' + U.esc(U.formatDateTime(row.approvedAt)) +
+          '</small>' + (isAdmin ? ' <button class="btn btn-light btn-sm" data-withdraw="' + U.esc(row.id) +
+          '">Withdraw</button>' : '') + '</div>';
+      }).join('') || '<p>No approved excerpts.</p>';
+      U.qsa('[data-withdraw]', panel).forEach(function (button) {
+        button.onclick = function () { EQ.api.excerpts(id, null, button.dataset.withdraw).then(renderSources).catch(fail); };
+      });
+    }
+    function fail(err) { U.toast(err.message, 'danger'); }
+    if (isAdmin) panel.querySelector('form').onsubmit = function (event) {
+      event.preventDefault();
+      var form = event.target;
+      EQ.api.excerpts(id, { source: val('sourceName'), text: val('sourceText') }).then(function (rows) {
+        form.reset();
+        renderSources(rows);
+      }).catch(fail);
+    };
+    EQ.api.excerpts(id).then(renderSources).catch(fail);
+  }
+
+  function listing(p) {
+    var features = [p.propertyType, p.purpose, p.size ? p.size + ' ' + (p.sizeUnit || 'sqft') : '', p.bedrooms ? p.bedrooms + ' beds' : ''];
+    return '<article class="listing"><img src="' + U.esc(propImage(p)) + '" loading="lazy" alt="">' +
+      '<div class="listing-body"><div class="listing-price"><strong>' + U.formatCurrency(p.price || 0, true) + '</strong>' +
+      '<span class="pill ' + (p.status === 'Available' ? 'pill-green' : p.status === 'Reserved' ? 'pill-orange' : 'pill-gray') + '">' + U.esc(p.status || 'Available') + '</span></div>' +
+      '<h2 class="section-title">' + U.esc(propTitle(p)) + '</h2><p>' + U.esc(p.location) + '</p>' +
+      '<small>' + U.esc(features.filter(Boolean).join(' · ')) + '</small>' +
+      (propFeatures(p) ? '<p class="mt-2">' + U.esc(propFeatures(p)) + '</p>' : '') +
+      '<footer>' + knowledgeButton(p) + (isAdmin ? '<button type="button" class="btn btn-light btn-sm" data-edit="' + U.esc(p.id) + '">Edit</button>' +
+        '<button type="button" class="btn btn-light btn-sm text-danger" data-delete="' + U.esc(p.id) + '">Delete</button>' : '') + '</footer>' +
+      '</div></article>';
+  }
+
   function row(p) {
     return '<tr>' +
       '<td><div class="property-cell"><img class="property-thumb" src="' + U.esc(propImage(p)) + '" alt="" loading="lazy"><span class="property-copy"><strong>' + U.esc(propTitle(p)) + '</strong><small>' + U.esc(p.propertyType) + ' · ' + U.esc(p.purpose || 'Buy') + '</small></span></div></td>' +
       '<td>' + U.esc(p.location) + '</td><td class="nowrap"><strong>' + U.formatCurrency(p.price || 0, true) + '</strong></td>' +
       '<td>' + (p.size != null ? U.esc(p.size + ' ' + (p.sizeUnit || 'sqft')) : '—') + (p.bedrooms != null ? '<small class="d-block text-muted">' + U.esc(p.bedrooms) + ' beds</small>' : '') + '</td>' +
       '<td><span class="pill ' + (p.status === 'Available' ? 'pill-green' : p.status === 'Reserved' ? 'pill-orange' : 'pill-gray') + '">' + U.esc(p.status || 'Available') + '</span></td>' +
-      '<td>' + (isAdmin ? '<div class="d-flex gap-1"><button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(p.id) + '">Edit</button><button class="btn btn-light btn-sm text-danger" type="button" data-delete="' + U.esc(p.id) + '">Delete</button></div>' : '<span class="text-muted">View only</span>') + '</td></tr>';
+      '<td>' + knowledgeButton(p) + (isAdmin ? '<div class="d-flex gap-1"><button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(p.id) + '">Edit</button><button class="btn btn-light btn-sm text-danger" type="button" data-delete="' + U.esc(p.id) + '">Delete</button></div>' : '<span class="text-muted">View only</span>') + '</td></tr>';
   }
 
   function form(p) {
     p = p || {};
-    return '<section class="card-panel mb-16" id="propertyFormPanel"><div class="section-heading"><div><h2 class="section-title">' + (p.id ? 'Edit property' : 'Add property') + '</h2><p class="section-subtitle">Add inventory details for transparent customer matching.</p></div></div>' +
+    return '<section class="card-panel mb-16" id="propertyFormPanel"><div class="section-heading"><div><h2 class="section-title">' + (p.id ? 'Edit property' : 'Add property') + '</h2><p class="section-subtitle">Enter the details used to match this property to leads.</p></div></div>' +
       '<form id="propertyForm"><input type="hidden" id="propertyId" value="' + U.esc(p.id || '') + '"><div class="row g-3">' +
       '<div class="col-md-6"><label class="form-label" for="propertyTitle">Property title *</label><input class="form-control" id="propertyTitle" required value="' + U.esc(p.propertyTitle || p.title || '') + '"></div>' +
       '<div class="col-md-6"><label class="form-label" for="propertyLocation">Location *</label><input class="form-control" id="propertyLocation" required value="' + U.esc(p.location || '') + '" placeholder="e.g. Chakwal City"></div>' +
@@ -52,7 +105,7 @@
   }
 
   function render() {
-    EQ.app.setHeading('Property inventory', 'Available, reserved and sold properties used for matching.', 'Properties');
+    EQ.app.setHeading('Properties', '');
     EQ.app.setActions(isAdmin ? '<button class="btn btn-primary" type="button" id="addProperty">' + EQ.icon('plus-lg') + 'Add property</button>' : '');
     var filtered = properties.filter(function (p) {
       if (filters.status && p.status !== filters.status) return false;
@@ -70,7 +123,7 @@
     }
     var formValues = null;
     var openForm = document.getElementById('propertyForm');
-    if (openForm) {
+    if (openForm && editing && val('propertyId') === (editing.id || '')) {
       formValues = {};
       Array.prototype.forEach.call(openForm.elements, function (field) {
         if (field.id && field.type !== 'submit' && field.type !== 'button') {
@@ -78,11 +131,21 @@
         }
       });
     }
-    host.innerHTML = (editing ? form(editing === true ? {} : editing) : '') +
+    host.innerHTML = '<section hidden class="card-panel mb-16" id="sourcePanel"></section>' + (editing ? form(editing === true ? {} : editing) : '') +
       '<div class="metric-grid mb-16"><article class="metric-card"><div class="metric-label">Total properties</div><div class="metric-value">' + properties.length + '</div></article><article class="metric-card"><div class="metric-label">Available</div><div class="metric-value">' + available + '</div></article><article class="metric-card"><div class="metric-label">Reserved</div><div class="metric-value">' + properties.filter(function (p) { return p.status === 'Reserved'; }).length + '</div></article><article class="metric-card"><div class="metric-label">Sold</div><div class="metric-value">' + properties.filter(function (p) { return p.status === 'Sold'; }).length + '</div></article></div>' +
-      '<section class="card-panel table-card"><div class="filter-row"><div class="filter-search"><span>' + EQ.icon('search') + '</span><input class="form-control" id="propertySearch" type="search" placeholder="Search property, location, feature…" value="' + U.esc(filters.q) + '"></div><select class="form-select" id="propertyStatusFilter" aria-label="Filter availability">' + options(EQ.CONFIG.options.propertyStatuses, filters.status, 'All statuses') + '</select><select class="form-select" id="propertyTypeFilter" aria-label="Filter property type">' + options(EQ.CONFIG.options.propertyTypes, filters.propertyType, 'All types') + '</select></div>' +
-      '<div class="table-responsive"><table class="table data-table"><thead><tr><th>Property</th><th>Location</th><th>Price</th><th>Size</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + (filtered.length ? filtered.map(row).join('') : '<tr><td colspan="6"><div class="empty-state"><h6>No matching properties</h6><p>Add inventory or clear the filters.</p></div></td></tr>') + '</tbody></table></div></section>';
+      '<section class="card-panel table-card"><div class="filter-row"><div class="filter-search"><span>' + EQ.icon('search') + '</span><input class="form-control" id="propertySearch" aria-label="Search properties" type="search" placeholder="Search property, location, feature…" value="' + U.esc(filters.q) + '"></div><select class="form-select" id="propertyStatusFilter" aria-label="Filter availability">' + options(EQ.CONFIG.options.propertyStatuses, filters.status, 'All statuses') + '</select><select class="form-select" id="propertyTypeFilter" aria-label="Filter property type">' + options(EQ.CONFIG.options.propertyTypes, filters.propertyType, 'All types') + '</select>' +
+      '<button class="btn btn-light" id="listingView" type="button">' + (gallery ? EQ.icon('list-ul') + 'List view' : EQ.icon('grid-fill') + 'Gallery view') + '</button></div>' +
+      (!filtered.length ? '<div class="empty-state inventory-empty">' + EQ.icon('buildings-fill') +
+        '<h2 class="section-title">' + (properties.length ? 'No matching properties' : 'No properties yet') + '</h2><p>' +
+        (properties.length ? 'Change the filters or search for another location.' : isAdmin ? 'Add your first property to start matching it with leads.' : 'Properties added by your administrator will appear here.') + '</p></div>' :
+        gallery ? '<div class="listings">' + filtered.map(listing).join('') + '</div>' :
+      '<div class="table-responsive"><table class="table data-table"><thead><tr><th>Property</th><th>Location</th><th>Price</th><th>Size</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>' + filtered.map(row).join('') + '</tbody></table></div>') + '</section>';
 
+    U.labelTableRows(host);
+    U.qsa('[data-excerpts]', host).forEach(function (button) {
+      button.onclick = function () { showExcerpts(button.dataset.excerpts); };
+    });
+    document.getElementById('listingView').onclick = function () { gallery = !gallery; render(); };
     var add = document.getElementById('addProperty'); if (add) add.addEventListener('click', function () { editing = true; render(); });
     var cancel = document.getElementById('cancelProperty'); if (cancel) cancel.addEventListener('click', function () { editing = null; render(); });
     var formEl = document.getElementById('propertyForm');

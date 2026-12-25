@@ -7,7 +7,11 @@
 
   function field(name) { var el = form.elements[name]; return el ? String(el.value || '').trim() : ''; }
   function numberOrNull(name) { var value = field(name); return value === '' ? null : Number(value); }
-  function message(text, type) { alert.innerHTML = '<div class="alert alert-' + (type || 'danger') + ' mt-3">' + U.esc(text) + '</div>'; }
+  function message(text, type) {
+    alert.innerHTML = '<div class="alert alert-' + (type || 'danger') + ' mt-3">' + U.esc(text) + '</div>';
+    alert.focus({ preventScroll: true });
+    alert.scrollIntoView({ block: 'center' });
+  }
 
   form.addEventListener('submit', function (event) {
     event.preventDefault(); alert.innerHTML = '';
@@ -27,6 +31,23 @@
       budgetMax: budgetMax, requiredSize: numberOrNull('requiredSize'), requiredBedrooms: numberOrNull('requiredBedrooms'),
       financingReadiness: field('financingReadiness') || 'Unknown', preferredContactTime: field('preferredContactTime'),
       notes: field('notes'), websiteUrl: field('websiteUrl'), consent: true
-    }).then(function () { form.reset(); message('Your inquiry has been received. A sales agent will contact you.', 'success'); }).catch(function (err) { message(err.message || 'Unable to submit inquiry.'); }).then(function () { U.setLoading(button, false); });
+    }).then(function () {
+      form.reset();
+      form.hidden = true;
+      document.querySelector('.auth-intro p').hidden = true;
+      message('Inquiry received. A sales agent will contact you.', 'success');
+      var again = document.createElement('button');
+      again.className = 'btn btn-outline-primary';
+      again.textContent = 'Submit another inquiry';
+      again.onclick = function () {
+        alert.replaceChildren();
+        form.hidden = false;
+        document.querySelector('.auth-intro p').hidden = false;
+        form.elements.namedItem('name').focus();
+      };
+      alert.appendChild(again);
+    }).catch(function (err) {
+      message(err.message || 'Unable to submit inquiry.');
+    }).finally(function () { U.setLoading(button, false); });
   });
 })();

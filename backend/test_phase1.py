@@ -558,9 +558,10 @@ class Phase1TestCase(unittest.TestCase):
 
     def test_pipeline_requires_at_least_one_active_stage(self) -> None:
         import sqlite3
+        from contextlib import closing
 
         # Park every lead on one stage, then deactivate the rest.
-        with sqlite3.connect(self.db_path) as raw:
+        with closing(sqlite3.connect(self.db_path)) as raw:
             raw.execute("UPDATE leads SET status='Booking'")
             raw.commit()
 

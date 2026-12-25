@@ -43,7 +43,13 @@ function waitForLog(child, pattern, bufferRef) {
 }
 
 test('the dev server serves the frontend and forwards same-origin API requests', async (t) => {
+  let respondAfterNavigation;
+  const pending = new Promise(resolve => { respondAfterNavigation = resolve; });
   const backend = http.createServer((req, res) => {
+    if (req.url === '/api/slow-response') {
+      respondAfterNavigation(res);
+      return;
+    }
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
@@ -112,4 +118,15 @@ test('the dev server serves the frontend and forwards same-origin API requests',
   assert.equal(identityApi.status, 200);
   assert.equal(identityApi.headers.get('content-encoding'), null);
   assert.equal(identityApi.headers.get('vary'), 'Accept-Encoding');
+
+  // A navigation can close the downstream socket before the API sends its headers.
+  const abandoned = http.get(base + '/api/slow-response', { headers: { 'Accept-Encoding': 'gzip' } });
+  abandoned.on('error', () => {});
+  const lateResponse = await pending;
+  abandoned.destroy();
+  await once(abandoned, 'close').catch(() => {});
+  lateResponse.writeHead(200, { 'Content-Type': 'application/json' });
+  lateResponse.end('{}');
+  await once(lateResponse, 'finish');
+  assert.equal((await fetch(base + '/api/ping')).status, 200);
 });

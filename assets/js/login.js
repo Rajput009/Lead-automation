@@ -30,13 +30,16 @@
   function destination(user) { window.location.href = user.role === 'admin' ? 'pages/dashboard.html' : 'pages/agent-dashboard.html'; }
 
   U.qsa('[data-demo]').forEach(function (button) {
+    button.insertAdjacentHTML('afterbegin', EQ.icon(button.dataset.demo === 'admin' ? 'people' : 'person-lines-fill'));
     button.addEventListener('click', function () {
       var account = EQ.CONFIG.demoAccounts.find(function (x) { return x.role === button.dataset.demo; });
       if (!account) return;
+      password.type = 'password';
+      document.getElementById('togglePassword').setAttribute('aria-label', 'Show password');
       email.value = account.email;
       password.value = account.password;
       clearError();
-      email.focus();
+      form.requestSubmit();
     });
   });
 
@@ -53,9 +56,12 @@
       showError('Enter your email address and password to continue.');
       return;
     }
+    if (submit.disabled) return;
+    U.qsa('[data-demo]').forEach(function (button) { button.disabled = true; });
     U.setLoading(submit, true, 'Signing in...');
     EQ.auth.login(email.value, password.value, !!(rememberMe && rememberMe.checked)).then(destination).catch(function (err) {
       U.setLoading(submit, false);
+      U.qsa('[data-demo]').forEach(function (button) { button.disabled = false; });
       showError(err.message || 'Unable to sign in. Please try again.');
     });
   });

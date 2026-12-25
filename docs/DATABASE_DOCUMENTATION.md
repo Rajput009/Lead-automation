@@ -13,7 +13,7 @@
 
 ## Abstract
 
-EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. Schema version 2 adds the Phase 1 CRM foundation: configurable pipeline stages, contact-preference and consent records with a do-not-contact flag, a unified manual communications timeline (including message drafts), general tasks, tags with many-to-many lead assignments, marketing campaigns, stored-but-not-executed automation rules with an empty runs audit table, and SLA policies that drive notification/escalation rules. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
+EstateIQ is a small real-estate customer-relationship-management application. Its database stores user accounts and sessions, property prospects (leads), follow-up reminders, an activity audit trail, installment plans, scheduled installments, payment transactions, payment-retry records, and authentication rate-limit counters. Schema version 3 adds provider delivery tracking. Schema version 2 adds the Phase 1 CRM foundation: configurable pipeline stages, contact-preference and consent records with a do-not-contact flag, a unified manual communications timeline (including message drafts), general tasks, tags with many-to-many lead assignments, marketing campaigns, stored-but-not-executed automation rules with an empty runs audit table, and SLA policies that drive notification/escalation rules. The database is implemented in SQLite and contains all implemented CRM tables. Primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, indexes, and one deletion-protection trigger are defined in the application schema. Additional domain validation and transaction rules are enforced by the Flask API.
 
 This report presents the system context, entity-relationship diagrams, relationship/cardinality explanations, a complete column-level data dictionary, integrity and deletion rules, indexes, example transaction workflows, design observations, and the complete current SQL schema. The included seed records are synthetic demonstration data; they are not real customer records and must not be used to support real-world model-performance claims.
 
@@ -345,22 +345,36 @@ Migration v2 seeds the eight original stages (`New` → `Closed Lost`). Renaming
 
 The API treats the latest record per lead+channel as authoritative: `OptedOut`/`Denied` sets `leads.do_not_contact`; a later `Granted` clears it.
 
-### 4.13 `communications` — unified timeline (manual logging + drafts)
+### 4.13 `communications` — unified timeline and provider messages
 
 | Column | SQLite type | Null / default | Key / constraint | Meaning |
 |---|---|---|---|---|
 | `id` | `TEXT` | NOT NULL | PK | Communication record (`comm_…`). |
 | `lead_id` | `TEXT` | NOT NULL | FK → `leads.id`, CASCADE, indexed | Associated lead. |
-| `agent_id` | `TEXT` | NOT NULL | FK → `users.id`, RESTRICT | User who logged it. |
+| `agent_id` | `TEXT` | NULL | FK → `users.id`, SET NULL | Actor or assigned agent. |
 | `channel` | `TEXT` | NOT NULL | — | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note`. |
 | `direction` | `TEXT` | NOT NULL | — | `Outbound`, `Inbound`, `Internal`. |
 | `status` | `TEXT` | NOT NULL | — | `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. |
 | `subject`, `body` | `TEXT` | NOT NULL, `''` | — | Optional subject and content. |
 | `outcome` | `TEXT` | NOT NULL, `''` | — | Optional call outcome. |
+| `provider`, `provider_message_id` | `TEXT` | NOT NULL, empty string | Unique pair for nonempty IDs | Provider and external message identifier. |
+| `queued_at` | `TEXT` | NULL | — | UTC timestamp of the outbound claim. |
 | `occurred_at` | `TEXT` | NOT NULL | — | When the interaction happened (defaults to now). |
 | `created_at`, `updated_at` | `TEXT` | NOT NULL | — | Record timestamps. |
 
-Phase 1 never sends anything: `Sent`/`Delivered`/`Read` are manual markers. The API enforces the DNC block, consent gate, and direction/status consistency described in `docs/API_CONTRACT.md`.
+Schema v8 adds `voice_calls` linked to the lead, agent and communication. The table keeps the reviewed phone numbers, consent reference, request ID, Twilio parent and child identifiers, progress and duration. Partial unique indexes prevent concurrent open calls for a lead or agent. Only connected calls contribute to contact clocks.
+
+Schema v7 adds `call_sessions` linked to a lead, consent and outbound communication. The unique request key prevents retries from creating extra calls. A partial unique index limits active sessions to one per lead. The transcript is JSON text. Simulation records and reviewed summaries persist with CRM history until demo reset or database removal. No audio is stored. A separate retention policy is required for live transcripts.
+
+Schema v6 adds `property_excerpts` with source, text, approving user and timestamp. `appointments` stores UTC intervals, status, revision, outcome and an optional property link. Ownership follows the lead. `agent_blocks` stores personal unavailability. Booking and rescheduling check conflicts inside a write transaction.
+
+Schema v5 adds `customer_facts` with a partial unique index for the current value of each lead field. Source edits and deletions retire linked facts. `lead_events` stores work for new leads, inventory changes, matching properties and overdue follow-ups. `lead_event_runs` records processing attempts. The worker retries failed events up to three attempts. Message reviews and lead events store the selected action and snooze expiry.
+
+Schema v4 adds `message_reviews` keyed by communication ID. New inbound text records enter the queue through a trigger. Source edits increment the revision and reset the current review. The reviewer, decision time and optional task link are saved atomically. Deleting a source removes its review. Existing messages enter the queue only when edited.
+
+Schema v3 adds the three provider fields through the atomic startup migration. A claimed Draft with a non-null queued_at serializes as Queued until acceptance or failure. The partial unique index idx_communications_provider_id deduplicates provider callbacks. Provider history prevents deleting the associated lead.
+
+Phase 3 uses the existing activities table for `ai_reply_suggested` events. Each event records the operator, lead, source, channel and original communication ID. Suggested text stays in the composer until the operator saves a draft.
 
 ### 4.14 `tasks` — general tasks (separate from `followups`)
 
@@ -399,9 +413,9 @@ Leads reference campaigns through `leads.campaign_id` (SET NULL).
 
 ### 4.18 `automation_rules` and 4.19 `automation_runs` (stored, not executed)
 
-`automation_rules`: `id` (`rule_…`), `name`, `trigger_type`, `condition_json` (JSON text), `action_json` (JSON text, NOT NULL), `is_active`, `created_by` FK, `created_at`, `updated_at`. API serialization always reports `executionEnabled: false` in Phase 1 — the rows are configuration storage for Phases 2–5.
+`automation_rules`: `id` (`rule_…`), `name`, `trigger_type`, `condition_json` (JSON text), `action_json` (JSON text, NOT NULL), `is_active`, `created_by` FK, `created_at`, `updated_at`. Effective execution requires the server switch, an active rule and a supported configuration.
 
-`automation_runs`: `id` (`run_…`), `rule_id` FK SET NULL, `lead_id` FK SET NULL, `status`, `triggered_by`, `executed_at`, `details_json`, `created_at`. The audit table ships empty and gains rows only when execution is implemented.
+`automation_runs`: `id` (`run_…`), `rule_id` FK SET NULL, `lead_id` FK CASCADE, `status`, `detail`, `created_at`. Active evaluations write one audit record in the event transaction. Phase 5.2 timers use deterministic run IDs for due incidents. The audit record and its action commit together. Repeated polls and ineligible leads do not add timer rows.
 
 ### 4.20 `sla_policies`
 
@@ -433,8 +447,8 @@ SQLite enforces the constraints written in DDL. The API adds rules that are inte
 | Task type / priority / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Site Visit`, `Document`, `Escalation`, `General` / `Low`, `Normal`, `High`, `Urgent` / `Pending`, `InProgress`, `Completed`, `Cancelled`, `Overdue`. |
 | Communication channel / direction / status | `Call`, `WhatsApp`, `SMS`, `Email`, `Meeting`, `Note` / `Outbound`, `Inbound`, `Internal` / `Logged`, `Draft`, `Sent`, `Delivered`, `Read`, `Failed`, `Received`. Outbound-only statuses: `Draft`, `Sent`, `Delivered`, `Read`; inbound-only: `Received`. |
 | Consent status | `Granted`, `Denied`, `OptedOut`, `Unknown` for `WhatsApp`, `SMS`, `Email`, `Call`. `OptedOut`/`Denied` set `do_not_contact`; `Granted` clears it. |
-| Outbound communication guard | New outbound records are rejected while `do_not_contact = 1`; `Sent`/`Delivered`/`Read` require the latest per-channel consent to be `Granted`. No outbound sending occurs in Phase 1. |
-| Automation execution | `automation_rules` are stored configuration only; `execution_enabled` is reported as `false` and `automation_runs` stays empty until Phases 2–5. |
+| Outbound communication guard | New outbound records are rejected while `do_not_contact = 1`; `Sent`/`Delivered`/`Read` require the latest per-channel consent to be `Granted`. Phase 2 checks both conditions when claiming a draft. |
+| Automation execution | Phase 5.1 runs internal actions when enabled. Previews leave the audit table unchanged. |
 | Plan eligibility | `Qualified`, `Site Visit`, `Negotiation`, or `Closed Won`. |
 | Follow-up type | `Call`, `WhatsApp`, `Email`, `Meeting`, `Site Visit`. |
 | Payment method | `Bank Transfer`, `Cash`, `Card`, `Cheque`. |
@@ -539,7 +553,7 @@ The current EstateIQ database contains all implemented tables organized around u
 
 ## Appendix A — Complete current SQL schema
 
-The following DDL is generated directly from `SCHEMA` in `backend/db.py` (schema version 2). The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
+The following DDL is the schema version 3 snapshot. For the current schema including version 8 voice calls, see `SCHEMA` in `backend/db.py`. The `schema_migrations` bookkeeping table and additive `ensure_column` migration steps are created by `initialize_database()` in code. Python-level enum and workflow validation is described in Sections 5–7 and is not implied to be part of this SQL listing.
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -774,6 +788,9 @@ CREATE TABLE IF NOT EXISTS communications (
     subject TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL DEFAULT '',
     outcome TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    queued_at TEXT,
     occurred_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

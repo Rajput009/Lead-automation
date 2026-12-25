@@ -10,11 +10,13 @@ import math
 import re
 from typing import Any, Iterable
 
+# Fixed rubric weights (sum = 100). This is transparent rule-based scoring,
+# intentionally separate from the trained ML lead-conversion model.
 MATCH_WEIGHTS = {
     "location": 30,
     "budget": 30,
     "propertyType": 20,
-    "sizeOrBedrooms": 20,
+    "sizeOrBedrooms": 20,  # only counted when the lead supplies size/bedroom requirements
 }
 
 _TYPE_ALIASES = {
@@ -125,7 +127,8 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
     else:
         unmet.append("Property type does not match")
 
-    # Optional size requirements. If none are supplied, renormalize over components checked.
+    # Optional size requirements. If none are supplied, renormalize over components checked
+    # (earned / total_weight only includes the categories that were actually evaluated).
     required_size = _number(lead.get("requiredSize") or lead.get("required_size"))
     required_bedrooms = _integer(lead.get("requiredBedrooms") or lead.get("required_bedrooms") or lead.get("bedrooms"))
     checks: list[bool] = []
@@ -162,7 +165,11 @@ def score_property(lead: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]
 
 
 def match_properties(lead: dict[str, Any], properties: Iterable[dict[str, Any]], *, limit: int = 5) -> dict[str, Any]:
-    """Return ranked exact matches, clearly labelled alternatives, or no-match."""
+    """Return ranked exact matches, clearly labelled alternatives, or no-match.
+
+    Only Available inventory is considered (Reserved/Sold are filtered out
+    here); exact matches have no unmet requirements, alternatives do.
+    """
     available = [prop for prop in properties if _text(prop.get("status", "Available")) == "Available"]
     safe_limit = max(1, min(50, int(limit or 5)))
     scored = [score_property(lead, prop) for prop in available]

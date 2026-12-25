@@ -453,7 +453,8 @@ def serialize_consent(row: sqlite3.Row) -> dict[str, Any]:
 def serialize_communication(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"], "leadId": row["lead_id"], "agentId": row["agent_id"], "channel": row["channel"],
-        "direction": row["direction"], "status": row["status"], "subject": row["subject"], "body": row["body"],
+        "direction": row["direction"], "status": "Queued" if row["status"] == "Draft" and row["queued_at"] else row["status"], "subject": row["subject"], "body": row["body"],
+        "provider": row["provider"], "providerMessageId": row["provider_message_id"], "queuedAt": row["queued_at"],
         "outcome": row["outcome"], "occurredAt": row["occurred_at"], "createdAt": row["created_at"], "updatedAt": row["updated_at"],
     }
 
@@ -635,9 +636,9 @@ def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: boo
         sla_scope = "" if is_admin else " AND l.agent_id=?"
         sla_args: list[Any] = [] if is_admin else [user_id]
         breaches = conn.execute(
-            f"""SELECT l.id,l.name,l.agent_id FROM leads l
+            f"""SELECT l.id,l.name,l.agent_id,coalesce(l.stage_entered_at,l.created_at) AS entered FROM leads l
                 WHERE l.do_not_contact=0
-                  AND COALESCE(l.stage_entered_at,l.created_at) < ?
+                  AND COALESCE(l.stage_entered_at,l.created_at) <= ?
                   AND (l.last_outbound_at IS NULL OR l.last_outbound_at < COALESCE(l.stage_entered_at,l.created_at))
                   AND l.status NOT IN (SELECT name FROM pipeline_stages WHERE is_won=1 OR is_lost=1)
                   {sla_scope}""",
@@ -651,16 +652,16 @@ def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: boo
                 """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
                    VALUES (?,?,?,?,?,?,?,NULL)""",
                 (
-                    f"sla_first_{item['id']}", item["agent_id"], item["id"], "sla",
+                    f"sla_first_{item['id']}_{item['entered']}", item["agent_id"], item["id"], "sla",
                     "First response SLA breached",
                     f"{item['name']} has had no outbound contact since entering the pipeline", now,
                 ),
             )
-            sla_first_response.add(f"sla_first_{item['id']}")
+            sla_first_response.add(f"sla_first_{item['id']}_{item['entered']}")
             for admin_id in admin_ids:
                 if admin_id == item["agent_id"]:
                     continue
-                esc_id = f"sla_first_{item['id']}_a{admin_id}"
+                esc_id = f"sla_first_{item['id']}_{item['entered']}_a{admin_id}"
                 conn.execute(
                     """INSERT OR IGNORE INTO notifications (id,user_id,lead_id,type,title,body,created_at,read_at)
                        VALUES (?,?,?,?,?,?,?,NULL)""",
@@ -674,7 +675,8 @@ def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: boo
         if policy["escalate_to_admin"] and admin_ids:
             overdue_tasks = conn.execute(
                 f"""SELECT t.id,t.title,t.lead_id,l.name AS lead_name FROM tasks t JOIN leads l ON l.id=t.lead_id
-                    WHERE t.status IN ('Pending','InProgress') AND t.due_at < ?
+                    WHERE t.status IN ('Pending','InProgress') AND t.due_at <= ?
+                      AND l.do_not_contact=0 AND l.status NOT IN (SELECT name FROM pipeline_stages WHERE is_won=1 OR is_lost=1)
                       {'AND t.agent_id=?' if not is_admin else ''}""",
                 [fu_cutoff, *([] if is_admin else [user_id])],
             ).fetchall()
@@ -691,6 +693,15 @@ def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: boo
                         ),
                     )
                     sla_task_escalations.add(esc_id)
+        # Timer-generated SLA alerts retire when a follow-up is resolved or rescheduled.
+        pending = conn.execute("""SELECT f.id,f.agent_id FROM followups f JOIN leads l ON l.id=f.lead_id
+            WHERE f.status='Pending' AND f.due_at<=? AND l.do_not_contact=0 AND
+            l.status NOT IN (SELECT name FROM pipeline_stages WHERE is_won=1 OR is_lost=1)""", (fu_cutoff,))
+        for item in pending:
+            if item["agent_id"] == user_id:
+                sla_task_escalations.add("fu_escal_" + item["id"])
+            if is_admin and policy["escalate_to_admin"]:
+                sla_task_escalations.add("fu_escal_" + item["id"] + "_a" + user_id)
     active_notification_ids = (
         active_followup_notifications | active_payment_notifications | active_task_notifications
         | sla_first_response | sla_task_escalations
@@ -699,7 +710,7 @@ def sync_due_notifications(conn: sqlite3.Connection, user_id: str, is_admin: boo
     stale = conn.execute(
         """SELECT id FROM notifications WHERE user_id=? AND read_at IS NULL
            AND (id LIKE 'followup_due_%' OR id LIKE 'payment_due_%' OR id LIKE 'task_due_%'
-                OR id LIKE 'sla_first_%' OR id LIKE 'task_escal_%')""",
+                OR id LIKE 'sla_first_%' OR id LIKE 'task_escal_%' OR id LIKE 'fu_escal_%')""",
         (user_id,),
     ).fetchall()
     for item in stale:
@@ -910,6 +921,11 @@ def build_lead_values(
 
 
 def save_prediction(conn: sqlite3.Connection, lead_id: str, *, now: datetime | None = None) -> sqlite3.Row:
+    """Score a lead with the trained model and persist the result on the leads row.
+
+    Called after lead create/update and follow-up completion. Raises
+    ModelUnavailableError (mapped to HTTP 503) when the model cannot score.
+    """
     row = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
     lead = serialize_lead(row)
     prediction = predict(
@@ -979,6 +995,8 @@ def insert_lead_record(conn: sqlite3.Connection, values: dict[str, Any], assigne
         conn, lead_id, assigned, "lead_created",
         f"{agent['name'] if agent else 'Someone'} added lead {values['name']}", at=now,
     )
+    from .automation import run
+    run(conn, "lead_created", lead_id)
     return saved
 
 
@@ -1013,11 +1031,17 @@ def __getattr__(name: str):
 
 def create_app(config: dict[str, Any] | None = None) -> Flask:
     from .crm_routes import register_crm_routes
+    from .messaging import register_messaging
+    from .replies import register_replies
+    from .work_queue import register_work_queue
     from .payment_routes import register_payment_routes
     from .auth_routes import current_user, require_admin, require_auth, register_auth_routes
     app = Flask(__name__)
     app.logger.setLevel(logging.INFO)
+    # Runtime configuration. DATABASE is the SQLite file every request opens via
+    # backend/db.py:get_db(); SYNTHETIC_CSV seeds a brand-new database.
     app.config.from_mapping(
+        AUTOMATION_ENABLED=os.getenv("ESTATEIQ_AUTOMATION_ENABLED", "0") == "1",
         DATABASE=os.environ.get("ESTATEIQ_DATABASE", str(DEFAULT_DB_PATH)),
         SYNTHETIC_CSV=os.environ.get("ESTATEIQ_SYNTHETIC_CSV", str(DEFAULT_SYNTHETIC_CSV)),
         PASSWORD_ITERATIONS=int(os.environ.get("ESTATEIQ_PASSWORD_ITERATIONS", "260000")),
@@ -1038,6 +1062,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     )
     if config:
         app.config.update(config)
+    # Close the request-scoped SQLite connection when the app context ends.
     app.teardown_appcontext(close_db)
 
     @app.errorhandler(ModelUnavailableError)
@@ -1210,6 +1235,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             "taskCounts": {"today": int(task_counts["today"]), "overdue": int(task_counts["overdue"]), "open": int(task_counts["open"])},
             "crm": {
                 "stages": stages,
+                "messaging": {key: provider.name for key, provider in app.extensions["channels"].items()},
                 "stageNames": [stage["name"] for stage in stages],
                 "tags": tags,
                 "campaigns": campaigns,
@@ -1470,6 +1496,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                     f"Stage changed to {values['status']}", notification_id=f"deal_updated_{existing_deal['id']}_{values['status']}",
                 )
             if owner_changed:
+                from .appointments import check_transfer
+                check_transfer(conn, lead_id, assigned)
                 # Child records inherit the lead owner so a transfer revokes the previous agent's access.
                 conn.execute("UPDATE followups SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
                 conn.execute("UPDATE tasks SET agent_id=? WHERE lead_id=?", (assigned, lead_id))
@@ -1484,6 +1512,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             elif not owner_changed:
                 record_activity(conn, lead_id, user["id"], "lead_updated", f"Lead details updated for {values['name']}", at=now)
             saved = save_prediction(conn, lead_id)
+            if status_changed:
+                from .automation import run
+                run(conn, "stage_changed", lead_id)
             conn.commit()
         except ApiError:
             conn.rollback()
@@ -1503,6 +1534,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         try:
             conn.execute("BEGIN IMMEDIATE")
             get_visible_lead(conn, lead_id)
+            if conn.execute("SELECT 1 FROM communications WHERE lead_id=? AND provider<>''", (lead_id,)).fetchone():
+                raise ApiError("A lead with provider messages cannot be deleted. Preserve its delivery history.", 409)
             if conn.execute("SELECT 1 FROM installment_plans WHERE lead_id=?", (lead_id,)).fetchone():
                 raise ApiError("A lead with an installment plan or payment history cannot be deleted; its financial records must be preserved.", 409)
             deal = conn.execute("SELECT * FROM deals WHERE lead_id=?", (lead_id,)).fetchone()
@@ -1584,6 +1617,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     @app.post("/api/ml/predict")
     @require_auth
     def predict_lead():
+        # Stateless scoring for the lead form's live preview. The payload already
+        # uses the model's camelCase feature names; only type-check the numerics.
         features = parse_json_object()
         for name in ("budget", "followupsDone", "daysSinceLastContact"):
             value = features.get(name)
@@ -1685,6 +1720,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                     raise ApiError("Follow-ups must be assigned to the lead's current owner.", 409)
             else:
                 agent_id = current_user()["id"]
+            from .appointments import check_followup
+            check_followup(conn, agent_id, touch_type, due_at)
             followup_id = make_id("fu")
             now = iso_datetime()
             conn.execute(
@@ -1723,6 +1760,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             touch_type = enum_value(data.get("type", row["type"]), "Touchpoint type", FOLLOWUP_TYPES)
             due_at = parse_timestamp(data["dueAt"], "Due date") if "dueAt" in data else row["due_at"]
             notes = clean_text(data.get("notes", row["notes"]), "Notes", max_length=2000)
+            from .appointments import check_followup
+            check_followup(conn, destination_lead["agent_id"], touch_type, due_at)
             now = iso_datetime()
             conn.execute(
                 "UPDATE followups SET lead_id=?,agent_id=?,type=?,due_at=?,notes=? WHERE id=?",
@@ -1849,7 +1888,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
 
     # ------------------------------------------------------------------
-    # Phase 1 — communications (manual logging + drafts, no sending)
+    # Communications and provider delivery
     # ------------------------------------------------------------------
 
 
@@ -1881,7 +1920,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
 
     # ------------------------------------------------------------------
-    # Phase 1 — automation rules & runs (stored, never executed yet)
+    # Automation rules and audit history
     # ------------------------------------------------------------------
 
 
@@ -1910,7 +1949,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         conn.execute("BEGIN IMMEDIATE")
         try:
             for table in (
-                "notifications", "activities", "payment_idempotency", "payments", "installments",
+                "lead_events", "notifications", "activities", "payment_idempotency", "payments", "installments",
                 "installment_plans", "followups", "deals", "leads", "property_matches",
                 # campaigns is seeded with fixed ids and is not cascaded from leads
                 # (leads.campaign_id is SET NULL), so it must be cleared explicitly.
@@ -1924,14 +1963,17 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 iterations=current_app.config["PASSWORD_ITERATIONS"],
                 seed_users=False,
             )
+            conn.execute("DELETE FROM lead_events")
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         return jsonify({"success": True, "message": "Synthetic demo CRM data has been restored."})
 
+    # Startup hook: create/migrate/seed the SQLite schema before serving requests.
     with app.app_context():
         initialize_database(app)
+    # Route modules receive the app and register their /api/* endpoints on it.
     from .property_routes import register_property_routes
     from .public_routes import register_public_inquiry_routes
     from .team_routes import register_notification_routes, register_team_routes
@@ -1943,6 +1985,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     register_auth_routes(app)
     register_payment_routes(app)
     register_crm_routes(app)
+    register_messaging(app)
+    register_replies(app)
+    register_work_queue(app)
+    from .appointments import register_appointments
+    from .knowledge import register_knowledge
+    register_appointments(app)
+    register_knowledge(app)
+    from .calling import register_calls
+    register_calls(app)
+    from .voice import register_voice
+    register_voice(app)
+    from .web_voice import register_web_voice
+    register_web_voice(app)
 
     return app
 
@@ -1988,6 +2043,10 @@ def main() -> None:
     local_proxy_default = host in {"127.0.0.1", "localhost", "::1"}
     trust_proxy_setting = os.environ.get("ESTATEIQ_TRUST_PROXY", "1" if local_proxy_default else "0")
     app.config["TRUST_PROXY"] = trust_proxy_setting.lower() in {"1", "true", "yes"}
+    from .voice_ops import start_worker
+    start_worker(app)
+    from .timers import start_scheduler
+    start_scheduler(app)
     app.run(
         host=host,
         port=port,

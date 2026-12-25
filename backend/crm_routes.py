@@ -80,7 +80,7 @@ def sync_lead_contact_clocks(conn: sqlite3.Connection, lead_id: str) -> None:
     outbound = conn.execute(
         """SELECT MAX(occurred_at) FROM communications
            WHERE lead_id=? AND direction='Outbound'
-             AND status IN ('Logged','Sent','Delivered','Read')""",
+             AND status IN ('Logged','Sent','Delivered','Read') AND provider<>'simulation'""",
         (lead_id,),
     ).fetchone()[0]
     followups = conn.execute(
@@ -97,6 +97,40 @@ def sync_lead_contact_clocks(conn: sqlite3.Connection, lead_id: str) -> None:
         "UPDATE leads SET last_outbound_at=?, last_inbound_at=?, last_contact_at=?, updated_at=? WHERE id=?",
         (last_outbound, inbound, last_contact, iso_datetime(), lead_id),
     )
+
+
+def save_consent(conn, lead, channel, status, source, notes, actor_id, now):
+    """Apply manual and inbound consent changes in the caller's transaction."""
+    lead_id = lead["id"]
+    consent_id = make_id("consent")
+    conn.execute(
+        """INSERT INTO contact_consents (id,lead_id,channel,status,source,recorded_by,recorded_at,notes)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (consent_id, lead_id, channel, status, source, actor_id, now, notes),
+    )
+    # Opt-out or refusal flips the lead-level DNC flag; a fresh grant clears it.
+    if status in {"OptedOut", "Denied"} and not lead["do_not_contact"]:
+        conn.execute("UPDATE leads SET do_not_contact=1,updated_at=? WHERE id=?", (now, lead_id))
+        record_activity(conn, lead_id, actor_id, "consent_changed", f"{channel} consent: {status} — do-not-contact enabled", at=now)
+    elif status == "Granted" and lead["do_not_contact"]:
+        conn.execute("UPDATE leads SET do_not_contact=0,updated_at=? WHERE id=?", (now, lead_id))
+        record_activity(conn, lead_id, actor_id, "consent_changed", f"{channel} consent: {status} — do-not-contact cleared", at=now)
+    else:
+        record_activity(conn, lead_id, actor_id, "consent_changed", f"{channel} consent recorded: {status}", at=now)
+    if status in {"Denied", "OptedOut"}:
+        from .automation import run
+        run(conn, "opt_out", lead_id)
+    row = conn.execute("SELECT * FROM contact_consents WHERE id=?", (consent_id,)).fetchone()
+    return row
+
+
+def require_consent(conn, lead_id, channel):
+    consent = conn.execute(
+        """SELECT status FROM contact_consents WHERE lead_id=? AND channel=?
+           ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (lead_id, channel)
+    ).fetchone()
+    if not consent or consent["status"] != "Granted":
+        raise ApiError(f"Recorded consent for {channel} is required before sending.", 403)
 
 
 def register_crm_routes(app) -> None:
@@ -474,7 +508,7 @@ def register_crm_routes(app) -> None:
         conn = get_db()
         get_visible_lead(conn, lead_id)
         rows = conn.execute(
-            "SELECT * FROM communications WHERE lead_id=? ORDER BY occurred_at DESC,id",
+            "SELECT * FROM communications WHERE lead_id=? ORDER BY occurred_at DESC,rowid DESC",
             (lead_id,),
         ).fetchall()
         return jsonify([serialize_communication(row) for row in rows])
@@ -494,14 +528,7 @@ def register_crm_routes(app) -> None:
                 raise ApiError("This lead is set to Do Not Contact. Outbound messages and drafts are blocked.", 403)
             # WP4 business rule: consent must not be revoked for this channel before recording an outbound send.
             if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
-                consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
-                    (lead_id, values["channel"]),
-                ).fetchone()
-                if consent is None or consent["status"] not in {"Granted"}:
-                    raise ApiError(
-                        f"Recorded consent for {values['channel']} is required before marking messages as sent.", 403
-                    )
+                require_consent(conn, lead_id, values["channel"])
             comm_id = make_id("comm")
             conn.execute(
                 """INSERT INTO communications (id,lead_id,agent_id,channel,direction,status,subject,body,outcome,occurred_at,created_at,updated_at)
@@ -541,19 +568,14 @@ def register_crm_routes(app) -> None:
             user = current_user()
             if row is None or (user["role"] != "admin" and row["lead_agent_id"] != user["id"]):
                 raise ApiError("Communication not found.", 404)
+            if row["provider"]:
+                raise ApiError("Provider records are read-only.", 409)
             data = parse_json_object()
             values = _communication_values({**serialize_communication(row), **{k: v for k, v in data.items() if k != "id"}})
             if row["lead_dnc"] and values["direction"] == "Outbound" and values["channel"] in {"Call", "WhatsApp", "SMS", "Email"}:
                 raise ApiError("This lead is set to Do Not Contact. Outbound messages and drafts are blocked.", 403)
             if values["direction"] == "Outbound" and values["channel"] in CONSENT_CHANNELS and values["status"] in {"Sent", "Delivered", "Read"}:
-                consent = conn.execute(
-                    """SELECT status FROM contact_consents WHERE lead_id=? AND channel=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1""",
-                    (row["lead_id"], values["channel"]),
-                ).fetchone()
-                if consent is None or consent["status"] not in {"Granted"}:
-                    raise ApiError(
-                        f"Recorded consent for {values['channel']} is required before marking messages as sent.", 403
-                    )
+                require_consent(conn, row["lead_id"], values["channel"])
             now = iso_datetime()
             conn.execute(
                 """UPDATE communications SET channel=?,direction=?,status=?,subject=?,body=?,outcome=?,occurred_at=?,updated_at=? WHERE id=?""",
@@ -581,6 +603,8 @@ def register_crm_routes(app) -> None:
             user = current_user()
             if row is None or (user["role"] != "admin" and row["lead_agent_id"] != user["id"]):
                 raise ApiError("Communication not found.", 404)
+            if row["provider"]:
+                raise ApiError("Provider records are read-only.", 409)
             conn.execute("DELETE FROM communications WHERE id=?", (comm_id,))
             record_activity(conn, row["lead_id"], user["id"], "communication_deleted", f"{row['channel']} record deleted")
             sync_lead_contact_clocks(conn, row["lead_id"])
@@ -614,22 +638,7 @@ def register_crm_routes(app) -> None:
             source = clean_text(data.get("source", "Manual"), "Source", max_length=100, default="Manual")
             notes = clean_text(data.get("notes"), "Notes", max_length=1000)
             now = iso_datetime()
-            consent_id = make_id("consent")
-            conn.execute(
-                """INSERT INTO contact_consents (id,lead_id,channel,status,source,recorded_by,recorded_at,notes)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (consent_id, lead_id, channel, status, source, current_user()["id"], now, notes),
-            )
-            # Opt-out or refusal flips the lead-level DNC flag; a fresh grant clears it.
-            if status in {"OptedOut", "Denied"} and not lead["do_not_contact"]:
-                conn.execute("UPDATE leads SET do_not_contact=1,updated_at=? WHERE id=?", (now, lead_id))
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent: {status} — do-not-contact enabled", at=now)
-            elif status == "Granted" and lead["do_not_contact"]:
-                conn.execute("UPDATE leads SET do_not_contact=0,updated_at=? WHERE id=?", (now, lead_id))
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent: {status} — do-not-contact cleared", at=now)
-            else:
-                record_activity(conn, lead_id, current_user()["id"], "consent_changed", f"{channel} consent recorded: {status}", at=now)
-            row = conn.execute("SELECT * FROM contact_consents WHERE id=?", (consent_id,)).fetchone()
+            row = save_consent(conn, lead, channel, status, source, notes, current_user()["id"], now)
             conn.commit()
         except ApiError:
             conn.rollback()
@@ -788,15 +797,29 @@ def register_crm_routes(app) -> None:
         row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         return jsonify(serialize_campaign(row))
 
+    from .automation import describe, preview
+    from .timers import register_timers
+    register_timers(app)
+
+    @app.post("/api/automation/rules/<rule_id>/dry-run")
+    @require_auth
+    def preview_rule(rule_id):
+        require_admin()
+        conn = get_db()
+        row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
+        if not row:
+            raise ApiError("Rule not found.", 404)
+        lead_id = parse_json_object().get("leadId")
+        if lead_id is not None:
+            get_visible_lead(conn, clean_text(lead_id, "Lead ID", required=True))
+        return jsonify(preview(conn, row, lead_id))
+
     @app.get("/api/automation/rules")
     @require_auth
     def get_automation_rules():
         require_admin()
         rows = get_db().execute("SELECT * FROM automation_rules ORDER BY created_at DESC").fetchall()
-        payload = [serialize_automation_rule(row) for row in rows]
-        for item in payload:
-            item["executionEnabled"] = False  # Phase 1 stores rules but never executes them
-        return jsonify(payload)
+        return jsonify([describe(get_db(), row) for row in rows])
 
     @app.post("/api/automation/rules")
     @require_auth
@@ -809,7 +832,6 @@ def register_crm_routes(app) -> None:
         action = data.get("action") if isinstance(data.get("action"), dict) else {}
         if not action:
             raise ApiError("An action object is required.")
-        # Phase 1 stores rules but never executes them.
         is_active = 1 if data.get("isActive") else 0
         conn = get_db()
         now = iso_datetime()
@@ -822,8 +844,7 @@ def register_crm_routes(app) -> None:
         )
         conn.commit()
         row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
-        payload = serialize_automation_rule(row)
-        payload["executionEnabled"] = False
+        payload = describe(conn, row)
         return jsonify(payload), 201
 
     @app.patch("/api/automation/rules/<rule_id>")
@@ -850,8 +871,7 @@ def register_crm_routes(app) -> None:
         )
         conn.commit()
         row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
-        payload = serialize_automation_rule(row)
-        payload["executionEnabled"] = False
+        payload = describe(conn, row)
         return jsonify(payload)
 
     @app.get("/api/automation/runs")

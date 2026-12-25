@@ -14,19 +14,17 @@
     var isAdmin = user.role === 'admin';
     return '<article class="card-panel"><div class="section-heading"><div><h2 class="section-title">' + U.esc(c.name) + '</h2>' +
       '<p class="section-subtitle">' + (c.source ? U.esc(c.source) + ' · ' : '') + 'Created ' + U.esc(U.formatDate(c.createdAt)) + '</p></div>' + statusPill(c.status) + '</div>' +
-      '<p class="lead-notes-text">' + U.esc(c.notes || 'No notes for this campaign yet.') + '</p>' +
-      '<div class="lead-quick-stats mb-3"><div><span>Leads</span><strong>' + Number(c.leadCount || 0) + '</strong></div>' +
-      '<div><span>Status</span><strong>' + U.esc(c.status) + '</strong></div></div>' +
-      '<div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-primary btn-sm" href="leads.html?campaignId=' + encodeURIComponent(c.id) + '">' + EQ.icon('people') + 'View leads</a>' +
+      (c.notes ? '<p class="campaign-notes">' + U.esc(c.notes) + '</p>' : '') +
+      '<div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-primary btn-sm" href="leads.html?campaignId=' + encodeURIComponent(c.id) + '">' + EQ.icon('people') + 'View leads (' + Number(c.leadCount || 0) + ')</a>' +
       (isAdmin ? '<button class="btn btn-light btn-sm" type="button" data-edit="' + U.esc(c.id) + '">' + EQ.icon('pencil-square') + 'Edit</button>' : '') +
       '</div></article>';
   }
 
   function render() {
-    EQ.app.setHeading('Campaigns', 'Group leads by campaign and see which sources pay off.', 'CRM');
+    EQ.app.setHeading('Campaigns', '');
     EQ.app.setActions(user.role === 'admin' ? '<button class="btn btn-primary" type="button" data-open-create>' + EQ.icon('plus-lg') + 'New campaign</button>' : '');
     host.innerHTML = (campaigns.length
-      ? '<div class="content-grid grid-2">' + campaigns.map(card).join('') + '</div>'
+      ? '<div class="content-grid grid-2-equal">' + campaigns.map(card).join('') + '</div>'
       : '<div class="card-panel">' + U.emptyState({ icon: 'send-fill', title: 'No campaigns yet', text: 'Create a campaign to group leads by their source and track performance.' }) + '</div>') +
       '<div class="modal fade" id="campaignModal" tabindex="-1" aria-hidden="true"><div class="modal-dialog modal-dialog-centered"><div class="modal-content"><form id="campaignForm"><div class="modal-header"><div><h5 class="modal-title" id="campaignModalTitle">New campaign</h5><div class="field-help">Campaigns group leads so you can compare sources.</div></div><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div><div class="modal-body"><div class="row g-3">' +
       '<div class="col-12"><label class="form-label" for="campaignName">Name</label><input class="form-control" id="campaignName" type="text" maxlength="120" required placeholder="e.g. Winter Plot Push"></div>' +

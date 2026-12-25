@@ -650,6 +650,15 @@ def _record_terminal(conn: sqlite3.Connection, item_id: str, status: str, reason
     record_activity(conn, item["lead_id"], item["agent_id"], activity_type, f"{item['channel']} · {reason}", at=now)
 
 
+def _recipient_matches(item: sqlite3.Row, lead: sqlite3.Row) -> bool:
+    channel = item["channel"]
+    address = lead["email" if channel == "Email" else "phone"]
+    try:
+        return destination(channel, address or "") == destination(channel, item["recipient"] or "")
+    except ValueError:
+        return False
+
+
 def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode: bool = False) -> str:
     """Claim one queue item atomically, commit before network I/O, send through Phase 2, record result.
 
@@ -738,17 +747,9 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
             return "cancelled"
 
         # Bind queued messages to the exact approved recipient destination.
-        queued_recipient = item["recipient"] if "recipient" in item.keys() else ""
-        if queued_recipient:
-            current_address = lead["email" if item["channel"] == "Email" else "phone"]
-            try:
-                current_norm = destination(item["channel"], current_address)
-                queued_norm = destination(item["channel"], queued_recipient)
-            except ValueError:
-                current_norm = queued_norm = None
-            if not current_norm or current_norm != queued_norm:
-                _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
-                return "cancelled"
+        if not _recipient_matches(item, lead):
+            _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
+            return "cancelled"
 
         if item["template_id"]:
             tpl = conn.execute("SELECT * FROM message_templates WHERE id=?", (item["template_id"],)).fetchone()
@@ -816,33 +817,29 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
         _log_run(conn, item["rule_id"], lead["id"], "Queued", f"Submitting {item['channel']} via {adapter.name}", now)
 
     # Transaction is now COMMITTED. Perform external provider I/O outside any DB lock.
+    send_error = None
     try:
         provider_id = clean_text(adapter.send(message), "Provider ID", required=True)
     except Exception as exc:
-        err_now = iso_datetime()
-        if _is_ambiguous_provider_error(exc):
-            # NEVER blind-retry timeouts/network failures: leave Phase 2 comm locked with queued_at set.
-            with transaction() as conn:
-                _record_terminal(
-                    conn,
-                    item_id,
-                    "NeedsReconciliation",
-                    "Provider timeout — reconcile before retry",
-                    "Failed",
-                    "automation_message_timeout",
-                    err_now,
-                )
-            return "needs_reconciliation"
-        reason = f"Provider rejected: {str(exc)[:180] or type(exc).__name__}"
-        with transaction() as conn:
-            set_status(conn, communication(conn, comm_id), "Failed", "")
-            _record_terminal(conn, item_id, "Failed", reason, "Failed", "automation_message_failed", err_now)
-        return "failed"
+        send_error = exc
 
     done_now = iso_datetime()
     with transaction() as conn:
-        set_status(conn, communication(conn, comm_id), "Sent", provider_id)
+        # A signed callback can settle delivery even if the HTTP response is lost.
+        # Read it under the same lock as the queue update and follow-up actions.
         final_comm = communication(conn, comm_id)
+        if send_error is None:
+            set_status(conn, final_comm, "Sent", provider_id)
+            final_comm = communication(conn, comm_id)
+        elif final_comm["status"] not in ("Delivered", "Sent", "Failed"):
+            if _is_ambiguous_provider_error(send_error):
+                _record_terminal(conn, item_id, "NeedsReconciliation", "Provider timeout - reconcile before retry",
+                                 "Failed", "automation_message_timeout", done_now)
+                return "needs_reconciliation"
+            reason = f"Provider rejected: {str(send_error)[:180] or type(send_error).__name__}"
+            set_status(conn, final_comm, "Failed", "")
+            _record_terminal(conn, item_id, "Failed", reason, "Failed", "automation_message_failed", done_now)
+            return "failed"
         if final_comm["status"] == "Failed":
             conn.execute(
                 "UPDATE auto_message_queue SET status='Failed', reason='Provider callback reported delivery failure', updated_at=? WHERE id=?",
@@ -1154,17 +1151,9 @@ def register_auto_messaging(app) -> None:
             except ApiError as error:
                 _record_terminal(conn, item_id, "Cancelled", f"Consent missing or revoked for {item['channel']}", "Skipped", "automation_message_cancelled", now)
                 raise ApiError(error.message + " Queued message cancelled.", 403) from None
-            queued_recipient = item["recipient"] if "recipient" in item.keys() else ""
-            if queued_recipient:
-                current_address = lead["email" if item["channel"] == "Email" else "phone"]
-                try:
-                    current_norm = destination(item["channel"], current_address)
-                    queued_norm = destination(item["channel"], queued_recipient)
-                except ValueError:
-                    current_norm = queued_norm = None
-                if not current_norm or current_norm != queued_norm:
-                    _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
-                    raise ApiError("Recipient changed since this message was queued. Queued message cancelled.", 409)
+            if not _recipient_matches(item, lead):
+                _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
+                raise ApiError("Recipient changed since this message was queued. Queued message cancelled.", 409)
             is_future = bool(item["scheduled_at"] and item["scheduled_at"] > now)
             override_schedule = data.get("overrideSchedule") is True
             should_dispatch_now = bool(send_now) and (not is_future or override_schedule)
@@ -1236,6 +1225,8 @@ def register_auto_messaging(app) -> None:
                     set_status(conn, comm, "Failed", comm["provider_message_id"])
                 _record_terminal(conn, item_id, "Failed", "Reconciled as failed by admin", "Failed", "automation_message_failed", now)
             elif resolution == "requeue":
+                if not item["recipient"].strip():
+                    raise ApiError("Original recipient unknown. Verify the contact and create a new message.", 409)
                 if not data.get("confirmedNotDelivered"):
                     raise ApiError("Confirm delivery did not occur before requeueing.", 400)
                 if comm and (comm["status"] in ("Sent", "Delivered", "Read") or comm["provider_message_id"]):

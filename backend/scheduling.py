@@ -954,10 +954,7 @@ def register_scheduling(app) -> None:
                 "UPDATE appointments SET status='Cancelled', outcome=?, no_show_at=?, revision=revision+1 WHERE id=?",
                 (f"No-show: {note}", now_iso, visit_id),
             )
-            conn.execute(
-                "UPDATE appointment_reminders SET status='Cancelled' WHERE appointment_id=? AND status='Pending'",
-                (visit_id,),
-            )
+            _cancel_appointment_reminders(conn, visit_id)
             conn.execute(
                 "UPDATE scheduling_requests SET status='NoShow', updated_at=? WHERE appointment_id=?",
                 (now_iso, visit_id),

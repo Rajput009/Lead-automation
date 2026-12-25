@@ -466,4 +466,9 @@ All endpoints below require an authenticated administrator (`403` for agents).
 - `POST /api/leads/{leadId}/scheduling/requests/{requestId}/confirm` enforces strict `(lead_id, request_id)` scoping on `idempotencyKey` (`409` on cross-lead/request reuse).
 - `POST /api/scheduling/reminders/process` records Draft-backed reminders as `Queued` (with `sentAt: null`) and returns `queued` vs `sent`; `set_status()` transitions reminders to `Sent`/`Failed` on actual provider outcome, and the background worker invokes reminder & delayed workflow action processors.
 
+### Schema v19 delivery and reminder safeguards
 
+- On upgrade, unsent messages without a verified original recipient are cancelled. This includes rows created on or before the v18 migration because that migration may have copied a changed phone number or email. Verify the current contact before creating a replacement.
+- In-flight legacy messages remain available for delivery review under `NeedsReconciliation`. Check provider logs and resolve as sent or failed. Requeueing without a verified original recipient returns `409`.
+- A signed delivery or failure callback received before a send timeout determines the final queue status. A timeout without confirmation still requires reconciliation.
+- Marking an appointment as a no-show cancels pending and queued reminders and removes unsent reminder drafts that have not entered delivery.

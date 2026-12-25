@@ -982,7 +982,7 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
 
 
 # Bump when adding migrations in initialize_database(); stored in schema_migrations.
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 def initialize_database(app: Flask) -> None:
@@ -1073,16 +1073,22 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         # Phase 5 review fixes (v18): bind queued messages to recipient & optional workflow_id.
         ensure_column(conn, "auto_message_queue", "workflow_id", "TEXT REFERENCES workflows(id) ON DELETE SET NULL")
         ensure_column(conn, "auto_message_queue", "recipient", "TEXT NOT NULL DEFAULT ''")
-        # Backfill legacy v17 queued rows so recipient-change cancellation applies immediately after upgrade.
-        conn.execute(
-            """UPDATE auto_message_queue
-               SET recipient = COALESCE(
-                   (SELECT CASE WHEN auto_message_queue.channel='Email' THEN l.email ELSE l.phone END
-                    FROM leads l WHERE l.id = auto_message_queue.lead_id),
-                   ''
-               )
-               WHERE recipient='' AND status IN ('PendingApproval','Queued','Deferred','Processing')"""
-        )
+        # v19: v17 never recorded the destination. Some v18 installs copied the
+        # current contact into older rows, which cannot prove who was approved.
+        if not conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 19").fetchone():
+            conn.execute(
+                """UPDATE auto_message_queue
+                   SET recipient = '',
+                       status = CASE WHEN status IN ('Processing','NeedsReconciliation') THEN 'NeedsReconciliation' ELSE 'Cancelled' END,
+                       reason = CASE WHEN status IN ('Processing','NeedsReconciliation')
+                           THEN 'Legacy recipient unknown; check provider delivery before creating a new message'
+                           ELSE 'Original recipient unknown; verify contact and queue a new message' END,
+                       updated_at = ?
+                   WHERE status IN ('PendingApproval','Queued','Deferred','Processing','NeedsReconciliation')
+                     AND (trim(recipient)='' OR created_at <=
+                          (SELECT applied_at FROM schema_migrations WHERE version=18))""",
+                (iso_datetime(),),
+            )
         # Rebuild appointment_reminders if created before 'Queued' was added to status CHECK.
         rem_ddl = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='appointment_reminders'"

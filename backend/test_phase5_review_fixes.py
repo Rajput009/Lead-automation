@@ -246,6 +246,178 @@ class Phase5ReviewFixTests(unittest.TestCase):
             self.assertIn("workflow_id", cols)
             self.assertIn("recipient", cols)
 
+    def test_v17_backfills_legacy_queue_recipient_and_blocks_changed_phone(self):
+        # Create a genuine pre-v18 auto_message_queue table without workflow_id/recipient and seed a queued row.
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("DROP TABLE auto_message_queue")
+            db.execute(
+                """CREATE TABLE auto_message_queue (
+                    id TEXT PRIMARY KEY,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    rule_id TEXT REFERENCES automation_rules(id) ON DELETE SET NULL,
+                    lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+                    agent_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                    template_id TEXT REFERENCES message_templates(id) ON DELETE SET NULL,
+                    channel TEXT NOT NULL CHECK(channel IN ('WhatsApp','SMS','Email')),
+                    mode TEXT NOT NULL CHECK(mode IN ('approval','automatic')),
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    communication_id TEXT REFERENCES communications(id) ON DELETE SET NULL,
+                    status TEXT NOT NULL CHECK(status IN ('PendingApproval','Queued','Deferred','Processing','Sent','Cancelled','NeedsReconciliation','Failed')),
+                    reason TEXT NOT NULL DEFAULT '',
+                    scheduled_at TEXT NOT NULL,
+                    claimed_by TEXT,
+                    claimed_at TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_action_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """INSERT INTO auto_message_queue
+                   (id,dedupe_key,rule_id,lead_id,agent_id,template_id,channel,mode,subject,body,status,reason,scheduled_at,created_at,updated_at)
+                   VALUES ('amsg_legacy','dk_legacy',NULL,?,?,?,'WhatsApp','automatic','','Old body','Queued','','2020-01-01T00:00:00.000Z','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z')""",
+                (self.lead_a["id"], self.lead_a["agentId"], self.tpl["id"]),
+            )
+            db.execute("DELETE FROM schema_migrations WHERE version >= 18")
+            db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES (17,'2026-12-01T00:00:00.000Z')")
+            db.commit()
+        initialize_database(self.app)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rec = db.execute("SELECT recipient FROM auto_message_queue WHERE id='amsg_legacy'").fetchone()[0]
+            self.assertEqual(rec, "+923001112233")
+        # Changing the lead's phone after migration MUST cancel the legacy queued row.
+        self.client.patch(f"/api/leads/{self.lead_a['id']}", json={"phone": "+923008887766"})
+        self.assertEqual(self.client.post("/api/automation/messaging/queue/process").get_json()["sent"], 0)
+        self.assertEqual(len(self.wa.sent), 0)
+        q = self.client.get("/api/automation/messaging/queue", query_string={"leadId": self.lead_a["id"]}).get_json()
+        self.assertEqual(next(i for i in q if i["id"] == "amsg_legacy")["status"], "Cancelled")
+
+    def test_individual_rule_switch_to_approval_and_template_update_block_stale_sends(self):
+        rule = self._stage_rule(mode="automatic")
+        self.client.patch(f"/api/leads/{self.lead_a['id']}", json={"status": self.target_stage})
+        # Switch ONLY this rule to approval mode -> queued message demoted to PendingApproval.
+        self.client.patch(f"/api/automation/rules/{rule['id']}", json={
+            "action": {"action": "send_message", "channel": "WhatsApp", "templateId": self.tpl["id"], "mode": "approval"},
+        })
+        self.assertEqual(self.client.post("/api/automation/messaging/queue/process").get_json()["sent"], 0)
+        q = self.client.get("/api/automation/messaging/queue", query_string={"leadId": self.lead_a["id"]}).get_json()
+        self.assertEqual(q[0]["status"], "PendingApproval")
+        # Updating the template body cancels the stale queued message.
+        self.client.patch(f"/api/automation/messaging/templates/{self.tpl['id']}", json={
+            "body": "Updated text {{name}} — new offer!",
+        })
+        q2 = self.client.get("/api/automation/messaging/queue", query_string={"leadId": self.lead_a["id"]}).get_json()
+        self.assertEqual(q2[0]["status"], "Cancelled")
+
+    def test_approve_future_scheduled_message_preserves_schedule(self):
+        future_iso = "2099-05-01T12:00:00.000Z"
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute(
+                """INSERT INTO auto_message_queue
+                   (id,dedupe_key,rule_id,workflow_id,lead_id,agent_id,template_id,channel,recipient,mode,subject,body,status,reason,scheduled_at,created_at,updated_at)
+                   VALUES ('amsg_fut','dk_fut',NULL,NULL,?,?,?,'WhatsApp','+923001112233','approval','','Hello Naveed Aslam, thanks!','PendingApproval','Needs approval',?,'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z')""",
+                (self.lead_a["id"], self.lead_a["agentId"], self.tpl["id"], future_iso),
+            )
+            db.commit()
+        res = self.client.post("/api/automation/messaging/queue/amsg_fut/approve", json={"sendNow": False})
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["status"], "Queued")
+        self.assertEqual(body["scheduledAt"], future_iso)
+        self.assertEqual(len(self.wa.sent), 0)
+        # Even sendNow=True without overrideSchedule MUST respect the future timestamp.
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("UPDATE auto_message_queue SET status='PendingApproval' WHERE id='amsg_fut'")
+            db.commit()
+        res2 = self.client.post("/api/automation/messaging/queue/amsg_fut/approve", json={"sendNow": True})
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.get_json()["scheduledAt"], future_iso)
+        self.assertEqual(len(self.wa.sent), 0)
+
+    def test_out_of_order_and_fast_failed_callbacks_stay_consistent(self):
+        self._stage_rule(mode="automatic")
+        self.client.patch(f"/api/leads/{self.lead_a['id']}", json={"status": self.target_stage})
+        self.assertEqual(self.client.post("/api/automation/messaging/queue/process").get_json()["sent"], 1)
+        pid = self.wa.sent[0]["id"]
+        # Deliver first, then send a late out-of-order Failed webhook -> BOTH comm & queue stay non-Failed!
+        self.assertEqual(self._signed_webhook({
+            "provider": "fake", "providerMessageId": pid, "status": "Delivered", "channel": "WhatsApp",
+        }).status_code, 200)
+        self.assertEqual(self._signed_webhook({
+            "provider": "fake", "providerMessageId": pid, "status": "Failed", "channel": "WhatsApp",
+        }).status_code, 200)
+        q = self.client.get("/api/automation/messaging/queue", query_string={"leadId": self.lead_a["id"]}).get_json()
+        self.assertEqual(q[0]["communicationStatus"], "Delivered")
+        self.assertEqual(q[0]["status"], "Sent")
+
+    def test_fast_failed_callback_during_send_not_overwritten_by_worker(self):
+        test_client = self.client
+        webhook_fn = self._signed_webhook
+
+        class RacingChannel:
+            name = "fake"
+
+            def send(self, message):
+                # Simulate a provider Failed callback arriving BEFORE send() returns to the worker.
+                resp = webhook_fn({
+                    "provider": "fake",
+                    "providerMessageId": "race_pid_1",
+                    "communicationId": message.id,
+                    "status": "Failed",
+                    "channel": "WhatsApp",
+                })
+                assert resp.status_code == 200, resp.get_data(as_text=True)
+                return "race_pid_1"
+
+        self.app.extensions["channels"]["WhatsApp"] = RacingChannel()
+        self._stage_rule(mode="automatic")
+        test_client.patch(f"/api/leads/{self.lead_a['id']}", json={"status": self.target_stage})
+        res = test_client.post("/api/automation/messaging/queue/process").get_json()
+        self.assertEqual(res["sent"], 0)
+        self.assertEqual(res["failed"], 1)
+        q = test_client.get("/api/automation/messaging/queue", query_string={"leadId": self.lead_a["id"]}).get_json()
+        self.assertEqual(q[0]["communicationStatus"], "Failed")
+        self.assertEqual(q[0]["status"], "Failed")
+
+    def test_cancelling_appointment_cancels_queued_reminder_and_deletes_draft(self):
+        ra = self.client.post(f"/api/leads/{self.lead_a['id']}/scheduling/requests", json={"text": "tomorrow at 3pm"}).get_json()
+        booked = self.client.post(f"/api/leads/{self.lead_a['id']}/scheduling/requests/{ra['id']}/confirm", json={
+            "slotId": ra["offeredSlots"][0]["id"], "confirmed": True,
+        }).get_json()
+        with self.app.app_context():
+            with transaction() as conn:
+                proc = process_due_reminders(conn, now="2099-01-01T00:00:00Z")
+        self.assertGreaterEqual(proc["queued"], 1)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            draft_ids = [
+                r[0] for r in db.execute(
+                    "SELECT communication_id FROM appointment_reminders WHERE appointment_id=? AND status='Queued'",
+                    (booked["appointmentId"],),
+                ).fetchall()
+            ]
+            self.assertGreaterEqual(len(draft_ids), 1)
+        # Cancel the appointment -> queued reminders MUST become Cancelled and unsent drafts removed.
+        cancel = self.client.patch(
+            f"/api/leads/{self.lead_a['id']}/appointments/{booked['appointmentId']}",
+            json={"status": "Cancelled", "revision": 1},
+        )
+        self.assertEqual(cancel.status_code, 200, cancel.get_data(as_text=True))
+        with closing(sqlite3.connect(self.db_path)) as db:
+            statuses = [
+                r[0] for r in db.execute(
+                    "SELECT status FROM appointment_reminders WHERE appointment_id=?",
+                    (booked["appointmentId"],),
+                ).fetchall()
+            ]
+            self.assertTrue(all(s == "Cancelled" for s in statuses))
+            remaining_drafts = db.execute(
+                f"SELECT COUNT(*) FROM communications WHERE id IN ({','.join('?' for _ in draft_ids)})",
+                draft_ids,
+            ).fetchone()[0]
+            self.assertEqual(remaining_drafts, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

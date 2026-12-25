@@ -561,13 +561,36 @@ def cancel_pending_for_workflow(conn: sqlite3.Connection, workflow_id: str, *, r
     return int(cur.rowcount)
 
 
-def demote_automatic_to_approval(conn: sqlite3.Connection, *, reason: str = "Approval mode enabled — review before sending") -> int:
+def cancel_pending_for_template(conn: sqlite3.Connection, template_id: str, *, reason: str = "Template updated — re-queue required") -> int:
     now = iso_datetime()
+    placeholders = ",".join("?" for _ in ACTIVE_QUEUE_STATUSES)
     cur = conn.execute(
-        """UPDATE auto_message_queue SET status='PendingApproval', mode='approval', reason=?, updated_at=?
-           WHERE status IN ('Queued','Deferred') AND mode='automatic'""",
-        (reason, now),
+        f"""UPDATE auto_message_queue SET status='Cancelled', reason=?, updated_at=?
+            WHERE template_id=? AND status IN ({placeholders})""",
+        (reason, now, template_id, *ACTIVE_QUEUE_STATUSES),
     )
+    return int(cur.rowcount)
+
+
+def demote_automatic_to_approval(
+    conn: sqlite3.Connection,
+    *,
+    rule_id: str | None = None,
+    reason: str = "Approval mode enabled — review before sending",
+) -> int:
+    now = iso_datetime()
+    if rule_id:
+        cur = conn.execute(
+            """UPDATE auto_message_queue SET status='PendingApproval', mode='approval', reason=?, updated_at=?
+               WHERE rule_id=? AND status IN ('Queued','Deferred') AND mode='automatic'""",
+            (reason, now, rule_id),
+        )
+    else:
+        cur = conn.execute(
+            """UPDATE auto_message_queue SET status='PendingApproval', mode='approval', reason=?, updated_at=?
+               WHERE status IN ('Queued','Deferred') AND mode='automatic'""",
+            (reason, now),
+        )
     return int(cur.rowcount)
 
 
@@ -669,10 +692,24 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
 
         # Deactivated rules or workflows must stop their queued messages.
         if item["rule_id"]:
-            rule_row = conn.execute("SELECT is_active FROM automation_rules WHERE id=?", (item["rule_id"],)).fetchone()
+            rule_row = conn.execute("SELECT is_active, action_json FROM automation_rules WHERE id=?", (item["rule_id"],)).fetchone()
             if rule_row is None or not rule_row["is_active"]:
                 _record_terminal(conn, item_id, "Cancelled", "Automation rule deactivated", "Skipped", "automation_message_cancelled", now)
                 return "cancelled"
+            if not allow_approval_mode and item["mode"] == "automatic":
+                try:
+                    rule_act = json.loads(rule_row["action_json"] or "{}")
+                except (ValueError, TypeError):
+                    rule_act = {}
+                if rule_act.get("mode", "approval") == "approval":
+                    conn.execute(
+                        """UPDATE auto_message_queue
+                           SET status='PendingApproval', mode='approval',
+                               reason='Rule switched to approval mode — requires human approval', updated_at=?
+                           WHERE id=? AND status IN ('Queued','Deferred')""",
+                        (now, item_id),
+                    )
+                    return "skipped"
         if "workflow_id" in item.keys() and item["workflow_id"]:
             wf_row = conn.execute("SELECT is_active FROM workflows WHERE id=?", (item["workflow_id"],)).fetchone()
             if wf_row is None or not wf_row["is_active"]:
@@ -718,9 +755,15 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
             if tpl is None or not tpl["is_approved"]:
                 _record_terminal(conn, item_id, "Cancelled", "Template unavailable or unapproved", "Skipped", "automation_message_cancelled", now)
                 return "cancelled"
-            _, _, render_err = render_template(conn, tpl, lead)
+            if tpl["channel"] != item["channel"]:
+                _record_terminal(conn, item_id, "Cancelled", "Template channel changed since queued", "Skipped", "automation_message_cancelled", now)
+                return "cancelled"
+            fresh_subject, fresh_body, render_err = render_template(conn, tpl, lead)
             if render_err:
                 _record_terminal(conn, item_id, "Cancelled", render_err, "Skipped", "automation_message_cancelled", now)
+                return "cancelled"
+            if fresh_subject != item["subject"] or fresh_body != item["body"]:
+                _record_terminal(conn, item_id, "Cancelled", "Template updated since queued — outdated content blocked", "Skipped", "automation_message_cancelled", now)
                 return "cancelled"
 
         defer_reason, scheduled_dt = _check_delivery_window_and_limits(conn, lead["id"], settings, now_dt)
@@ -799,6 +842,15 @@ def _claim_and_dispatch_one(item_id: str, worker_id: str, *, allow_approval_mode
     done_now = iso_datetime()
     with transaction() as conn:
         set_status(conn, communication(conn, comm_id), "Sent", provider_id)
+        final_comm = communication(conn, comm_id)
+        if final_comm["status"] == "Failed":
+            conn.execute(
+                "UPDATE auto_message_queue SET status='Failed', reason='Provider callback reported delivery failure', updated_at=? WHERE id=?",
+                (done_now, item_id),
+            )
+            item = conn.execute("SELECT * FROM auto_message_queue WHERE id=?", (item_id,)).fetchone()
+            _log_run(conn, item["rule_id"], item["lead_id"], "Failed", f"{item['channel']} delivery failed via callback", done_now)
+            return "failed"
         conn.execute(
             "UPDATE auto_message_queue SET status='Sent', reason='', updated_at=? WHERE id=?",
             (done_now, item_id),
@@ -982,6 +1034,17 @@ def register_auto_messaging(app) -> None:
                    WHERE id=?""",
                 (name, channel, subject, body, is_approved, iso_datetime(), template_id),
             )
+            if (
+                existing["subject"] != subject
+                or existing["body"] != body
+                or existing["channel"] != channel
+                or int(existing["is_approved"]) != is_approved
+            ):
+                cancel_pending_for_template(
+                    conn,
+                    template_id,
+                    reason="Template unapproved since queued" if not is_approved else "Template updated since queued — outdated content blocked",
+                )
             conn.commit()
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -1102,11 +1165,20 @@ def register_auto_messaging(app) -> None:
                 if not current_norm or current_norm != queued_norm:
                     _record_terminal(conn, item_id, "Cancelled", "Recipient changed since queued — re-approval required", "Skipped", "automation_message_cancelled", now)
                     raise ApiError("Recipient changed since this message was queued. Queued message cancelled.", 409)
-            conn.execute(
-                "UPDATE auto_message_queue SET status='Queued', reason='Approved by admin', scheduled_at=?, updated_at=? WHERE id=?",
-                (now, now, item_id),
+            is_future = bool(item["scheduled_at"] and item["scheduled_at"] > now)
+            override_schedule = data.get("overrideSchedule") is True
+            should_dispatch_now = bool(send_now) and (not is_future or override_schedule)
+            new_scheduled_at = now if should_dispatch_now else (item["scheduled_at"] if is_future else now)
+            reason_text = (
+                "Approved by admin"
+                if not is_future or override_schedule
+                else f"Approved by admin — scheduled for {item['scheduled_at']}"
             )
-        if send_now:
+            conn.execute(
+                "UPDATE auto_message_queue SET status='Queued', reason=?, scheduled_at=?, updated_at=? WHERE id=?",
+                (reason_text, new_scheduled_at, now, item_id),
+            )
+        if should_dispatch_now:
             _claim_and_dispatch_one(item_id, f"approved-{current_user()['id']}", allow_approval_mode=True)
         row = get_db().execute(_queue_select_sql(" WHERE q.id=?"), (item_id,)).fetchone()
         return jsonify(serialize_queue_item(row))

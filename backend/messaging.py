@@ -212,20 +212,21 @@ def apply_event(conn, event):
     if channel and row["channel"] != channel:
         raise ApiError("Channel mismatch.", 409)
     set_status(conn, row, status, provider_id)
+    # Derive queue status strictly from the persisted communication status so
+    # fast or out-of-order callbacks can never create contradictory records.
+    updated_comm = communication(conn, row["id"])
     now = iso_datetime()
-    next_queue_status = "Sent" if status == "Delivered" else "Failed"
-    reason = "" if status == "Delivered" else "Provider webhook reported delivery failure"
-    if status == "Failed":
+    if updated_comm["status"] == "Failed":
         conn.execute(
             """UPDATE auto_message_queue SET status='Failed',reason=?,updated_at=?
                WHERE communication_id=? AND status IN ('Sent','NeedsReconciliation','Processing')""",
-            (reason, now, row["id"]),
+            ("Provider webhook reported delivery failure", now, row["id"]),
         )
-    else:
+    elif updated_comm["status"] in ("Sent", "Delivered", "Read"):
         conn.execute(
-            """UPDATE auto_message_queue SET status=?,reason=?,updated_at=?
+            """UPDATE auto_message_queue SET status='Sent',reason='',updated_at=?
                WHERE communication_id=? AND status='NeedsReconciliation'""",
-            (next_queue_status, reason, now, row["id"]),
+            (now, row["id"]),
         )
 
 

@@ -879,6 +879,21 @@ def register_crm_routes(app) -> None:
         if existing["is_active"] and not is_active:
             from .auto_messaging import cancel_pending_for_rule
             cancel_pending_for_rule(conn, rule_id, reason="Automation rule deactivated")
+        else:
+            try:
+                old_action = json.loads(existing["action_json"] or "{}")
+            except (ValueError, TypeError):
+                old_action = {}
+            if action.get("action") == "send_message":
+                if (
+                    old_action.get("channel") != action.get("channel")
+                    or old_action.get("templateId") != action.get("templateId")
+                ):
+                    from .auto_messaging import cancel_pending_for_rule
+                    cancel_pending_for_rule(conn, rule_id, reason="Automation rule updated — re-queue required")
+                elif action.get("mode", "approval") == "approval" and old_action.get("mode") != "approval":
+                    from .auto_messaging import demote_automatic_to_approval
+                    demote_automatic_to_approval(conn, rule_id=rule_id, reason="Rule switched to approval mode — review before sending")
         conn.commit()
         row = conn.execute("SELECT * FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
         payload = describe(conn, row)

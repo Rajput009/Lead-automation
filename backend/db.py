@@ -1073,6 +1073,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         # Phase 5 review fixes (v18): bind queued messages to recipient & optional workflow_id.
         ensure_column(conn, "auto_message_queue", "workflow_id", "TEXT REFERENCES workflows(id) ON DELETE SET NULL")
         ensure_column(conn, "auto_message_queue", "recipient", "TEXT NOT NULL DEFAULT ''")
+        # Backfill legacy v17 queued rows so recipient-change cancellation applies immediately after upgrade.
+        conn.execute(
+            """UPDATE auto_message_queue
+               SET recipient = COALESCE(
+                   (SELECT CASE WHEN auto_message_queue.channel='Email' THEN l.email ELSE l.phone END
+                    FROM leads l WHERE l.id = auto_message_queue.lead_id),
+                   ''
+               )
+               WHERE recipient='' AND status IN ('PendingApproval','Queued','Deferred','Processing')"""
+        )
         # Rebuild appointment_reminders if created before 'Queued' was added to status CHECK.
         rem_ddl = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='appointment_reminders'"

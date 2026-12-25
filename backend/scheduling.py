@@ -458,12 +458,27 @@ def _schedule_reminders(
     return created
 
 
-def cancel_appointment_side_effects(conn: sqlite3.Connection, visit: sqlite3.Row, lead: sqlite3.Row, *, reason: str = "") -> None:
-    """Cancel pending reminders, update linked scheduling requests, and sync calendar."""
+def _cancel_appointment_reminders(conn: sqlite3.Connection, appointment_id: str) -> None:
+    """Cancel pending and queued reminders and discard any unsent Draft reminder communications."""
+    queued_comms = conn.execute(
+        """SELECT communication_id FROM appointment_reminders
+           WHERE appointment_id=? AND status IN ('Pending','Queued') AND communication_id IS NOT NULL""",
+        (appointment_id,),
+    ).fetchall()
     conn.execute(
-        "UPDATE appointment_reminders SET status='Cancelled' WHERE appointment_id=? AND status='Pending'",
-        (visit["id"],),
+        "UPDATE appointment_reminders SET status='Cancelled' WHERE appointment_id=? AND status IN ('Pending','Queued')",
+        (appointment_id,),
     )
+    for row in queued_comms:
+        conn.execute(
+            "DELETE FROM communications WHERE id=? AND status='Draft' AND queued_at IS NULL",
+            (row["communication_id"],),
+        )
+
+
+def cancel_appointment_side_effects(conn: sqlite3.Connection, visit: sqlite3.Row, lead: sqlite3.Row, *, reason: str = "") -> None:
+    """Cancel pending/queued reminders, update linked scheduling requests, and sync calendar."""
+    _cancel_appointment_reminders(conn, visit["id"])
     conn.execute(
         "UPDATE scheduling_requests SET status='Cancelled', updated_at=? WHERE appointment_id=? AND status='Confirmed'",
         (iso_datetime(), visit["id"]),
@@ -487,10 +502,7 @@ def reschedule_appointment_side_effects(
     now: datetime | str | None = None,
 ) -> None:
     """Rebuild reminders, update linked scheduling request slot metadata, and sync calendar."""
-    conn.execute(
-        "UPDATE appointment_reminders SET status='Cancelled' WHERE appointment_id=? AND status='Pending'",
-        (visit["id"],),
-    )
+    _cancel_appointment_reminders(conn, visit["id"])
     _schedule_reminders(conn, visit["id"], lead, new_start, now=now)
     now_iso = iso_datetime(_parse_now(now))
     linked = conn.execute(
